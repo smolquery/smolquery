@@ -35,14 +35,18 @@ defmodule Smolquery.QueryService.Decomposer do
   expression that is a select item's own (T-536), which is how HyperDX
   orders its histogram (`ORDER BY toStartOfInterval(...)`) and a top-k chart
   its groups (`ORDER BY count() DESC`). The final step orders by the output
-  column that item became, which is the same order. A constant is not such
-  an expression: `ORDER BY 2` is a position to the engine, and would match
-  a select item that is the literal `2`. A select
-  item must be a supported aggregate or match a group expression. Table
-  columns prefixed `__pq_` would collide with the generated aliases, so
-  they refuse too. Volatile functions — `now()`, `random()`, and their
-  kin — refuse as well: each worker would bind them on its own clock or
-  seed, and the shards would disagree with the single-engine answer.
+  column that item became, which is the same order, and names it by its
+  position: the final query keeps the select list's order, and two output
+  columns can share a name. A constant is not such an expression:
+  `ORDER BY 2` is a position to the engine, and must not match a select item
+  that is the literal `2`. It stays that position when it is an integer
+  between 1 and the number of select items; a position out of range, a
+  decimal or a string constant refuses. A select item must be a supported
+  aggregate or match a group expression. Table columns prefixed `__pq_`
+  would collide with the generated aliases, so they refuse too. Volatile
+  functions — `now()`, `random()`, and their kin — refuse as well: each
+  worker would bind them on its own clock or seed, and the shards would
+  disagree with the single-engine answer.
 
   ## A condition on an aggregate
 
@@ -145,7 +149,12 @@ defmodule Smolquery.QueryService.Decomposer do
   here and not at the merge, after every shard has run. A `$n` refuses too,
   since the final step binds none. So does a
   name that is a column of the table and the alias of some other select
-  item, which the engine and this module might read differently.
+  item, which the engine and this module might read differently, and an item
+  whose output name is another's too, which the filter could not tell apart.
+
+  Names are compared the way DuckDB binds them, ignoring ASCII case: `"K"`
+  is the column `k`, in HAVING and in GROUP BY, where a column of the table
+  comes before an alias.
 
   `SELECT DISTINCT a, b` with no aggregate is `GROUP BY a, b`: each shard
   answers its own distinct rows and the final step groups them again.
@@ -758,7 +767,7 @@ defmodule Smolquery.QueryService.Decomposer do
          columns
        ) do
     cond do
-      name in columns -> {:ok, expression}
+      named?(columns, name) -> {:ok, expression}
       item = Enum.find(items, &(&1["alias"] == name)) -> {:ok, Map.put(item, "alias", "")}
       true -> {:error, {:unknown_group_reference, name}}
     end
@@ -1403,7 +1412,7 @@ defmodule Smolquery.QueryService.Decomposer do
          %{"class" => "COLUMN_REF", "column_names" => [name]},
          {names, _items, columns}
        ) do
-    if name in columns and name in names,
+    if named?(columns, name) and named?(names, name),
       do: {:error, {:having_ambiguous, name}},
       else: output_column(name, names)
   end
@@ -1424,16 +1433,23 @@ defmodule Smolquery.QueryService.Decomposer do
   defp reclassed({:error, reason}, _class), do: {:error, reason}
 
   defp output_column(name, names) do
-    case Enum.count(names, &(&1 == name)) do
+    case Enum.count(names, &same_name?(&1, name)) do
       1 -> {:ok, column_ref(name)}
       0 -> {:error, {:having_reference, name}}
       _shared -> {:error, {:having_ambiguous, name}}
     end
   end
 
+  @spec named?([String.t()], String.t()) :: boolean()
+  defp named?(names, name), do: Enum.any?(names, &same_name?(&1, name))
+
+  @spec same_name?(String.t(), String.t()) :: boolean()
+  defp same_name?(left, right),
+    do: String.downcase(left, :ascii) == String.downcase(right, :ascii)
+
   defp tail(node, outputs) do
     names = Enum.map(outputs, fn {name, _type} -> name end)
-    items = node["select_list"] |> Enum.map(&Ast.shape/1) |> Enum.zip(names)
+    items = Enum.map(node["select_list"], &Ast.shape/1)
 
     node["modifiers"]
     |> Enum.reduce_while({:ok, []}, fn modifier, {:ok, acc} ->
@@ -1482,35 +1498,44 @@ defmodule Smolquery.QueryService.Decomposer do
     case order["expression"] do
       %{"class" => "COLUMN_REF", "column_names" => [name]} ->
         if name in names,
-          do: {:ok, ordered(name, order)},
+          do: {:ok, ordered(quoted(name), order)},
           else: {:error, {:order_by_unknown_column, name}}
 
-      %{"class" => "CONSTANT"} ->
-        {:error, :order_by_position}
+      %{"class" => "CONSTANT"} = constant ->
+        ordered_by_position(constant, order, items)
 
       expression ->
-        ordered_by_item(Ast.shape(expression), order, {names, items})
+        ordered_by_item(Ast.shape(expression), order, items)
     end
   end
 
-  defp ordered_by_item(expression, order, {names, items}) do
-    with [name | _same_item_again] <- for({^expression, name} <- items, do: name),
-         1 <- Enum.count(names, &(&1 == name)) do
-      {:ok, ordered(name, order)}
-    else
-      _no_item_or_an_ambiguous_name -> {:error, :order_by_expression}
+  @spec ordered_by_position(map(), map(), [term()]) ::
+          {:ok, String.t()} | {:error, :order_by_position}
+  defp ordered_by_position(constant, order, items) do
+    case Ast.integer(constant) do
+      {:ok, position} when position >= 1 and position <= length(items) ->
+        {:ok, ordered("#{position}", order)}
+
+      _no_such_position ->
+        {:error, :order_by_position}
     end
   end
 
-  defp ordered(name, order),
-    do: String.trim("#{quoted(name)} #{direction(order)} #{nulls(order)}")
+  defp ordered_by_item(expression, order, items) do
+    case Enum.find_index(items, &(&1 == expression)) do
+      nil -> {:error, :order_by_expression}
+      index -> {:ok, ordered("#{index + 1}", order)}
+    end
+  end
 
-  defp direction(%{"type" => "ASCENDING"}), do: "ASC"
-  defp direction(%{"type" => "DESCENDING"}), do: "DESC"
+  defp ordered(column, order), do: column <> direction(order) <> nulls(order)
+
+  defp direction(%{"type" => "ASCENDING"}), do: " ASC"
+  defp direction(%{"type" => "DESCENDING"}), do: " DESC"
   defp direction(_default), do: ""
 
-  defp nulls(%{"null_order" => "NULLS_FIRST"}), do: "NULLS FIRST"
-  defp nulls(%{"null_order" => "NULLS_LAST"}), do: "NULLS LAST"
+  defp nulls(%{"null_order" => "NULLS FIRST"}), do: " NULLS FIRST"
+  defp nulls(%{"null_order" => "NULLS LAST"}), do: " NULLS LAST"
   defp nulls(_default), do: ""
 
   defp quoted(name), do: "\"" <> String.replace(name, "\"", "\"\"") <> "\""
