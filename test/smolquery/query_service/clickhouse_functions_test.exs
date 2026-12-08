@@ -99,6 +99,108 @@ defmodule Smolquery.QueryService.ClickHouseFunctionsTest do
     end
   end
 
+  describe "hasToken answers as the word list it replaced (T-771)" do
+    @word_list "list_contains(regexp_split_to_array(h, '[^a-zA-Z0-9]+'), n)"
+
+    test "for the named cases, with the word as a constant and as a column", %{engine: engine} do
+      for {text, word, expected} <- [
+            {"foo bar", "foo bar", false},
+            {"a-b", "a-b", false},
+            {"x foo bar", "bar", true},
+            {"", "", true},
+            {"a", "", false},
+            {" a", "", true},
+            {"a ", "", true},
+            {"a  b", "", false},
+            {"", "a", false},
+            {nil, "a", nil},
+            {"a", nil, nil},
+            {nil, nil, nil},
+            {nil, "a-b", nil},
+            {<<1>>, nil, nil},
+            {"abc", "a.c", false},
+            {"a.c", "a.c", false},
+            {"aaa", "a+", false},
+            {"x(y", "(", false},
+            {"a\\b", "\\", false},
+            {"error: disk", "error", true},
+            {"disk error", "error", true},
+            {"error", "error", true},
+            {"disk\nerror\nfull", "error", true},
+            {"error error", "error", true},
+            {"errors error", "error", true},
+            {"myerror error", "error", true},
+            {"errorerror", "error", false},
+            {"aaa aa", "aa", true},
+            {"aaa", "aa", false},
+            {"user_id", "user", true},
+            {"Error", "error", false},
+            {"error", "Error", false},
+            {"café", "caf", true},
+            {"café", "café", false},
+            {"日error本", "error", true},
+            {"日本", "日本", false},
+            {<<1>>, "a", false},
+            {"b" <> <<1>> <> "c", "a", false},
+            {"a" <> <<1>>, "a", true},
+            {"ab" <> <<1>>, "a", false},
+            {<<1>> <> " ab", "a", false},
+            {"a" <> <<0>> <> "b", "b", true}
+          ] do
+        pair = "#{literal(text)} AS h, #{literal(word)} AS n"
+
+        assert one(engine, "hasToken(#{literal(text)}, #{literal(word)})") == expected,
+               "constant #{inspect({text, word})}"
+
+        assert rows(
+                 engine,
+                 "SELECT hasToken(h, n) AS new, #{@word_list} AS old FROM (SELECT #{pair})"
+               ) ==
+                 [%{"new" => expected, "old" => expected}],
+               "column #{inspect({text, word})}"
+      end
+    end
+
+    test "for every text of up to four characters and every word of up to two", %{engine: engine} do
+      alphabet = Enum.map_join(["a", "B", "1", "_", ".", "\n", "é", <<1>>], ", ", &literal/1)
+
+      sql =
+        "WITH RECURSIVE strings(s, size) AS (SELECT '', 0 UNION ALL " <>
+          "SELECT s || c, size + 1 FROM strings, unnest([#{alphabet}]) letters(c) WHERE size < 4), " <>
+          "pairs AS (SELECT text.s AS h, word.s AS n FROM strings AS text, strings AS word WHERE word.size <= 2) " <>
+          "SELECT count(*) AS pairs, count(*) FILTER (WHERE #{@word_list}) AS found, " <>
+          "count(*) FILTER (WHERE hasToken(h, n) IS DISTINCT FROM #{@word_list}) AS different FROM pairs"
+
+      assert [%{"pairs" => 341_713, "found" => found, "different" => 0}] = rows(engine, sql)
+      assert found > 0
+    end
+
+    test "for a word that is not text, which compares by type", %{engine: engine} do
+      for {word, expected} <- [
+            {"CAST(5 AS VARIANT)", false},
+            {"CAST('5' AS VARIANT)", true},
+            {"CAST('7' AS JSON)", false},
+            {"CAST('5' AS JSON)", true}
+          ] do
+        assert rows(
+                 engine,
+                 "SELECT hasToken(h, n) AS new, #{@word_list} AS old FROM (SELECT '5 6' AS h, #{word} AS n)"
+               ) == [%{"new" => expected, "old" => expected}],
+               word
+      end
+
+      assert {:error, _reason} = Engine.frame(engine, "SELECT hasToken('a 5', 5) AS v")
+    end
+
+    defp literal(nil), do: "CAST(NULL AS VARCHAR)"
+
+    defp literal(text) do
+      bytes = for <<byte <- text>>, into: "", do: "\\x" <> Base.encode16(<<byte>>)
+
+      "decode(CAST('#{bytes}' AS BLOB))"
+    end
+  end
+
   describe "buckets" do
     test "count from 1970-01-01, as ClickHouse's do", %{engine: engine} do
       assert one(engine, "toStartOfInterval(TIMESTAMP '2026-09-19 10:11:29', INTERVAL 7 day)") ==
