@@ -61,6 +61,14 @@ defmodule SmolqueryVictoriaMetrics.RemoteWrite do
       number zero, or a label name or value that is not UTF-8.
 
   Every message is a sentence a 400 can carry as it is.
+
+  ## The common shapes
+
+  Every sender writes a label as its name and then its value, nearly always
+  under 128 bytes each, and nearly every length and key is one byte. Those two
+  shapes are matched whole, before the general reader; what they do not match,
+  a longer value or fields in another order, takes the general reader and
+  decodes the same.
   """
 
   import Bitwise
@@ -241,13 +249,19 @@ defmodule SmolqueryVictoriaMetrics.RemoteWrite do
 
   defp series_field(_field, _wire, _value, acc), do: {:ok, acc}
 
+  defp label(<<0x0A, 0::1, n::7, name::binary-size(n), 0x12, 0::1, v::7, value::binary-size(v)>>),
+    do: valid_label(name, value)
+
   defp label(message) do
-    with {:ok, {name, value}} <- fields(message, {"", ""}, &label_field/4) do
-      cond do
-        not String.valid?(name) -> invalid("a label name is not valid UTF-8")
-        not String.valid?(value) -> invalid("the value of label #{name} is not valid UTF-8")
-        true -> {:ok, {name, value}}
-      end
+    with {:ok, {name, value}} <- fields(message, {"", ""}, &label_field/4),
+         do: valid_label(name, value)
+  end
+
+  defp valid_label(name, value) do
+    cond do
+      not String.valid?(name) -> invalid("a label name is not valid UTF-8")
+      not String.valid?(value) -> invalid("the value of label #{name} is not valid UTF-8")
+      true -> {:ok, {name, value}}
     end
   end
 
@@ -315,6 +329,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWrite do
 
   defp value(wire, _message),
     do: invalid("a field has wire type #{wire}, which protobuf does not define")
+
+  defp varint(<<0::1, value::7, rest::binary>>), do: {:ok, value, rest}
 
   defp varint(message) do
     case Varint.decode(message) do
