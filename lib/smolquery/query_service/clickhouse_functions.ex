@@ -53,6 +53,25 @@ defmodule Smolquery.QueryService.ClickHouseFunctions do
   refuses — `quantile(0.95)(x)`, `CAST(x, 'Float64')` — is rewritten on the
   edge (`SmolqueryClickHouse.Rewrite`), since a macro cannot reach it.
 
+  ## `hasToken` splits only when it must
+
+  The answer is defined by a word list: split the text on separators, and
+  look for the word in the list. Building that list for every row is what a
+  search spent its time on, so the macro builds it only for what the faster
+  check cannot answer (T-771):
+
+  1. A text that does not contain the word answers `FALSE`.
+  2. In the others, the word becomes the character `chr(1)`, and one regular
+     expression asks whether a `chr(1)` stands between separators. Its
+     pattern is the same for every word, so it is compiled once, also when
+     the word is a column.
+  3. The word list still answers for an empty word, a word that holds a
+     separator and a text that already holds a `chr(1)`. It also answers for
+     a `JSON` or `VARIANT` word, which compares by type and not as text.
+
+  A test holds the two to the same answer over every short text and word of
+  a small alphabet.
+
   ## What differs from ClickHouse
 
   - Timestamps are UTC and `toDateTime` answers a `TIMESTAMP` truncated to
@@ -61,9 +80,13 @@ defmodule Smolquery.QueryService.ClickHouseFunctions do
   - `toStartOfInterval` and the `toStartOf*` family bucket from
     1970-01-01, as ClickHouse does, so a 7-day bucket starts on a Thursday
     in both.
-  - `hasToken` splits on every character that is not an ASCII letter or
-    digit, as ClickHouse's tokenizer does, but scans the value: there is no
-    token index behind it.
+  - `hasToken` takes every character that is not an ASCII letter or digit as
+    a separator, and scans the value: there is no token index behind it.
+    ClickHouse keeps a non-ASCII character inside a word, so `caf` is a word
+    of `café` here and not there. It also refuses a word that holds a
+    separator, which answers `FALSE` here, and finds an empty word nowhere,
+    where this finds one in an empty text and beside a separator that starts
+    or ends the text.
   - `uniq` is exact (`count(DISTINCT x)`); ClickHouse's is approximate.
   - `notEmpty` and `empty` answer `1` or `0`, since clients compare them to
     a number (`notEmpty(x) = 1`). `mapContains` answers a boolean.
@@ -111,6 +134,15 @@ defmodule Smolquery.QueryService.ClickHouseFunctions do
     {"toFloat32", "FLOAT"}
   ]
 
+  @word_list_contains "list_contains(regexp_split_to_array(h, '[^a-zA-Z0-9]+'), n)"
+
+  @has_token "CASE WHEN typeof(n) IN ('JSON', 'VARIANT') THEN #{@word_list_contains} " <>
+               "WHEN NOT contains(CAST(h AS VARCHAR), CAST(n AS VARCHAR)) THEN FALSE " <>
+               "WHEN NOT regexp_full_match(n, '[a-zA-Z0-9]+') OR contains(CAST(h AS VARCHAR), chr(1)) " <>
+               "THEN #{@word_list_contains} " <>
+               "ELSE regexp_matches(replace(h, n, chr(1)), " <>
+               "'(^|[^a-zA-Z0-9\\x01])\\x01($|[^a-zA-Z0-9\\x01])') END"
+
   @macros [
             {"toDateTime(x)", "date_trunc('second', CAST(x AS TIMESTAMP))"},
             {"toDateTime64(x, p)", "CAST(x AS TIMESTAMP)"},
@@ -128,7 +160,7 @@ defmodule Smolquery.QueryService.ClickHouseFunctions do
             {"parseDateTime64BestEffort(s)",
              "CAST(s AS TIMESTAMP_NS), (s, p) AS CAST(s AS TIMESTAMP_NS)"},
             {"parseDateTimeBestEffort(s)", "CAST(s AS TIMESTAMP)"},
-            {"hasToken(h, n)", "list_contains(regexp_split_to_array(h, '[^a-zA-Z0-9]+'), n)"},
+            {"hasToken(h, n)", @has_token},
             {"notEmpty(x)", "CAST(COALESCE(length(x) > 0, FALSE) AS UTINYINT)"},
             {"empty(x)", "CAST(COALESCE(length(x) = 0, TRUE) AS UTINYINT)"},
             {"mapContains(m, k)", "map_contains(m, k)"},
