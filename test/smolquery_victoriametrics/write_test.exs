@@ -13,6 +13,7 @@ defmodule SmolqueryVictoriaMetrics.WriteTest do
 
   alias Smolquery.BufferService
   alias Smolquery.Catalog
+  alias Smolquery.Engine
   alias Smolquery.IngestService
   alias Smolquery.Schema
   alias Smolquery.Test.MapCatalog
@@ -143,6 +144,33 @@ defmodule SmolqueryVictoriaMetrics.WriteTest do
       end
     end
 
+    test "the columns hold the sample as it was sent", %{name: name, tmp_dir: tmp_dir} do
+      path = ~s(/a"b\\c\nd é)
+
+      body =
+        bytes(
+          1,
+          label("__name__", "up") <>
+            label("path", path) <> label("job", "api") <> sample(1_789_380_000_123, 0.1)
+        )
+
+      assert remote_write(name, body, "").status == 204
+
+      engine = :"vm_read_#{:erlang.unique_integer([:positive])}"
+      start_supervised!({Engine, name: engine})
+      [file] = Path.wildcard(Path.join(tmp_dir, "buffer/**/*.parquet"))
+
+      assert {:ok, %{rows: [["up", series, "api", ^path, 2, 1_789_380_000_123, 0.1]]}} =
+               Engine.query(
+                 engine,
+                 "SELECT name, series, labels['job'], labels['path'], cardinality(labels)::BIGINT, " <>
+                   "epoch_ms(ts), value FROM read_parquet($1)",
+                 [file]
+               )
+
+      assert series == Write.fingerprint("up", [{"job", "api"}, {"path", path}])
+    end
+
     test "the same body twice is written once", %{name: name, buffer: buffer} do
       body = fixture("write_zstd.bin")
 
@@ -162,6 +190,31 @@ defmodule SmolqueryVictoriaMetrics.WriteTest do
       assert remote_write(name, fixture("write_snappy.bin"), "snappy").status == 204
       assert landed(buffer) == 835
       assert {:ok, []} = Catalog.clustering(catalog, @table)
+    end
+
+    test "a table whose column has another type answers 500, and no sample is cast to it", %{
+      name: name,
+      buffer: buffer,
+      catalog: catalog
+    } do
+      schema =
+        Schema.new!([
+          {"name", :string, nullable: false},
+          {"series", :int64, nullable: false},
+          {"labels", {:map, :string, :string}},
+          {"ts", :timestamp, nullable: false},
+          {"value", :int64, nullable: false}
+        ])
+
+      :ok = Catalog.create_dataset(catalog, "metrics")
+      :ok = Catalog.create_table(catalog, @table, schema)
+      body = bytes(1, label("__name__", "up") <> sample(1_789_380_000_123, 1.0))
+
+      response = remote_write(name, body, "")
+
+      assert response.status == 500
+      assert JSON.decode!(response.resp_body)["error"] =~ "column value (INT64) cannot accept 1.0"
+      assert landed(buffer) == 0
     end
 
     test "a table whose columns refuse the rows answers 500 and writes nothing", %{
@@ -370,26 +423,44 @@ defmodule SmolqueryVictoriaMetrics.WriteTest do
     end
   end
 
-  describe "rows/1" do
+  defp lines(timeseries) do
+    Enum.reduce_while(timeseries, {:ok, Write.lines()}, fn series, {:ok, lines} ->
+      case Write.lines(series, lines) do
+        {:ok, _lines} = ok -> {:cont, ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp rows(timeseries) do
+    with {:ok, %{ndjson: ndjson, row_count: count}} <- lines(timeseries) do
+      lines = String.split(ndjson, "\n", trim: true)
+      assert Enum.count(lines) == count
+
+      {:ok, Enum.map(lines, &JSON.decode!/1)}
+    end
+  end
+
+  describe "lines/2" do
     test "sorts the labels, leaves __name__ out of the map, and fingerprints the sorted set" do
       series = [
         %{name: "up", labels: [{"job", "api"}, {"instance", "a:1"}], samples: [{1_000, 1.0}]},
         %{name: "up", labels: [{"instance", "a:1"}, {"job", "api"}], samples: [{2_000, 0.0}]}
       ]
 
-      assert {:ok, [first, second]} = Write.rows(series)
+      assert {:ok, [first, second]} = rows(series)
       assert first["labels"] == %{"instance" => "a:1", "job" => "api"}
       assert Map.keys(first["labels"]) == ["instance", "job"]
       assert first["series"] == second["series"]
       assert first["name"] == "up"
-      assert first["ts"] == ~N[1970-01-01 00:00:01.000000]
+      assert first["ts"] == "1970-01-01T00:00:01.000000"
       assert second["value"] == 0.0
     end
 
     test "every row of the vmagent body carries its series' sorted labels" do
       %{timeseries: timeseries} = decoded("write_zstd.bin", :zstd)
 
-      assert {:ok, rows} = Write.rows(timeseries)
+      assert {:ok, rows} = rows(timeseries)
       assert Enum.count(rows) == 835
       assert Enum.all?(rows, &(&1["labels"]["job"] == "vmagent"))
       refute Enum.any?(rows, &Map.has_key?(&1["labels"], "__name__"))
@@ -398,26 +469,26 @@ defmodule SmolqueryVictoriaMetrics.WriteTest do
     end
 
     test "refuses an unnamed series and a timestamp past the calendar" do
-      assert Write.rows([%{name: nil, labels: [], samples: [{0, 1.0}]}]) ==
+      assert rows([%{name: nil, labels: [], samples: [{0, 1.0}]}]) ==
                {:error, :unnamed_series}
 
-      assert Write.rows([%{name: "", labels: [], samples: []}]) == {:error, :unnamed_series}
+      assert rows([%{name: "", labels: [], samples: []}]) == {:error, :unnamed_series}
 
-      assert Write.rows([%{name: nil, labels: [{"__name__", ""}], samples: []}]) ==
+      assert rows([%{name: nil, labels: [{"__name__", ""}], samples: []}]) ==
                {:error, :unnamed_series}
 
-      assert Write.rows([%{name: "up", labels: [], samples: [{9_223_372_036_854_775_807, 1.0}]}]) ==
+      assert rows([%{name: "up", labels: [], samples: [{9_223_372_036_854_775_807, 1.0}]}]) ==
                {:error, {:invalid_timestamp, 9_223_372_036_854_775_807}}
     end
 
     test "drops labels whose value is empty, before the fingerprint" do
       assert {:ok, [with_empty]} =
-               Write.rows([
+               rows([
                  %{name: "up", labels: [{"env", ""}, {"job", "api"}], samples: [{0, 1.0}]}
                ])
 
       assert {:ok, [without]} =
-               Write.rows([%{name: "up", labels: [{"job", "api"}], samples: [{0, 1.0}]}])
+               rows([%{name: "up", labels: [{"job", "api"}], samples: [{0, 1.0}]}])
 
       assert with_empty == without
       assert with_empty["labels"] == %{"job" => "api"}
@@ -425,18 +496,51 @@ defmodule SmolqueryVictoriaMetrics.WriteTest do
 
     test "refuses a repeated label name, __name__ included, but not one with an empty value" do
       assert {:error, {:duplicate_label, ~s(up{job="b",job="a"}), "job"}} =
-               Write.rows([%{name: "up", labels: [{"job", "b"}, {"job", "a"}], samples: []}])
+               rows([%{name: "up", labels: [{"job", "b"}, {"job", "a"}], samples: []}])
 
       assert {:error, {:duplicate_label, _series, "__name__"}} =
-               Write.rows([%{name: "up", labels: [{"__name__", "up"}], samples: []}])
+               rows([%{name: "up", labels: [{"__name__", "up"}], samples: []}])
 
       assert {:ok, [%{"labels" => %{"job" => "b"}}]} =
-               Write.rows([
+               rows([
                  %{name: "up", labels: [{"job", "b"}, {"job", ""}], samples: [{0, 1.0}]}
                ])
 
       assert {:ok, [%{"name" => "up"}]} =
-               Write.rows([%{name: "", labels: [{"__name__", "up"}], samples: [{0, 1.0}]}])
+               rows([%{name: "", labels: [{"__name__", "up"}], samples: [{0, 1.0}]}])
+    end
+
+    test "writes one line a sample, with the series encoded the same on each" do
+      assert {:ok, %{ndjson: ndjson, row_count: 2}} =
+               lines([
+                 %{name: "up", labels: [{"job", "api"}], samples: [{1_000, 1.0}, {1_000, 0.5}]},
+                 %{name: "down", labels: [], samples: []}
+               ])
+
+      assert ndjson ==
+               ~s({"name":"up","series":#{Write.fingerprint("up", [{"job", "api"}])},) <>
+                 ~s("labels":{"job":"api"},"ts":"1970-01-01T00:00:01.000000","value":1.0}\n) <>
+                 ~s({"name":"up","series":#{Write.fingerprint("up", [{"job", "api"}])},) <>
+                 ~s("labels":{"job":"api"},"ts":"1970-01-01T00:00:01.000000","value":0.5}\n)
+    end
+
+    test "escapes what JSON must, so a label value cannot break its line" do
+      value = ~s(a"b\\c\nd\te\u0001 é 漢)
+
+      assert {:ok, [%{"labels" => %{"path" => ^value}, "name" => "m", "value" => largest}]} =
+               rows([
+                 %{
+                   name: "m",
+                   labels: [{"path", value}],
+                   samples: [{0, 1.797_693_134_862_315_7e308}]
+                 }
+               ])
+
+      assert largest == 1.797_693_134_862_315_7e308
+    end
+
+    test "a request with no samples is no lines" do
+      assert {:ok, %{ndjson: "", row_count: 0}} = lines([])
     end
   end
 

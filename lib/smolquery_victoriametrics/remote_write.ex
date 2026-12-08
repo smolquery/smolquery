@@ -144,6 +144,29 @@ defmodule SmolqueryVictoriaMetrics.RemoteWrite do
     with {:ok, protobuf} <- inflate(body, encoding, max), do: decode(protobuf)
   end
 
+  @doc """
+  `decode_body/3` without the list: each series goes to `fun` with the
+  accumulator as soon as it is decoded, in the order sent, and is garbage once
+  `fun` returns.
+
+  A block holds ten thousand series or more, and a list of them all is live
+  data that every collection copies until the block is written: two thirds of
+  the decoder's time on a block of one sample a series.
+
+  `fun` answers `{:ok, acc}` or `{:error, reason}`. After its first error it is
+  not called again, and the rest of the body is still decoded: a malformed body
+  is reported as malformed, whatever `fun` made of the series before the fault.
+  """
+  @spec reduce_body(binary(), encoding(), acc, (series(), acc -> {:ok, acc} | {:error, reason}),
+          max_bytes: non_neg_integer()
+        ) :: {:ok, acc, dropped()} | {:error, error() | reason}
+        when acc: term(), reason: term()
+  def reduce_body(body, encoding, acc, fun, opts) when is_binary(body) and is_function(fun, 2) do
+    max = Keyword.fetch!(opts, :max_bytes)
+
+    with {:ok, protobuf} <- inflate(body, encoding, max), do: reduce(protobuf, acc, fun)
+  end
+
   defp inflate(body, :snappy, max), do: Snappy.decode(body, max_bytes: max)
   defp inflate(body, :zstd, max), do: Zstd.decode(body, max_bytes: max)
 
@@ -157,21 +180,33 @@ defmodule SmolqueryVictoriaMetrics.RemoteWrite do
   """
   @spec decode(binary()) :: {:ok, decoded()} | {:error, {:invalid_write_request, String.t()}}
   def decode(protobuf) when is_binary(protobuf) do
-    dropped = %{nan: 0, histograms: 0, exemplars: 0, metadata: 0}
-
-    with {:ok, {series, dropped}} <- fields(protobuf, {[], dropped}, &request_field/4) do
+    with {:ok, series, dropped} <- reduce(protobuf, [], &{:ok, [&1 | &2]}) do
       {:ok, %{timeseries: Enum.reverse(series), dropped: dropped}}
     end
   end
 
-  defp request_field(1, 2, message, {series, dropped}) do
-    with {:ok, one, dropped} <- series(message, dropped), do: {:ok, {[one | series], dropped}}
+  defp reduce(protobuf, acc, fun) do
+    dropped = %{nan: 0, histograms: 0, exemplars: 0, metadata: 0}
+
+    with {:ok, {reduced, dropped}} <-
+           fields(protobuf, {{:ok, acc}, dropped}, &request_field(fun, &1, &2, &3, &4)),
+         {:ok, acc} <- reduced do
+      {:ok, acc, dropped}
+    end
   end
 
-  defp request_field(3, 2, _message, {series, dropped}),
-    do: {:ok, {series, count(dropped, :metadata)}}
+  defp request_field(fun, 1, 2, message, {reduced, dropped}) do
+    with {:ok, one, dropped} <- series(message, dropped),
+         do: {:ok, {step(reduced, one, fun), dropped}}
+  end
 
-  defp request_field(_field, _wire, _value, acc), do: {:ok, acc}
+  defp request_field(_fun, 3, 2, _message, {reduced, dropped}),
+    do: {:ok, {reduced, count(dropped, :metadata)}}
+
+  defp request_field(_fun, _field, _wire, _value, acc), do: {:ok, acc}
+
+  defp step({:ok, acc}, series, fun), do: fun.(series, acc)
+  defp step({:error, _reason} = error, _series, _fun), do: error
 
   defp series(message, dropped) do
     with {:ok, {name, labels, samples, dropped}} <-
