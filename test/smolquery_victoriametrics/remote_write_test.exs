@@ -56,6 +56,33 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteTest do
                RemoteWrite.decode(protobuf)
     end
 
+    test "a label decodes the same whatever its length, field order or unknown fields" do
+      long = String.duplicate("v", 128)
+
+      assert {:ok, %{timeseries: [%{labels: labels}]}} =
+               RemoteWrite.decode(
+                 series([
+                   label("a", String.duplicate("v", 127)),
+                   label("b", long),
+                   label(long, "c"),
+                   bytes(1, bytes(2, "value") <> bytes(1, "d")),
+                   bytes(1, bytes(1, "e") <> bytes(2, "value") <> int(9, 300)),
+                   bytes(1, bytes(1, "f")),
+                   label("", "")
+                 ])
+               )
+
+      assert labels == [
+               {"a", String.duplicate("v", 127)},
+               {"b", long},
+               {long, "c"},
+               {"d", "value"},
+               {"e", "value"},
+               {"f", ""},
+               {"", ""}
+             ]
+    end
+
     test "a series takes its name from __name__ and keeps the other labels in order" do
       body =
         series([
