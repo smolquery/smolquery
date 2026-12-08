@@ -271,6 +271,13 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### 0.30.0: `hasToken` is 3 to 11 times faster (T-771)
+
+**TL;DR.** A word search with `hasToken` no longer splits every text into words. One count over 16M log rows on 8 cores went from 9.5 s to between 0.85 and 3.0 s. The answers are the same. Nothing to change on upgrade.
+
+- **During a rollout.** Old and new nodes give the same answers, so a query that runs on both is correct.
+- **The cost.** A statement that names `hasToken` pays about 1 ms more to define it. A word that holds a separator, such as `user_id`, never matches, and is about 5% slower to search for when most rows contain it.
+
 ### 0.29.4: OTP 29.1.3 and dependency advisories (T-770)
 
 **TL;DR.** smolquery now runs on OTP 29.1.3 and Elixir 1.20.5, with db_connection, Phoenix, Plug and Phoenix LiveView on their fixed releases. These fix advisories published 2026-11-17 to 2026-11-24. Nothing to change on upgrade.
