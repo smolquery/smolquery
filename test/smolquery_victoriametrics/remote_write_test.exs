@@ -197,6 +197,48 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteTest do
     end
   end
 
+  describe "reduce_body/5" do
+    test "hands each series over in the order sent, and answers what was dropped" do
+      body =
+        series([label("__name__", "a"), sample(1, 1.0)]) <>
+          series([label("__name__", "b"), sample(1, :nan)])
+
+      assert {:ok, ["b", "a"], %{nan: 1}} =
+               RemoteWrite.reduce_body(body, :identity, [], &{:ok, [&1.name | &2]},
+                 max_bytes: 1_000
+               )
+    end
+
+    test "answers the first error of the function, and does not call it again" do
+      body = series([label("__name__", "a")]) <> series([label("__name__", "b")])
+      fun = fn one, _acc -> send(self(), one.name) && {:error, one.name} end
+
+      assert RemoteWrite.reduce_body(body, :identity, 0, fun, max_bytes: 1_000) == {:error, "a"}
+      assert_received "a"
+      refute_received "b"
+    end
+
+    test "a malformed body is malformed, whatever the function answered before the fault" do
+      body = series([label("__name__", "a")]) <> <<0x0A, 10>>
+
+      assert {:error, {:invalid_write_request, message}} =
+               RemoteWrite.reduce_body(
+                 body,
+                 :identity,
+                 0,
+                 fn _one, _acc -> {:error, :refused} end,
+                 max_bytes: 1_000
+               )
+
+      assert message =~ "past the end"
+    end
+
+    test "holds the body to max_bytes" do
+      assert RemoteWrite.reduce_body("abcd", :identity, [], &{:ok, [&1 | &2]}, max_bytes: 3) ==
+               {:error, {:too_large, 4, 3}}
+    end
+  end
+
   describe "decode_body/3" do
     setup do
       %{protobuf: series([label("__name__", "up"), sample(1, 1.0)])}

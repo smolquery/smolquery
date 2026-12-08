@@ -120,6 +120,15 @@ defmodule Smolquery.IngestService.Client do
   schema refuses come back at their index in this body, the way `insert/4`
   reports them, and the rest are durable. Takes the same `:batch_id` option,
   with the same dedup semantics, and `:skip_invalid_rows` as `insert/4` takes it.
+
+  A caller that wrote the body itself can also say what it knows of it:
+
+    * `:first_row` — the body's first row, decoded, when every row has its columns
+      and values of its types. What the validator refuses in it is answered as
+      `insert/4` answers it, and nothing is written. Without it, the flush
+      ignores a key the schema does not name and casts a value of another type
+    * `:row_count` — the rows in the body, so it is not read here to count them.
+      It must be exact: the ack reports it
   """
   @spec insert_ndjson(atom(), Store.table_ref(), binary(), keyword()) ::
           {:ok, result()} | {:error, term()}
@@ -217,8 +226,15 @@ defmodule Smolquery.IngestService.Client do
   # `insertErrors` is always empty and a value the schema cannot take fails the
   # whole flush instead of one row.
   defp forward_ndjson(runtime, table_ref, schema, body, opts) do
+    case Validator.validate(schema, opts |> Keyword.get(:first_row) |> List.wrap()) do
+      {_valid, []} -> forward_counted(runtime, table_ref, schema, body, opts)
+      {_valid, errors} -> nothing_written(errors, 0)
+    end
+  end
+
+  defp forward_counted(runtime, table_ref, schema, body, opts) do
     started = System.monotonic_time(:microsecond)
-    row_count = count_rows(body)
+    row_count = Keyword.get_lazy(opts, :row_count, fn -> count_rows(body) end)
     count_us = System.monotonic_time(:microsecond) - started
 
     forward(runtime, table_ref, schema, {body, row_count}, count_us, opts)

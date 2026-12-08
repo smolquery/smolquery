@@ -290,6 +290,36 @@ defmodule Smolquery.IngestService.ClientTest do
 
       assert entries == []
     end
+
+    test "a row count and a first row the caller gives are taken as given", context do
+      %{name: name, buffer: buffer} = start_stack(context, buffer: [write_pool_size: 1])
+
+      assert {:ok, %{inserted: 2, errors: []}} =
+               IngestService.Client.insert_ndjson(name, @table, ~s({"id":1}\n{"id":2}\n),
+                 first_row: %{"id" => 1},
+                 row_count: 2
+               )
+
+      {:ok, entries} = BufferService.Client.hot_manifest(buffer, @table)
+
+      assert Enum.sum_by(entries, & &1.row_count) == 2
+    end
+
+    test "a first row the validator refuses writes nothing", context do
+      %{name: name, buffer: buffer} = start_stack(context)
+
+      for {first_row, expected} <- [
+            {%{"id" => 1, "extra" => 2}, ~s(unknown column: "extra")},
+            {%{"id" => 1.5}, "column id (INT64) cannot accept 1.5"}
+          ] do
+        assert {:ok, %{inserted: 0, errors: [%{index: 0, errors: [%{message: ^expected}]}]}} =
+                 IngestService.Client.insert_ndjson(name, @table, JSON.encode!(first_row) <> "\n",
+                   first_row: first_row
+                 )
+      end
+
+      assert {:ok, []} = BufferService.Client.hot_manifest(buffer, @table)
+    end
   end
 
   describe "batch_id (T-41)" do

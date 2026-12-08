@@ -19,8 +19,9 @@ defmodule SmolqueryVictoriaMetrics.Write do
   first write that finds it missing, since a remote-write client has no way
   to create it. A table that already exists is written as it is.
 
-  The rows go through `Smolquery.IngestService.Client.insert/4` all or
-  nothing (`skip_invalid_rows: false`), with the SHA-256 of the body as sent
+  The samples are written out as NDJSON (`lines/2`) and go through
+  `Smolquery.IngestService.Client.insert_ndjson/4` all or nothing
+  (`skip_invalid_rows: false`), with the SHA-256 of the body as sent
   as the batch id, so a client's retry of a block after a lost answer is
   answered from the original commit instead of written twice.
 
@@ -29,8 +30,9 @@ defmodule SmolqueryVictoriaMetrics.Write do
   Once the body is read, its reservation is resized to the body plus what it
   declares it inflates to (`SmolqueryApi.Admission.resize/2`), or plus
   `max_decoded_bytes` when a zstd frame declares no size, before anything is
-  inflated: a compressed block holds tens of times its wire size once it is
-  decoded to rows, and admission counts what the node will hold.
+  inflated: a compressed block holds ten times its wire size or more once it is
+  inflated, and the NDJSON written from it as much again. Admission counts the
+  first of the two.
 
   ## Labels
 
@@ -108,9 +110,19 @@ defmodule SmolqueryVictoriaMetrics.Write do
             {"value", :float64, nullable: false}
           ])
 
-  @type row :: %{String.t() => term()}
+  @typedoc """
+  The NDJSON a request writes so far, its line count, its first row as
+  `Smolquery.IngestService.Client.insert_ndjson/4` takes it, and the last
+  timestamp as text, since the samples of a scrape share theirs.
+  """
+  @type lines :: %{
+          ndjson: binary(),
+          row_count: non_neg_integer(),
+          first_row: %{String.t() => term()} | nil,
+          stamp: {integer(), String.t()} | nil
+        }
 
-  @type rows_error ::
+  @type series_error ::
           :unnamed_series
           | {:duplicate_label, String.t(), String.t()}
           | {:invalid_timestamp, integer()}
@@ -135,10 +147,10 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
     with {:ok, inflated} <- inflated_bytes(body, encoding, max),
          :ok <- Admission.resize(conn, byte_size(body) + inflated),
-         {:ok, decoded} <- RemoteWrite.decode_body(body, encoding, max_bytes: max),
-         {:ok, rows} <- rows(decoded.timeseries),
-         {:ok, written} <- write(runtime, rows, batch_id(body)) do
-      samples(decoded.dropped, written)
+         {:ok, lines, dropped} <-
+           RemoteWrite.reduce_body(body, encoding, lines(), &lines/2, max_bytes: max),
+         {:ok, written} <- write(runtime, lines, batch_id(body)) do
+      samples(dropped, written)
       send_resp(conn, 204, "")
     else
       {:error, {:too_large, bytes, max}} ->
@@ -174,46 +186,91 @@ defmodule SmolqueryVictoriaMetrics.Write do
     do: Errors.send_error(conn, failure({:error, reason}, runtime))
 
   @doc """
-  The rows a decoded request writes, one per sample, in the order sent.
+  Appends what one decoded series writes to `lines`: one NDJSON line per
+  sample, in the order sent. `lines/0` is none.
+
+  The text is appended to one binary, with the fields of the series encoded
+  once for all its samples, so no sample becomes a map and no series outlives
+  its turn (`SmolqueryVictoriaMetrics.RemoteWrite.reduce_body/5`). The flush
+  reads the bytes as it reads an NDJSON client's
+  (`Smolquery.IngestService.Client.insert_ndjson/4`).
 
   Labels with an empty value are dropped first, `__name__` among them. A
   series then left with no `__name__`, or with a label name more than once,
-  `__name__` included, is refused whole, as VictoriaMetrics and Prometheus
-  refuse it, and so is a timestamp outside what a `TIMESTAMP` holds. A series
-  with no samples writes nothing.
+  `__name__` included, is refused, as VictoriaMetrics and Prometheus refuse
+  it, and so is a timestamp outside what a `TIMESTAMP` holds. A series with no
+  samples writes nothing.
   """
-  @spec rows([RemoteWrite.series()]) :: {:ok, [row()]} | {:error, rows_error()}
-  def rows(timeseries) do
-    timeseries
-    |> Enum.reduce_while({:ok, []}, fn series, {:ok, acc} ->
-      case series_rows(series, acc) do
-        {:ok, acc} -> {:cont, {:ok, acc}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-    |> in_order()
-  end
-
-  defp in_order({:ok, reversed}), do: {:ok, Enum.reverse(reversed)}
-  defp in_order(error), do: error
-
-  defp series_rows(%{samples: samples} = series, acc) do
+  @spec lines(RemoteWrite.series(), lines()) :: {:ok, lines()} | {:error, series_error()}
+  def lines(%{samples: samples} = series, lines) do
     with {:ok, name, sorted} <- labels(series) do
-      base = %{
-        "name" => name,
-        "series" => sorted_fingerprint(name, sorted),
-        "labels" => Map.new(sorted)
-      }
+      fields = {name, sorted_fingerprint(name, sorted), sorted}
 
-      Enum.reduce_while(samples, {:ok, acc}, &sample_row(base, &1, &2))
+      sample_lines(samples, line_prefix(fields), first_row(lines, fields, samples))
     end
   end
 
-  defp sample_row(base, {timestamp_ms, value}, {:ok, acc}) do
+  @doc "No lines, for `lines/2` to append to."
+  @spec lines() :: lines()
+  def lines, do: %{ndjson: <<>>, row_count: 0, first_row: nil, stamp: nil}
+
+  defp first_row(%{first_row: nil} = lines, {name, series, sorted}, [{timestamp_ms, value} | _]) do
     case timestamp(timestamp_ms) do
-      {:ok, ts} -> {:cont, {:ok, [Map.merge(base, %{"ts" => ts, "value" => value}) | acc]}}
-      :error -> {:halt, {:error, {:invalid_timestamp, timestamp_ms}}}
+      {:ok, ts} ->
+        labels = Map.new(sorted)
+
+        row = %{
+          "name" => name,
+          "series" => series,
+          "labels" => labels,
+          "ts" => ts,
+          "value" => value
+        }
+
+        %{lines | first_row: row}
+
+      :error ->
+        lines
     end
+  end
+
+  defp first_row(lines, _fields, _samples), do: lines
+
+  defp sample_lines([], _prefix, lines), do: {:ok, lines}
+
+  defp sample_lines([{timestamp_ms, value} | samples], prefix, lines) do
+    case stamp(timestamp_ms, lines.stamp) do
+      {_ms, text} = stamp ->
+        ndjson =
+          <<lines.ndjson::binary, prefix::binary, text::binary, ~s(","value":)::binary,
+            Float.to_string(value)::binary, "}\n">>
+
+        lines = %{lines | ndjson: ndjson, row_count: lines.row_count + 1, stamp: stamp}
+        sample_lines(samples, prefix, lines)
+
+      :error ->
+        {:error, {:invalid_timestamp, timestamp_ms}}
+    end
+  end
+
+  defp stamp(ms, {ms, _text} = last), do: last
+
+  defp stamp(ms, _last) do
+    with {:ok, ts} <- timestamp(ms), do: {ms, NaiveDateTime.to_iso8601(ts)}
+  end
+
+  defp line_prefix({name, series, sorted}) do
+    IO.iodata_to_binary([
+      ~s({"name":),
+      JSON.encode_to_iodata!(name),
+      ~s(,"series":),
+      Integer.to_string(series),
+      ~s(,"labels":{),
+      Enum.map_intersperse(sorted, ?,, fn {label, value} ->
+        [JSON.encode_to_iodata!(label), ?:, JSON.encode_to_iodata!(value)]
+      end),
+      ~s(},"ts":")
+    ])
   end
 
   defp labels(%{name: name, labels: labels} = series) do
@@ -306,30 +363,37 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
   defp batch_id(body), do: :sha256 |> :crypto.hash(body) |> Base.encode16(case: :lower)
 
-  defp write(_runtime, [], _batch_id), do: {:ok, 0}
+  defp write(_runtime, %{row_count: 0}, _batch_id), do: {:ok, 0}
 
-  defp write(runtime, rows, batch_id) do
-    case insert(runtime, rows, batch_id) do
+  defp write(runtime, lines, batch_id) do
+    case insert(runtime, lines, batch_id) do
       {:error, {missing, _name}} when missing in [:unknown_table, :unknown_dataset] ->
-        with :ok <- create(runtime), do: insert(runtime, rows, batch_id)
+        with :ok <- create(runtime), do: insert(runtime, lines, batch_id)
 
       result ->
         result
     end
   end
 
-  defp insert(runtime, rows, batch_id) do
-    opts = [batch_id: batch_id, skip_invalid_rows: false]
+  defp insert(runtime, %{ndjson: ndjson, row_count: count, first_row: first_row}, batch_id) do
+    opts = [
+      batch_id: batch_id,
+      skip_invalid_rows: false,
+      row_count: count,
+      first_row: first_row
+    ]
 
-    case IngestService.Client.insert(runtime.ingest_name, runtime.table, rows, opts) do
-      {:ok, %{errors: [], inserted: inserted}} -> {:ok, inserted}
-      {:ok, %{errors: errors, inserted: inserted}} -> refused(rows, inserted, errors)
-      {:error, reason} -> {:error, reason}
+    case IngestService.Client.insert_ndjson(runtime.ingest_name, runtime.table, ndjson, opts) do
+      {:ok, %{errors: [], inserted: inserted}} ->
+        {:ok, inserted}
+
+      {:ok, %{errors: errors, inserted: inserted}} ->
+        {:error, {:rows_refused, count - inserted, errors}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
-
-  defp refused(rows, inserted, errors),
-    do: {:error, {:rows_refused, length(rows) - inserted, errors}}
 
   defp create(%Runtime{catalog: catalog, table: {dataset, _table} = ref} = runtime) do
     with :ok <- Catalog.create_dataset(catalog, dataset),
