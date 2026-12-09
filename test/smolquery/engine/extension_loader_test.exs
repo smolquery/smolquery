@@ -266,6 +266,78 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
     end
   end
 
+  describe "open_checked/3" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: tmp_dir} do
+      folder = ExtensionFolder.build!(tmp_dir)
+      Application.put_env(:smolquery, :extension_directory, folder.directory)
+      on_exit(fn -> Application.delete_env(:smolquery, :extension_directory) end)
+
+      %{folder: folder}
+    end
+
+    test "answers a database with the list loaded, its check on and autoload as ever", %{
+      folder: folder
+    } do
+      loader = once!()
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+
+      ref =
+        :telemetry_test.attach_event_handlers(self(), [[:smolquery, :engine, :extension_load]])
+
+      assert {:ok, database} = ExtensionLoader.open_checked(loader, [folder.good])
+
+      assert_receive {_event, ^ref, %{extensions: 1}, %{check: :once, result: :ok}}
+      {:ok, opened} = Adbc.Connection.start_link(database: database)
+      assert state(opened) == %{state(fresh!(folder)) | "loaded" => [[folder.good_path]]}
+    end
+
+    test "opens nothing for a list that was never checked, or with every_load", %{folder: folder} do
+      every_load =
+        start_supervised!({ExtensionLoader, name: __MODULE__.EveryLoad, protected?: &any/1},
+          id: :every_load
+        )
+
+      assert ExtensionLoader.load(every_load, fresh!(folder), [folder.good]) == :ok
+
+      for loader <- [every_load, once!(), __MODULE__.Absent], list <- [[folder.good], []] do
+        assert ExtensionLoader.open_checked(loader, list) == {:error, :unchecked}
+      end
+    end
+
+    test "a database that cannot turn its check on is killed, and its caller is not", %{
+      folder: folder
+    } do
+      loader = once!()
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+      links = links()
+
+      assert {:error, %Adbc.Error{message: message}} =
+               ExtensionLoader.open_checked(loader, [folder.good], lock_configuration: "true")
+
+      assert message =~ "locked"
+      assert links() == links
+    end
+  end
+
+  defp links, do: self() |> Process.info(:links) |> elem(1) |> Enum.sort()
+
+  defp state(adbc) do
+    {:ok, result} =
+      Adbc.Connection.query(
+        adbc,
+        "SELECT current_setting('allow_unsigned_extensions') AS unsigned, " <>
+          "current_setting('autoload_known_extensions') AS autoload, " <>
+          "current_setting('autoinstall_known_extensions') AS autoinstall, " <>
+          "current_setting('extension_directory') AS directory, " <>
+          "list(install_path) FILTER (loaded AND install_mode <> 'STATICALLY_LINKED') AS loaded " <>
+          "FROM duckdb_extensions()"
+      )
+
+    Adbc.Result.to_map(result)
+  end
+
   defp any(_path), do: true
 
   defp once!(protected? \\ &any/1) do

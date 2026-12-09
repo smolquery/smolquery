@@ -9,11 +9,20 @@ defmodule Smolquery.QueryService.JobEngineExtensionsTest do
   engine's check is on and `httpfs` is not loaded. The refusals are DuckDB's,
   so what the tests hold is the engine `Smolquery.QueryService.JobEngine`
   hands out.
+
+  Every test runs twice: on engines that check each file themselves, and on
+  engines whose list DuckDB checked before, `check: :once`. The second kind
+  replaces the node's `Smolquery.Engine.ExtensionLoader` with one that takes
+  the test's folder as protected, since the user who runs the tests owns it.
+  `assert_loaded_by/1` holds that the engine came the way the run is about.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: [%{check: :every_load, label: :full}, %{check: :once, label: :once}]
 
   alias Smolquery.Engine.Connection
+  alias Smolquery.Engine.ExtensionLoader
   alias Smolquery.QueryService
   alias Smolquery.QueryService.Client
   alias Smolquery.QueryService.JobEngine
@@ -25,17 +34,43 @@ defmodule Smolquery.QueryService.JobEngineExtensionsTest do
 
   @moduletag :tmp_dir
 
-  setup %{tmp_dir: tmp_dir} do
-    folder = ExtensionFolder.build!(tmp_dir)
+  @load [:smolquery, :engine, :extension_load]
+
+  setup %{tmp_dir: tmp_dir, check: check, label: label} do
+    folder = tmp_dir |> ExtensionFolder.build!() |> Map.put(:loaded_by, label)
     Application.put_env(:smolquery, :extension_directory, folder.directory)
     on_exit(fn -> Application.delete_env(:smolquery, :extension_directory) end)
 
+    replace_loader!(check, fn _path -> true end)
+    if check == :once, do: check_files!(folder)
+    :telemetry_test.attach_event_handlers(self(), [@load])
+
     %{folder: folder}
+  end
+
+  defp replace_loader!(check, protected?) do
+    :ok = Supervisor.terminate_child(Smolquery.Supervisor, ExtensionLoader)
+
+    on_exit(fn ->
+      {:ok, _pid} = Supervisor.restart_child(Smolquery.Supervisor, ExtensionLoader)
+    end)
+
+    start_supervised!({ExtensionLoader, check: check, protected?: protected?, settled_after: 0})
+  end
+
+  defp check_files!(folder) do
+    {:ok, engine} = JobEngine.start(extensions: [folder.good])
+    JobEngine.stop(engine)
+  end
+
+  defp assert_loaded_by(label) do
+    assert_receive {@load, _ref, %{extensions: 1}, %{check: ^label, result: :ok}}
   end
 
   defp engine!(folder) do
     {:ok, engine} = JobEngine.start(extensions: [folder.good], max_rows: :infinity)
     on_exit(fn -> JobEngine.stop(engine) end)
+    assert_loaded_by(folder.loaded_by)
 
     engine
   end
@@ -178,6 +213,46 @@ defmodule Smolquery.QueryService.JobEngineExtensionsTest do
     end
   end
 
+  describe "files that change" do
+    test "a replaced file is checked, and refused when its signature is wrong", %{folder: folder} do
+      engine!(folder)
+      Process.flag(:trap_exit, true)
+      ExtensionFolder.flip_last_bit!(folder.good_path)
+
+      assert {:error, {:extension_failed, good, error}} =
+               JobEngine.start(extensions: [folder.good])
+
+      assert good == folder.good
+      assert Exception.message(error) =~ "signature"
+      assert_receive {@load, _ref, %{extensions: 1}, %{check: :full, result: :error}}
+    end
+
+    test "a file that stops being protected while the engine opens is checked", ctx do
+      %{folder: folder, check: check} = ctx
+      asked = :counters.new(1, [])
+
+      stop_supervised!(ExtensionLoader)
+
+      start_supervised!(
+        {ExtensionLoader,
+         check: check,
+         settled_after: 0,
+         protected?: fn _path ->
+           :counters.add(asked, 1, 1)
+           :counters.get(asked, 1) <= 2
+         end}
+      )
+
+      check_files!(folder)
+      assert_loaded_by(:full)
+
+      engine = engine!(%{folder | loaded_by: :full})
+
+      assert_checked(engine.connection, folder)
+      assert :counters.get(asked, 1) == if(check == :once, do: 4, else: 0)
+    end
+  end
+
   describe "every way to an engine" do
     test "warm from the pool, cold and standalone all have the check on", %{folder: folder} do
       name = :"job_engine_extensions_#{System.unique_integer([:positive])}"
@@ -195,6 +270,8 @@ defmodule Smolquery.QueryService.JobEngineExtensionsTest do
         end
 
       {:ok, standalone} = JobEngine.start_standalone(JobEngine.options(runtime))
+
+      for _warm_cold_standalone <- 1..3, do: assert_loaded_by(folder.loaded_by)
 
       for engine <- [standalone | engines] do
         assert_checked(engine.connection, folder)

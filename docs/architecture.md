@@ -1030,6 +1030,14 @@ used to cost every query 230 to 440 ms at checkout (T-548).
 `[:smolquery, :query, :engine]` reports which path served each job, and
 `[:smolquery, :query, :engine_probe]` each probe's outcome.
 
+DuckDB checks the signature of an extension's file on every `LOAD`, by hashing
+all of it, and most of the CPU of a bootstrap is that check. With
+`SMOLQUERY_EXTENSION_CHECK=once` the node remembers the files DuckDB checked
+(`Smolquery.Engine.ExtensionLoader`), and a later engine loads the same,
+unchanged files without a second check (T-775). DuckDB's check is on again
+before the engine runs any statement of the bootstrap, and a running database
+cannot turn it off. `[:smolquery, :engine, :extension_load]` reports each load.
+
 ```mermaid
 sequenceDiagram
     autonumber

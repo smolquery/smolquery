@@ -145,6 +145,7 @@ defmodule Smolquery.Engine.Connection do
           {:database, GenServer.server()}
           | {:name, GenServer.name()}
           | {:extensions, [extension()]}
+          | {:extensions_loaded, boolean()}
           | {:settings, keyword()}
           | {:statements, [String.t()]}
           | {:max_rows, pos_integer() | :infinity}
@@ -169,6 +170,9 @@ defmodule Smolquery.Engine.Connection do
     * `:name` — process name to register under
     * `:extensions` — DuckDB extensions to `INSTALL` and `LOAD`; `{name, :community}`
       installs from the community repository
+    * `:extensions_loaded` — whether the database has `:extensions` already
+      (`Smolquery.Engine.ExtensionLoader.open_checked/3`), so only the settings
+      that go with them are applied. `false` by default
     * `:settings` — `SET key = value` pairs applied to the session, after
       `TimeZone = 'UTC'`, which every session gets (see below)
     * `:statements` — SQL run after extensions and settings, in order
@@ -395,7 +399,7 @@ defmodule Smolquery.Engine.Connection do
 
     with {:ok, adbc} <- Adbc.Connection.start_link(database: database),
          :ok <- apply_settings(adbc, extension_directory()),
-         :ok <- load_extensions_on(adbc, extensions),
+         :ok <- load_unless(Keyword.get(opts, :extensions_loaded, false), adbc, extensions),
          :ok <- apply_settings(adbc, settings),
          :ok <- run_statements(adbc, statements) do
       {:ok, %{adbc: adbc, database: database, max_rows: max_rows}}
@@ -449,11 +453,15 @@ defmodule Smolquery.Engine.Connection do
     {:reply, load_extensions_on(state.adbc, extensions), state}
   end
 
+  defp load_unless(true, adbc, extensions), do: trust_ca_bundle(adbc, extensions)
+  defp load_unless(false, adbc, extensions), do: load_extensions_on(adbc, extensions)
+
   defp load_extensions_on(adbc, extensions) do
-    with :ok <- ExtensionLoader.load(adbc, extensions) do
-      apply_settings(adbc, ca_cert_file(extensions, CaBundle.path()))
-    end
+    with :ok <- ExtensionLoader.load(adbc, extensions), do: trust_ca_bundle(adbc, extensions)
   end
+
+  defp trust_ca_bundle(adbc, extensions),
+    do: apply_settings(adbc, ca_cert_file(extensions, CaBundle.path()))
 
   defp ca_cert_file(_extensions, nil), do: []
 
