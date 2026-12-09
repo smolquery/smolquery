@@ -97,6 +97,7 @@ defmodule Smolquery.StorageService.Supervisor do
   alias Smolquery.StorageService.Runtime
   alias Smolquery.StorageService.Scheduler
   alias Smolquery.StorageService.Sealer
+  alias Smolquery.StorageService.Settle
 
   @doc """
   Starts the storage service.
@@ -115,6 +116,7 @@ defmodule Smolquery.StorageService.Supervisor do
   @impl Supervisor
   def init(%Runtime{} = runtime) do
     Runtime.put(runtime)
+    :ok = Settle.new(runtime.name)
 
     children =
       [{PgGroup.Member, {Smolquery.StorageService, runtime.name}}] ++

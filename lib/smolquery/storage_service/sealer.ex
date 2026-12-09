@@ -71,6 +71,7 @@ defmodule Smolquery.StorageService.Sealer do
   alias Smolquery.StorageService.Handoff
   alias Smolquery.StorageService.Routing
   alias Smolquery.StorageService.Runtime
+  alias Smolquery.StorageService.Settle
 
   @enforce_keys [:runtime]
   defstruct [:runtime, attempts: %{}, reconciles: %{}, failures: %{}, retry_at: %{}]
@@ -233,6 +234,7 @@ defmodule Smolquery.StorageService.Sealer do
 
   defp record(state, attempt, _result) do
     record_attempt(:ok, attempt)
+    Settle.changed(state.runtime.name, attempt.table_ref)
 
     %{
       state

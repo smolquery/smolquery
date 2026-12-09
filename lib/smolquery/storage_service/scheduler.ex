@@ -178,6 +178,7 @@ defmodule Smolquery.StorageService.Scheduler do
   alias Smolquery.StorageService.Scheduler.Job
   alias Smolquery.StorageService.Scheduler.Planner
   alias Smolquery.StorageService.Scheduler.Quarantine
+  alias Smolquery.StorageService.Settle
   alias Smolquery.StorageService.Sweeper
   alias Smolquery.Telemetry
 
@@ -313,6 +314,7 @@ defmodule Smolquery.StorageService.Scheduler do
   defp run(state), do: pass(state, :sweep)
 
   defp pass(state, scope) do
+    began_at = Settle.now()
     runtime = spill_gated(state.runtime, spill_free())
 
     with {:ok, listed} <- Catalog.tables(runtime.catalog) do
@@ -358,6 +360,14 @@ defmodule Smolquery.StorageService.Scheduler do
 
       if scope == :sweep, do: gauged(listings, span_waiting, span_cooling)
 
+      settled(runtime.name, scope, listed, tables, began_at, outcomes, [
+        cooling,
+        deferred,
+        span_cooling,
+        span_waiting,
+        span_deferred
+      ])
+
       report = %{
         compacted: for({:ok, swap} <- outcomes, do: swap),
         failed: for({:failed, failure} <- outcomes, do: failure),
@@ -382,6 +392,16 @@ defmodule Smolquery.StorageService.Scheduler do
            fresh: fresh_after(state.fresh, Planner.fresh_tables(listings, runtime), scope)
        }}
     end
+  end
+
+  defp settled(name, scope, listed, tables, began_at, outcomes, left) do
+    changed = for {:ok, swap} <- outcomes, uniq: true, do: swap.table
+    failed = for {:failed, failure} <- outcomes, do: failure.table
+    busy = MapSet.new(List.flatten([changed, failed | left]))
+
+    Enum.each(changed, &Settle.changed(name, &1))
+    Settle.passed(name, tables, began_at, busy)
+    if scope == :sweep, do: Settle.prune(name, listed)
   end
 
   defp in_scope(tables, :sweep), do: tables
@@ -444,6 +464,8 @@ defmodule Smolquery.StorageService.Scheduler do
       timed(:fresh, fn -> hour_lane(runtime, state, tables) end)
 
     swept = tables -- deferred
+
+    for {:ok, swap} <- hour, do: Settle.changed(runtime.name, swap.table)
 
     {quarantine, quarantined_groups} =
       Quarantine.adjusted_quarantine(

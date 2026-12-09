@@ -243,4 +243,15 @@ defmodule Smolquery.BufferService.ForceSealTest do
 
     assert ForceSeal.table(runtime, @table_a) == {:error, :not_owner}
   end
+
+  test "Client.depth/2 answers the unsealed depth on the table's owner", context do
+    name = start_buffer_service(context)
+
+    assert {:ok, owner, %{entries: 0, bytes: 0}} = Client.depth(name, @table_a)
+    assert owner == node()
+
+    {:ok, _ack} = Client.write_batch(name, @table_a, batch(1..2))
+    assert {:ok, _owner, %{entries: 1, bytes: bytes}} = Client.depth(name, @table_a)
+    assert bytes > 0
+  end
 end

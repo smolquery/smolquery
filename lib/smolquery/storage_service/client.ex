@@ -3,7 +3,8 @@ defmodule Smolquery.StorageService.Client do
   The only way into the storage service.
 
   It carries the signals the buffer service needs, a seal and a reconcile, and
-  one operator call, `compact/3`, a forced compaction pass (PL-84 D2). It
+  two operator calls: `compact/3`, a forced compaction pass (PL-84 D2), and
+  `background/2`, what each node knows of a table's background work (D3). It
   is a `Smolquery.BufferService.SealConsumer`, wired up as configuration rather
   than named in buffer code —
 
@@ -48,8 +49,10 @@ defmodule Smolquery.StorageService.Client do
   alias Smolquery.StorageService.Runtime
   alias Smolquery.StorageService.Scheduler
   alias Smolquery.StorageService.Sealer
+  alias Smolquery.StorageService.Settle
 
   @default_compact_timeout_ms 300_000
+  @background_timeout_ms 5_000
 
   @impl SealConsumer
   @spec seal_ready(keyword(), Store.table_ref(), SealConsumer.claim()) :: :ok
@@ -117,6 +120,32 @@ defmodule Smolquery.StorageService.Client do
     )
 
     by_node
+  end
+
+  @doc """
+  Every storage node's facts about `table_ref`'s background work
+  (`Smolquery.StorageService.Settle.read/2`): its last compaction pass, if
+  that pass left work, and its last seal or compaction commit (PL-84 D3).
+  ETS reads on each node; no node's scheduler is called, so a long merge
+  does not hold the answer.
+  """
+  @spec background(atom(), Store.table_ref()) ::
+          %{node() => {:ok, Settle.facts()} | {:error, :unavailable}}
+  def background(name, table_ref) do
+    name
+    |> Routing.resolve()
+    |> Routing.nodes()
+    |> Task.async_stream(&{&1, background_at(&1, name, table_ref)},
+      ordered: false,
+      timeout: :infinity
+    )
+    |> Map.new(fn {:ok, answer} -> answer end)
+  end
+
+  defp background_at(node, name, table_ref) do
+    {:ok, :erpc.call(node, Settle, :read, [name, table_ref], @background_timeout_ms)}
+  catch
+    :error, {:erpc, _unreachable} -> {:error, :unavailable}
   end
 
   defp compact_at(node, name, table_ref, timeout_ms) do

@@ -332,6 +332,17 @@ defmodule Smolquery.BufferService.Endpoint do
   end
 
   @doc """
+  The unsealed depth of `table_ref` on this node: entries and their bytes,
+  one counter lookup (`HotManifest.depth/2`).
+  """
+  @spec depth(atom(), Store.table_ref()) ::
+          {:ok, %{entries: non_neg_integer(), bytes: non_neg_integer()}} | {:error, term()}
+  def depth(name, table_ref) do
+    with {:ok, runtime} <- runtime(name),
+         do: {:ok, HotManifest.depth(runtime.manifest, table_ref)}
+  end
+
+  @doc """
   Force-seals `table_ref` on this node, its ring owner, and waits until every
   row it held at the call is sealed (`Smolquery.BufferService.ForceSeal.table/3`).
   """
