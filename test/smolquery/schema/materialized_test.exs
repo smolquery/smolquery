@@ -170,6 +170,17 @@ defmodule Smolquery.Schema.MaterializedTest do
                validate("version()", :string)
     end
 
+    test "a TIMESTAMPTZ_NS is a time-zoned type too (review of T-776)" do
+      for {expression, type} <- [
+            {"CAST(epoch_ms(ts_int) AS TIMESTAMPTZ_NS)", :timestamp},
+            {"year(CAST(epoch_ms(ts_int) AS TIMESTAMPTZ_NS))", :int64},
+            {"hour(CAST([epoch_ms(ts_int)] AS TIMESTAMPTZ_NS[])[1])", :int64}
+          ] do
+        assert {:error, {:invalid_materialized, {:zoned_type, "TIMESTAMPTZ_NS"}}} =
+                 validate(expression, type)
+      end
+    end
+
     test "a time-zone-dependent value is refused: a cast to TIMESTAMPTZ, or a function that yields one" do
       assert {:error, {:invalid_materialized, {:zoned_type, "TIMESTAMP WITH TIME ZONE"}}} =
                validate("CAST(epoch_ms(ts_int) AS TIMESTAMPTZ)::VARCHAR", :string)

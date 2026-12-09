@@ -87,7 +87,7 @@ defmodule Smolquery.Schema.Materialized do
   @denied_functions ~w(current_setting getvariable current_localtime current_localtimestamp
     to_timestamp timezone make_timestamptz version current_database current_schema
     current_schemas current_query current_user current_role session_user user)
-  @zoned_types ["TIMESTAMP WITH TIME ZONE", "TIME WITH TIME ZONE"]
+  @zoned_types ["TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ_NS", "TIME WITH TIME ZONE"]
   @probe_extensions [:json]
 
   @doc """
@@ -401,7 +401,7 @@ defmodule Smolquery.Schema.Materialized do
   end
 
   defp unzoned_result(typed) do
-    if String.contains?(typed, "WITH TIME ZONE"), do: refuse({:zoned_type, typed}), else: :ok
+    if String.contains?(typed, @zoned_types), do: refuse({:zoned_type, typed}), else: :ok
   end
 
   defp function_names(nodes) do
