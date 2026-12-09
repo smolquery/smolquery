@@ -320,6 +320,47 @@ defmodule Smolquery.IngestService.ClientTest do
 
       assert {:ok, []} = BufferService.Client.hot_manifest(buffer, @table)
     end
+
+    test "a refused first row counts every row of the body as rejected, as insert/4 does",
+         context do
+      %{name: name} = start_stack(context)
+      test = self()
+      handler = "first-row-refused-#{inspect(test)}"
+
+      :telemetry.attach(
+        handler,
+        [:smolquery, :ingest, :insert],
+        fn _event, measurements, _meta, _config ->
+          if self() == test, do: send(test, {:insert, measurements})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      body = ~s({"id":1.5}\n{"id":2.5}\n{"id":3.5}\n)
+
+      for opts <- [[], [row_count: 3]] do
+        assert {:ok, %{inserted: 0, errors: [%{index: 0}]}} =
+                 IngestService.Client.insert_ndjson(
+                   name,
+                   @table,
+                   body,
+                   [first_row: %{"id" => 1.5}] ++ opts
+                 )
+
+        assert_receive {:insert, %{accepted: 0, rejected: 3}}
+      end
+
+      assert {:ok, %{inserted: 0}} =
+               IngestService.Client.insert(name, @table, [
+                 %{"id" => 1.5},
+                 %{"id" => 2.5},
+                 %{"id" => 3.5}
+               ])
+
+      assert_receive {:insert, %{accepted: 0, rejected: 3}}
+    end
   end
 
   describe "batch_id (T-41)" do
