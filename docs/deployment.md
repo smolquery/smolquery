@@ -271,6 +271,15 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### 0.32.0: remote write goes to the buffer as NDJSON (T-774)
+
+**TL;DR.** The VictoriaMetrics edge writes a remote write block as NDJSON text, one series at a time, and no longer builds a map for each sample. The stored values and the answers are the same. Nothing to change on upgrade, but read the points about limits.
+
+- **What it gives.** The edge's step from a TSBS block to rows went from 43 to 14 µs of CPU for each sample. This is only that step: the buffer now checks the block once more before it writes it, which costs about 12 µs for each sample on the buffer node. No load rate is measured yet.
+- **Buffer byte limits hold more samples.** The buffer counts a block by its NDJSON bytes, not by the size of its terms: 3.1 MB and not 4.8 MB for a TSBS block. So `flush_max_bytes` and `backlog_max_bytes` hold about 1.5 times as many samples as before.
+- **In-flight bytes.** The edge's in-flight counter counts the inflated protobuf, not the NDJSON. Leave the limit headroom (see `docs/victoriametrics.md`).
+- **Label order.** New rows store the labels map sorted by name. A series with more than 32 labels that an earlier version wrote has its labels in another order. `/api/v1/series` and a PromQL `without (...)` aggregate now read a series the same in either order, so a query over the time of the upgrade counts each series once. A series with 32 labels or fewer is stored as before.
+
 ### 0.31.0: Phoenix LiveView 1.2.16 (T-778)
 
 **TL;DR.** Phoenix LiveView moves from 1.2.15 to 1.2.16, its fixed release for CVE-2026-144442 in `Phoenix.Component.dynamic_tag/1`. Nothing to change on upgrade.
