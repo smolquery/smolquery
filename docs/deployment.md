@@ -271,6 +271,16 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### 0.31.0: the engine is DuckDB 2.0.1 (T-776)
+
+**TL;DR.** The engine moves from DuckDB 2.0.0 to 2.0.1, a bug fix release. Data and catalogs stay as they are, and you can roll back. Nothing to change on upgrade.
+
+- **Data and catalog.** A 2.0.1 node reads, writes and compacts what a 2.0.0 node wrote, and a 2.0.0 node does the same with what 2.0.1 wrote. The catalog stays at DuckLake format 1.0. Checked with upgrades and rollbacks of a node, on SQLite and on Postgres metadata.
+- **Rolling out.** Nodes of both versions can run at the same time. A query that one version splits over nodes of the other gives the same answer. Burst runners take their DuckDB from their own image, so update the function with the nodes.
+- **Extensions.** An extension fits only its own DuckDB version. The images install the 2.0.1 files. A node with its own `SMOLQUERY_EXTENSION_DIRECTORY` needs the 2.0.1 files there before it starts, or network access to download them.
+- **Fewer threads to load an extension (T-415).** DuckDB 2.0.1 checks an extension file on the threads that it already has. DuckDB 2.0.0 started more threads for each load.
+- **`age` in a materialized column.** A new materialized column cannot use `age`, because with one argument it reads the clock. Columns that exist keep working. Use `date_diff` or a subtraction instead.
+
 ### 0.30.0: `hasToken` is 3 to 11 times faster (T-771)
 
 **TL;DR.** A word search with `hasToken` no longer splits every text into words. One count over 16M log rows on 8 cores went from 9.5 s to between 0.85 and 3.0 s. The answers are the same. Nothing to change on upgrade.

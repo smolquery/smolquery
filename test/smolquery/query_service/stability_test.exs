@@ -52,6 +52,12 @@ defmodule Smolquery.QueryService.StabilityTest do
     assert one(Stability.within_query_names_sql(names)) == ["now"]
   end
 
+  test "an overload that only the session's time zone moves does not make its name read the clock" do
+    names = ["+", "-", "date_trunc", "now", "timezone"]
+
+    assert one(Stability.within_query_names_sql(names)) == ["now"]
+  end
+
   test "the catalog says which names are anything but a scalar function" do
     names = ["lower", "round", "+", "bool_or", "stddev_samp", "theirs"]
 

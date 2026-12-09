@@ -29,7 +29,7 @@ jobs:
           path: |
             deps
             _build
-          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
+          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
       - run: mix deps.get

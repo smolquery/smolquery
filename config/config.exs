@@ -1,6 +1,6 @@
 import Config
 
-duckdb_driver_version = "2.0.0"
+duckdb_driver_version = "2.0.1"
 duckdb_target = :erlang.system_info(:system_architecture) |> to_string()
 
 duckdb_driver_url =
