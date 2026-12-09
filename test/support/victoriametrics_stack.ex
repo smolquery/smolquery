@@ -28,6 +28,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   alias Smolquery.Schema
   alias SmolqueryVictoriaMetrics.Router
   alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.Write
 
   @password "victoriametrics-stack-password"
   @table {"metrics", "samples"}
@@ -145,6 +146,27 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     end)
     |> put_req_header("authorization", "Bearer " <> @password)
     |> Router.call(stack.name)
+  end
+
+  @doc """
+  Writes one series, its labels with `__name__` among them and its samples
+  as `{timestamp_ms, value}`, as rows through the ingest service with the
+  labels as one Erlang map, as 0.31.0 wrote them. A map of more than 32
+  labels is in hash order, not sorted, and DuckDB stores its `MAP` in that
+  order.
+  """
+  def write_rows(stack, %{"__name__" => name} = labels, samples) do
+    others = Map.delete(labels, "__name__")
+    series = Write.fingerprint(name, Map.to_list(others))
+
+    rows =
+      for {timestamp_ms, value} <- samples do
+        {:ok, ts} = Write.timestamp(timestamp_ms)
+        %{"name" => name, "series" => series, "labels" => others, "ts" => ts, "value" => value}
+      end
+
+    {:ok, _result} = IngestService.Client.insert(stack.runtime.ingest_name, @table, rows)
+    :ok
   end
 
   defp timeseries({labels, samples}) do
