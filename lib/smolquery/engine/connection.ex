@@ -99,13 +99,10 @@ defmodule Smolquery.Engine.Connection do
 
   ## Extensions load one connection at a time per node
 
-  `LOAD` verifies an extension's signature, and DuckDB's
-  `ExtensionHelper::CheckExtensionSignature` is not safe to run from two
-  instances at once against the same extension directory: a burst of job
-  engines starting together threw a C++ exception inside it, which ended in
-  `std::terminate` and took the whole VM down, every job with it (T-415).
-  So every `INSTALL` and `LOAD` a connection runs, the `:extensions` list
-  at its start and `load_extensions/2` later, goes through
+  `LOAD` checks an extension's signature, which hashes the whole file, and a
+  burst of job engines starting together once took the VM down in it (T-415).
+  So every `INSTALL` and `LOAD` a connection runs, the `:extensions` list at
+  its start and `load_extensions/2` later, goes through
   `Smolquery.Engine.ExtensionLoader`, one connection at a time on this
   node, and the settings and statements that follow run outside it. What
   the loader does not see is an extension DuckDB autoloads at first use on

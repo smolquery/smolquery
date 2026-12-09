@@ -163,6 +163,10 @@ defmodule Smolquery.Telemetry do
       [:smolquery, :query, :job]          %{duration_ms}, meta %{state: :done | :failed | :cancelled}
       [:smolquery, :query, :engine]       %{duration_us}, meta %{source: :warm | :cold | :failed}
                                           — one per job or shard engine acquired (PL-50)
+      [:smolquery, :engine, :extension_load] %{duration_us, extensions}, meta %{check: :full,
+                                          result: :ok | :error}
+                                          — one per connection that loaded extensions, timed
+                                          after the node's queue (T-775)
       [:smolquery, :query, :file_cache, :decision]  %{uncached_bytes}, meta
                                           %{decision: :used | :bypassed | :off} — one per job
                                           that ran, done or failed, on a node with a file
@@ -331,6 +335,7 @@ defmodule Smolquery.Telemetry do
     [:smolquery, :query, :file_cache, :decision],
     [:smolquery, :query, :file_cache, :shard],
     [:smolquery, :query, :engine_probe],
+    [:smolquery, :engine, :extension_load],
     [:smolquery, :catalog, :op],
     [:smolquery, :catalog, :statement],
     [:smolquery, :catalog, :commit_attempt],
@@ -529,6 +534,12 @@ defmodule Smolquery.Telemetry do
       "Warm engines the pool probed, by outcome: ok, or stale and replaced (T-548).",
     "smolquery_query_engine_probe_microseconds_total" =>
       "Time the pool spent probing warm engines, by outcome; divide by probes for the mean.",
+    "smolquery_engine_extension_loads_total" =>
+      "Times a connection loaded its DuckDB extensions, by check (full: DuckDB checked the " <>
+        "signature of every file) and result (T-775).",
+    "smolquery_engine_extension_load_microseconds_total" =>
+      "Time spent loading DuckDB extensions, by check and result, without the wait for the " <>
+        "node's queue; divide by loads for the mean (T-775).",
     "smolquery_catalog_ops_total" =>
       "Catalog operations asked of the lake, by op and result (T-549).",
     "smolquery_catalog_op_microseconds_total" =>
@@ -1190,6 +1201,17 @@ defmodule Smolquery.Telemetry do
 
     bump(
       {"smolquery_query_engine_probe_microseconds_total", labels},
+      Map.get(measurements, :duration_us, 0)
+    )
+  end
+
+  def handle_event([:smolquery, :engine, :extension_load], measurements, meta, nil) do
+    labels = [check: Map.get(meta, :check, :unknown), result: Map.get(meta, :result, :unknown)]
+
+    bump({"smolquery_engine_extension_loads_total", labels}, 1)
+
+    bump(
+      {"smolquery_engine_extension_load_microseconds_total", labels},
       Map.get(measurements, :duration_us, 0)
     )
   end
