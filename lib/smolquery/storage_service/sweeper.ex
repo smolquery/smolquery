@@ -21,6 +21,11 @@ defmodule Smolquery.StorageService.Sweeper do
   scheduled, and `handle_tick/2` takes every message other than `:sweep`,
   answering as `handle_info/2` would. The compactor's fresh tick (T-627) is
   the one such timer.
+
+  A sweeper that answers calls other than `:sweep` defines `handle_request/3`,
+  answering as `handle_call/3` would. The compactor's forced pass of one
+  table (PL-84 D2) is the one such call. Without it, any other call answers
+  `{:error, :unknown_request}`.
   """
 
   @doc false
@@ -35,6 +40,16 @@ defmodule Smolquery.StorageService.Sweeper do
     if function_exported?(module, :handle_tick, 2),
       do: module.handle_tick(message, state),
       else: {:noreply, state}
+  end
+
+  @doc false
+  @spec request(module(), term(), GenServer.from(), state) ::
+          {:reply, term(), state} | {:noreply, state}
+        when state: var
+  def request(module, request, from, state) do
+    if function_exported?(module, :handle_request, 3),
+      do: module.handle_request(request, from, state),
+      else: {:reply, {:error, :unknown_request}, state}
   end
 
   @doc false
@@ -63,6 +78,8 @@ defmodule Smolquery.StorageService.Sweeper do
         {reply, state} = Sweeper.split_result(run(state), state)
         {:reply, reply, state}
       end
+
+      def handle_call(request, from, state), do: Sweeper.request(__MODULE__, request, from, state)
 
       @impl GenServer
       def handle_info(:sweep, state) do

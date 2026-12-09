@@ -137,6 +137,22 @@ defmodule Smolquery.StorageService.Scheduler do
   commit parks the table for `compact_interval_ms`, skipping its ticks
   until then.
 
+  ## A forced pass of one table (PL-84 D2)
+
+  `compact/3` runs one pass of a single table now, in this process, so it
+  never runs beside this node's sweep. It is the sweep's pass, hour lane
+  then span lane, over one table: the caps, the spill gate, the cooldowns and
+  the quarantine all hold, and learn from it as from a sweep. A force skips
+  the wait for the interval and nothing else, because the cooldown is what
+  keeps a merge that ran out of memory from running again at once (T-603,
+  T-622). A forced pass does not move the node-wide listing gauges.
+
+  A table waits for at most one forced pass per node. The request marks the
+  table in a table this process owns, and this process clears the mark when
+  the pass ends, so a caller that timed out and calls again gets
+  `{:error, :busy}` rather than a second pass queued in the mailbox. A
+  restarted scheduler starts with no marks.
+
   ## The parts
 
     * `Smolquery.StorageService.Scheduler.Planner`: which files of a table to
@@ -162,6 +178,7 @@ defmodule Smolquery.StorageService.Scheduler do
   alias Smolquery.StorageService.Scheduler.Job
   alias Smolquery.StorageService.Scheduler.Planner
   alias Smolquery.StorageService.Scheduler.Quarantine
+  alias Smolquery.StorageService.Sweeper
   alias Smolquery.Telemetry
 
   @enforce_keys [:runtime]
@@ -243,10 +260,59 @@ defmodule Smolquery.StorageService.Scheduler do
   @spec sweep(atom(), timeout()) :: {:ok, map()} | {:error, term()}
   def sweep(name, timeout \\ 60_000), do: GenServer.call(Runtime.scheduler(name), :sweep, timeout)
 
-  defp run(state) do
+  @doc """
+  Runs one pass of `table_ref` on this node now, and answers its report:
+  what was compacted and what failed, as `sweep/2` reports them, the
+  quarantined groups of this table only, and `more`, whether the pass left
+  work for another pass.
+
+  `{:error, :busy}` when a forced pass of the table already waits here,
+  `{:error, :timeout}` when the pass did not end within `timeout` (it goes
+  on), and `{:error, :unavailable}` when no scheduler runs here.
+  """
+  @spec compact(atom(), Catalog.table_ref(), timeout()) ::
+          {:ok, map()} | {:error, :busy | :timeout | :unavailable}
+  def compact(name, table_ref, timeout) do
+    marks = forced(name)
+
+    cond do
+      :ets.whereis(marks) == :undefined -> {:error, :unavailable}
+      :ets.insert_new(marks, {table_ref}) -> forced_pass(name, table_ref, timeout)
+      true -> {:error, :busy}
+    end
+  end
+
+  defp forced_pass(name, table_ref, timeout) do
+    with {:ok, report} <- GenServer.call(Runtime.scheduler(name), {:compact, table_ref}, timeout) do
+      {:ok, for_table(report, table_ref)}
+    end
+  catch
+    :exit, {:timeout, _call} -> {:error, :timeout}
+    :exit, {:noproc, _call} -> {:error, :unavailable}
+  end
+
+  defp for_table(report, table_ref) do
+    {:ok, prefix} = Store.prefix(table_ref)
+
+    quarantined =
+      Enum.filter(report.quarantined, fn [path | _paths] -> String.starts_with?(path, prefix) end)
+
+    more =
+      report.compacted != [] or
+        Enum.any?([report.deferred, report.span_waiting, report.span_deferred], &(&1 != []))
+
+    %{report | quarantined: quarantined} |> Map.put(:more, more)
+  end
+
+  defp forced(name), do: Module.concat(Runtime.scheduler(name), "Forced")
+
+  defp run(state), do: pass(state, :sweep)
+
+  defp pass(state, scope) do
     runtime = spill_gated(state.runtime, spill_free())
 
-    with {:ok, tables} <- Catalog.tables(runtime.catalog) do
+    with {:ok, listed} <- Catalog.tables(runtime.catalog) do
+      tables = in_scope(listed, scope)
       {cooling, due} = Enum.split_with(tables, &Backoff.cooling_down?(state.cooldowns, &1))
       {hour, listings, deferred, stopped} = timed(:hour, fn -> hour_lane(runtime, state, due) end)
       swept = due -- deferred
@@ -286,7 +352,7 @@ defmodule Smolquery.StorageService.Scheduler do
       span_cooldowns =
         Backoff.adjusted_span_cooldowns(state.span_cooldowns, span_swept, span, runtime)
 
-      gauged(listings, span_waiting, span_cooling)
+      if scope == :sweep, do: gauged(listings, span_waiting, span_cooling)
 
       report = %{
         compacted: for({:ok, swap} <- outcomes, do: swap),
@@ -309,14 +375,38 @@ defmodule Smolquery.StorageService.Scheduler do
            cooldowns: cooldowns,
            span_cooldowns: span_cooldowns,
            span_widths: span_widths,
-           fresh: Planner.fresh_tables(listings, runtime)
+           fresh: fresh_after(state.fresh, Planner.fresh_tables(listings, runtime), scope)
        }}
     end
   end
 
+  defp in_scope(tables, :sweep), do: tables
+  defp in_scope(tables, {:table, table_ref}), do: Enum.filter(tables, &(&1 == table_ref))
+
+  defp fresh_after(_fresh, found, :sweep), do: found
+
+  defp fresh_after(fresh, found, {:table, table_ref}),
+    do: fresh |> MapSet.delete(table_ref) |> MapSet.union(found)
+
   @doc false
   @spec on_start(%__MODULE__{}) :: %__MODULE__{}
-  def on_start(state), do: schedule_fresh(state)
+  def on_start(state) do
+    :ets.new(forced(state.runtime.name), [:named_table, :public, :set])
+
+    schedule_fresh(state)
+  end
+
+  @doc false
+  @spec handle_request(term(), GenServer.from(), %__MODULE__{}) ::
+          {:reply, term(), %__MODULE__{}}
+  def handle_request({:compact, table_ref}, _from, state) do
+    {reply, state} = Sweeper.split_result(pass(state, {:table, table_ref}), state)
+    :ets.delete(forced(state.runtime.name), table_ref)
+
+    {:reply, reply, state}
+  end
+
+  def handle_request(_request, _from, state), do: {:reply, {:error, :unknown_request}, state}
 
   @doc false
   @spec handle_tick(term(), %__MODULE__{}) :: {:noreply, %__MODULE__{}}

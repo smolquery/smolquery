@@ -2,7 +2,8 @@ defmodule Smolquery.StorageService.Client do
   @moduledoc """
   The only way into the storage service.
 
-  Today it carries one call, the one the buffer service needs: a seal signal. It
+  It carries the signals the buffer service needs, a seal and a reconcile, and
+  one operator call, `compact/3`, a forced compaction pass (PL-84 D2). It
   is a `Smolquery.BufferService.SealConsumer`, wired up as configuration rather
   than named in buffer code —
 
@@ -45,7 +46,10 @@ defmodule Smolquery.StorageService.Client do
   alias Smolquery.Segments.Store
   alias Smolquery.StorageService.Routing
   alias Smolquery.StorageService.Runtime
+  alias Smolquery.StorageService.Scheduler
   alias Smolquery.StorageService.Sealer
+
+  @default_compact_timeout_ms 300_000
 
   @impl SealConsumer
   @spec seal_ready(keyword(), Store.table_ref(), SealConsumer.claim()) :: :ok
@@ -70,6 +74,61 @@ defmodule Smolquery.StorageService.Client do
       Sealer.reconcile_released(name, table_ref, claim, owner)
     else
       report_missing(name, table_ref, claim.ids)
+    end
+  end
+
+  @doc """
+  Runs one compaction pass of `table_ref` now, on every storage node at once,
+  and answers each node's result (PL-84 D2).
+
+  Compaction is owned per time bucket, so every node owns a part of the
+  table; each runs `Smolquery.StorageService.Scheduler.compact/3`. A node's
+  answer is its pass report, with `more` set when the pass left work for
+  another, or `{:error, :busy | :timeout | :unavailable}`. `:timeout_ms`
+  bounds each node's pass (default #{@default_compact_timeout_ms}); a merge
+  cannot be cancelled, so a pass past it goes on.
+  """
+  @spec compact(atom(), Store.table_ref(), keyword()) ::
+          %{node() => {:ok, map()} | {:error, :busy | :timeout | :unavailable}}
+  def compact(name, table_ref, opts \\ []) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_compact_timeout_ms)
+    started = System.monotonic_time(:microsecond)
+
+    by_node =
+      name
+      |> Routing.resolve()
+      |> Routing.nodes()
+      |> Task.async_stream(&{&1, compact_at(&1, name, table_ref, timeout_ms)},
+        ordered: false,
+        timeout: :infinity
+      )
+      |> Map.new(fn {:ok, answer} -> answer end)
+
+    :telemetry.execute(
+      [:smolquery, :force, :compact],
+      %{duration_us: System.monotonic_time(:microsecond) - started},
+      %{result: compact_result(by_node)}
+    )
+
+    by_node
+  end
+
+  defp compact_at(node, name, table_ref, timeout_ms) do
+    :erpc.call(node, Scheduler, :compact, [name, table_ref, timeout_ms], timeout_ms + 5_000)
+  catch
+    :error, {:erpc, :timeout} -> {:error, :timeout}
+    :error, {:erpc, _unreachable} -> {:error, :unavailable}
+  end
+
+  defp compact_result(by_node) do
+    errors = for {_node, {:error, reason}} <- by_node, do: reason
+
+    cond do
+      by_node == %{} -> :unavailable
+      errors == [] -> :ok
+      :unavailable in errors -> :unavailable
+      :timeout in errors -> :timeout
+      true -> :busy
     end
   end
 

@@ -83,6 +83,12 @@ defmodule Smolquery.StorageService.Routing do
   def owner(%__MODULE__{ring: ring}, key), do: Ring.owner(ring, key)
 
   @doc """
+  Every storage node in the ring.
+  """
+  @spec nodes(t()) :: [node()]
+  def nodes(%__MODULE__{ring: ring}), do: Ring.nodes(ring)
+
+  @doc """
   Whether this node owns `key`'s work right now.
   """
   @spec own?(t(), key()) :: boolean()
