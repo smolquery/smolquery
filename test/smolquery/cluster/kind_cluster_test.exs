@@ -105,6 +105,17 @@ defmodule Smolquery.Cluster.KindClusterTest do
       end
     end
 
+    test "the node's user cannot change the extension files of the image (T-775)" do
+      checked =
+        "{:ok, uid} = Smolquery.Engine.ExtensionFile.node_user(); " <>
+          "files = Path.wildcard(~s(/app/duckdb-extensions/*/*/*.duckdb_extension)); " <>
+          "IO.puts(files != [] and Enum.all?(files, &Smolquery.Engine.ExtensionFile.protected?(&1, uid)))"
+
+      for pod <- ["smolquery-api-0", "smolquery-buffer-0", "smolquery-storage-0"] do
+        assert Kind.rpc!(pod, checked) == "true", pod
+      end
+    end
+
     test "answers a query whose tables two different buffer nodes own", context do
       %{dataset: dataset, first: first, second: second, tables: tables} = context
 

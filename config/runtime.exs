@@ -762,6 +762,19 @@ if directory = System.get_env("SMOLQUERY_EXTENSION_DIRECTORY") do
   config :smolquery, :extension_directory, directory
 end
 
+# `SMOLQUERY_EXTENSION_CHECK` (T-775) is how often DuckDB checks the signature
+# of an extension's file for a job engine: on `every_load`, the default, or
+# `once` per start of the node. `once` takes effect only for files the node's
+# user cannot change (`Smolquery.Engine.ExtensionLoader`).
+if check = System.get_env("SMOLQUERY_EXTENSION_CHECK") do
+  config :smolquery,
+         :extension_check,
+         Smolquery.RuntimeConfig.enum!("SMOLQUERY_EXTENSION_CHECK", check, [
+           {"every_load", :every_load},
+           {"once", :once}
+         ])
+end
+
 # T-706: how a query's bytes are accounted. `SMOLQUERY_QUERY_READ_BYTES` is
 # whether every shard engine and the job engine measure what they fetched
 # over HTTP; `SMOLQUERY_QUERY_BYTES_ACCOUNTING` is which number a query is

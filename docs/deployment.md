@@ -271,6 +271,16 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### 0.32.0: DuckDB can check the extension files once per node (T-775)
+
+**TL;DR.** A new setting, `SMOLQUERY_EXTENSION_CHECK=once`, makes a query's engine start with about 5% of the CPU. It is off by default, and nothing changes on upgrade.
+
+- **What it does.** DuckDB checks the signature of an extension's file by hashing all of it, for every engine. With `once`, it does so for the first engine after the node starts, and later engines load the same, unchanged files without a second check. The check is on again before an engine runs any SQL.
+- **What it gives.** On 8 arm64 cores with 7 extensions, one engine start went from 1,186 to 57 ms of CPU and from 218 to 32 ms. A single query on an idle node gains less, because a warm engine is ready for it.
+- **What it needs.** The node's user must not own the extension files or be able to change them, as in the image. A node that runs as root, or that installs its extensions itself, behaves as with `every_load`.
+- **How to see it.** `smolquery_engine_extension_loads_total{check}` counts `full` and `once` loads. After the start of a node, almost all job engines should count as `once`.
+- **The way back.** Unset the variable or set `every_load`, and restart the node.
+
 ### 0.31.0: the engine is DuckDB 2.0.1 (T-776)
 
 **TL;DR.** The engine moves from DuckDB 2.0.0 to 2.0.1, a bug fix release. Data and catalogs stay as they are, and you can roll back. Nothing to change on upgrade.

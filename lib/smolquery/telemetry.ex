@@ -163,7 +163,7 @@ defmodule Smolquery.Telemetry do
       [:smolquery, :query, :job]          %{duration_ms}, meta %{state: :done | :failed | :cancelled}
       [:smolquery, :query, :engine]       %{duration_us}, meta %{source: :warm | :cold | :failed}
                                           — one per job or shard engine acquired (PL-50)
-      [:smolquery, :engine, :extension_load] %{duration_us, extensions}, meta %{check: :full,
+      [:smolquery, :engine, :extension_load] %{duration_us, extensions}, meta %{check: :full | :once,
                                           result: :ok | :error}
                                           — one per connection that loaded extensions, timed
                                           after the node's queue (T-775)
@@ -536,7 +536,7 @@ defmodule Smolquery.Telemetry do
       "Time the pool spent probing warm engines, by outcome; divide by probes for the mean.",
     "smolquery_engine_extension_loads_total" =>
       "Times a connection loaded its DuckDB extensions, by check (full: DuckDB checked the " <>
-        "signature of every file) and result (T-775).",
+        "signature of every file; once: it had checked them before) and result (T-775).",
     "smolquery_engine_extension_load_microseconds_total" =>
       "Time spent loading DuckDB extensions, by check and result, without the wait for the " <>
         "node's queue; divide by loads for the mean (T-775).",

@@ -52,11 +52,23 @@ defmodule Smolquery.QueryService.JobEngine do
   makes it an absolute floor; `Smolquery.QueryService.FileCache` is the real
   bound. And `LOAD` switches DuckDB's own external file cache off for the
   whole engine, the hot tier included, so it is switched back on.
+
+  ## Extensions checked once (T-775)
+
+  With the application key `:extension_check` set to `:once`, an engine whose
+  extensions DuckDB has checked on this node starts on a database that
+  `Smolquery.Engine.ExtensionLoader.open_checked/3` loaded without a second
+  check. The database has its check on when it gets here, before any setting,
+  secret or statement of the bootstrap. In every other case the engine checks
+  each file itself.
   """
+
+  require Logger
 
   alias Smolquery.DuckDB
   alias Smolquery.Engine.Canceller
   alias Smolquery.Engine.Connection
+  alias Smolquery.Engine.ExtensionLoader
   alias Smolquery.EngineSecrets
   alias Smolquery.Identifier
   alias Smolquery.QueryService.EnginePool
@@ -163,8 +175,8 @@ defmodule Smolquery.QueryService.JobEngine do
   """
   @spec start(keyword()) :: {:ok, t()} | {:error, term()}
   def start(opts) do
-    with {:ok, database} <- DuckDB.start_link() do
-      case Connection.start_link([{:database, database} | opts]) do
+    with {:ok, database, loaded?} <- open(Keyword.get(opts, :extensions, [])) do
+      case Connection.start_link([database: database, extensions_loaded: loaded?] ++ opts) do
         {:ok, connection} ->
           with_canceller(database, connection, bootstrap(opts))
 
@@ -174,6 +186,26 @@ defmodule Smolquery.QueryService.JobEngine do
           {:error, reason}
       end
     end
+  end
+
+  defp open(extensions) do
+    case ExtensionLoader.open_checked(extensions) do
+      {:ok, database} ->
+        {:ok, database, true}
+
+      {:error, reason} ->
+        log_unless_unchecked(reason)
+        with {:ok, database} <- DuckDB.start_link(), do: {:ok, database, false}
+    end
+  end
+
+  defp log_unless_unchecked(:unchecked), do: :ok
+
+  defp log_unless_unchecked(reason) do
+    Logger.warning(
+      "a job engine could not load its extensions from the files DuckDB checked before, " <>
+        "so DuckDB checks them again: #{inspect(reason)}"
+    )
   end
 
   defp bootstrap(opts) do

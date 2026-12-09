@@ -61,10 +61,30 @@ defmodule Smolquery.Engine.ExtensionLoader do
   `checked?/3` reads each identity and each right again. The list is kept per
   folder and per list of extensions, and both come from the node's
   configuration, so there are as many entries as engines of a different kind.
+
+  ## A database that skips the check
+
+  DuckDB checks a file on every `LOAD` and keeps no result, about 100 to 300 ms
+  of CPU for each extension of each job's engine. `open_checked/3` opens a
+  database that loads a checked list without it:
+
+    1. the database opens with `allow_unsigned_extensions` on, and with autoload
+       and autoinstall off, so nothing but the list is loaded and nothing is
+       downloaded;
+    2. the loader compares the files once more and runs a `LOAD` for each
+       extension, and no `INSTALL`;
+    3. it turns `allow_unsigned_extensions` off and reads it back. DuckDB never
+       turns it on again in a running database;
+    4. autoload and autoinstall go back to what DuckDB sets by itself.
+
+  Only then does the caller get the database, so no database with its check off
+  leaves this module. If a step fails the database is killed, and the caller
+  opens one that checks every file.
   """
 
   use GenServer
 
+  alias Smolquery.DuckDB
   alias Smolquery.Engine.ExtensionFile
   alias Smolquery.Telemetry
 
@@ -76,6 +96,12 @@ defmodule Smolquery.Engine.ExtensionLoader do
            "coalesce(list(install_path) FILTER (loaded), []) AS loaded " <>
            "FROM duckdb_extensions() " <>
            "WHERE (installed OR loaded) AND install_mode IS DISTINCT FROM 'STATICALLY_LINKED'"
+
+  @check_off [
+    allow_unsigned_extensions: "true",
+    autoload_known_extensions: "false",
+    autoinstall_known_extensions: "false"
+  ]
 
   @typedoc """
   A DuckDB extension: a core one by name, or `{name, :community}` for one
@@ -89,8 +115,9 @@ defmodule Smolquery.Engine.ExtensionLoader do
   ## Options
 
     * `:name` — the name to register under, this module's by default
-    * `:check` — `:every_load`, the default, or `:once` to remember the files
-      DuckDB checked
+    * `:check` — `:every_load`, or `:once` to remember the files DuckDB
+      checked; the application key `:extension_check` by default, and
+      `:every_load` without it
     * `:protected?` — whether the node's user is kept from changing the file
       at a path, `Smolquery.Engine.ExtensionFile.protected?/2` by default
     * `:settled_after` — how many seconds a file must be unchanged before a load
@@ -127,7 +154,11 @@ defmodule Smolquery.Engine.ExtensionLoader do
   answers.
   """
   @spec checked?(GenServer.server(), Path.t() | nil, [extension()]) :: boolean()
-  def checked?(loader \\ __MODULE__, directory, extensions) do
+  def checked?(loader \\ __MODULE__, directory, extensions)
+
+  def checked?(_loader, _directory, []), do: false
+
+  def checked?(loader, directory, extensions) do
     case GenServer.whereis(loader) do
       nil -> false
       pid -> GenServer.call(pid, {:checked?, directory, extensions}, :infinity)
@@ -136,9 +167,51 @@ defmodule Smolquery.Engine.ExtensionLoader do
     :exit, _loader_exited -> false
   end
 
+  @doc """
+  Opens a database with `extensions` loaded from the node's extension folder
+  and its check on, without checking files DuckDB has checked already.
+
+  `{:error, :unchecked}` when `checked?/3` says no, which is every time with
+  `:every_load`; any other error when a step failed. Either way no database is
+  left, and the caller is not linked to one. `database_options` go to
+  `Smolquery.DuckDB.start_link/1`.
+  """
+  @spec open_checked(GenServer.server(), [extension()], keyword()) ::
+          {:ok, pid()} | {:error, term()}
+  def open_checked(loader \\ __MODULE__, extensions, database_options \\ []) do
+    directory = Application.get_env(:smolquery, :extension_directory)
+
+    if checked?(loader, directory, extensions),
+      do: open_without_check(loader, directory, extensions, database_options),
+      else: {:error, :unchecked}
+  end
+
+  defp open_without_check(loader, directory, extensions, database_options) do
+    options = [{:extension_directory, directory} | @check_off] ++ database_options
+
+    with {:ok, database} <- DuckDB.start_link(options) do
+      case load_checked(loader, database, directory, extensions) do
+        :ok ->
+          {:ok, database}
+
+        {:error, reason} ->
+          Process.unlink(database)
+          Process.exit(database, :kill)
+
+          {:error, reason}
+      end
+    end
+  end
+
+  defp load_checked(loader, database, directory, extensions) do
+    GenServer.call(loader, {:load_checked, database, directory, extensions}, :infinity)
+  catch
+    :exit, reason -> {:error, {:loader_exited, reason}}
+  end
+
   @impl true
   def init(opts) do
-    check = Keyword.get(opts, :check, :every_load)
+    check = Keyword.get_lazy(opts, :check, &configured_check/0)
     protected? = Keyword.get_lazy(opts, :protected?, fn -> protected_by_default(check) end)
 
     {:ok,
@@ -166,15 +239,23 @@ defmodule Smolquery.Engine.ExtensionLoader do
     end
   end
 
-  def handle_call({:checked?, directory, extensions}, _from, state) do
-    case state.checked do
-      %{{^directory, ^extensions} => identities} ->
-        {:reply, Enum.all?(identities, &unchanged?(&1, state.protected?)), state}
+  def handle_call({:checked?, directory, extensions}, _from, state),
+    do: {:reply, still_checked?(state, {directory, extensions}), state}
 
-      _never_checked ->
-        {:reply, false, state}
+  def handle_call({:load_checked, database, directory, extensions}, _from, state) do
+    if still_checked?(state, {directory, extensions}),
+      do: {:reply, apart(fn -> timed_without_check(database, extensions) end), state},
+      else: {:reply, {:error, :unchecked}, state}
+  end
+
+  defp still_checked?(state, key) do
+    case state.checked do
+      %{^key => identities} -> Enum.all?(identities, &unchanged?(&1, state.protected?))
+      _never_checked -> false
     end
   end
+
+  defp configured_check, do: Application.get_env(:smolquery, :extension_check, :every_load)
 
   defp protected_by_default(:every_load), do: fn _path -> false end
 
@@ -252,22 +333,52 @@ defmodule Smolquery.Engine.ExtensionLoader do
     end
   end
 
-  defp timed(adbc, extensions) do
+  defp timed(adbc, extensions),
+    do: reported(:full, extensions, fn -> load_each(adbc, extensions, &install_and_load/3) end)
+
+  defp timed_without_check(database, extensions),
+    do: reported(:once, extensions, fn -> load_without_check(database, extensions) end)
+
+  defp reported(check, extensions, fun) do
     Telemetry.span(
       [:smolquery, :engine, :extension_load],
-      &{%{extensions: length(extensions)}, %{check: :full, result: result(&1)}},
-      fn -> load_each(adbc, extensions) end
+      &{%{extensions: length(extensions)}, %{check: check, result: result(&1)}},
+      fun
     )
+  end
+
+  defp load_without_check(database, extensions) do
+    with {:ok, adbc} <- Adbc.Connection.start_link(database: database),
+         :ok <- load_each(adbc, extensions, &load_only/3),
+         {:ok, _off} <- Adbc.Connection.query(adbc, "SET allow_unsigned_extensions = false"),
+         :ok <- check_on(adbc),
+         {:ok, _set} <- Adbc.Connection.query(adbc, "RESET autoload_known_extensions"),
+         {:ok, _set} <- Adbc.Connection.query(adbc, "RESET autoinstall_known_extensions") do
+      :ok
+    end
+  end
+
+  defp check_on(adbc) do
+    with {:ok, result} <-
+           Adbc.Connection.query(
+             adbc,
+             "SELECT current_setting('allow_unsigned_extensions') AS unsigned"
+           ) do
+      case Adbc.Result.to_map(result) do
+        %{"unsigned" => [false]} -> :ok
+        _still_off -> {:error, :check_still_off}
+      end
+    end
   end
 
   defp result(:ok), do: :ok
   defp result(_failed_or_raised), do: :error
 
-  defp load_each(adbc, extensions) do
+  defp load_each(adbc, extensions, load) do
     Enum.reduce_while(extensions, :ok, fn extension, :ok ->
       {name, source} = source(extension)
 
-      case install_and_load(adbc, name, source) do
+      case load.(adbc, name, source) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:extension_failed, name, reason}}}
       end
@@ -278,11 +389,14 @@ defmodule Smolquery.Engine.ExtensionLoader do
   defp source(extension), do: {to_string(extension), ""}
 
   defp install_and_load(adbc, name, source) do
-    with {:ok, _installed} <- Adbc.Connection.query(adbc, "INSTALL #{name}#{source}"),
-         {:ok, _loaded} <- Adbc.Connection.query(adbc, "LOAD #{name}") do
-      :ok
+    with {:ok, _installed} <- Adbc.Connection.query(adbc, "INSTALL #{name}#{source}") do
+      load_only(adbc, name, source)
     end
   catch
     :exit, reason -> {:error, {:connection_exited, reason}}
+  end
+
+  defp load_only(adbc, name, _source) do
+    with {:ok, _loaded} <- Adbc.Connection.query(adbc, "LOAD #{name}"), do: :ok
   end
 end
