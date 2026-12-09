@@ -60,14 +60,14 @@ defmodule Smolquery.QueryService.Fold do
     call itself, under casts, `+` or `-` a clock-free amount, `date_trunc`,
     `toDateTime`, `toDateTime64` — and the pruner takes it as a lower bound
     only.
-  - `:floored` is a `TIMESTAMP_NS`, which arrives cut to the microsecond. A
-    lower bound cut short keeps a little more. The pruner adds the
-    microsecond back before it uses one as an upper bound.
+  - `:floored` is a `TIMESTAMP_NS` or a `TIMESTAMPTZ_NS`, which arrives cut to
+    the microsecond. A lower bound cut short keeps a little more. The pruner
+    adds the microsecond back before it uses one as an upper bound.
 
-  A `TIMESTAMP WITH TIME ZONE` is compared with a plain timestamp column in
-  the engine's `TimeZone`, and arrives here as its UTC instant. The two are
-  the same bound only when that zone is UTC, so in any other zone such a
-  value is dropped.
+  A `TIMESTAMP WITH TIME ZONE` or a `TIMESTAMPTZ_NS` is compared with a plain
+  timestamp column in the engine's `TimeZone`, and arrives here as its UTC
+  instant. The two are the same bound only when that zone is UTC, so in any
+  other zone such a value is dropped.
 
   ## An expression that does not return
 
@@ -95,6 +95,8 @@ defmodule Smolquery.QueryService.Fold do
   @clock_macros ~w(now64)
   @rising_over_first ~w(todatetime todatetime64)
   @utc ~w(UTC Etc/UTC)
+  @zoned ["TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ_NS"]
+  @nanosecond ~w(TIMESTAMP_NS TIMESTAMPTZ_NS)
   @no_autoload [
     "SET autoinstall_known_extensions = false",
     "SET autoload_known_extensions = false"
@@ -286,11 +288,11 @@ defmodule Smolquery.QueryService.Fold do
     end
   end
 
-  defp tagged({_expression, _kind, _value, "TIMESTAMP WITH TIME ZONE"}, zone)
-       when zone not in @utc,
+  defp tagged({_expression, _kind, _value, type}, zone)
+       when type in @zoned and zone not in @utc,
        do: []
 
-  defp tagged({expression, :fixed, value, "TIMESTAMP_NS"}, _zone),
+  defp tagged({expression, :fixed, value, type}, _zone) when type in @nanosecond,
     do: [{Ast.shape(expression), {:floored, value}}]
 
   defp tagged({expression, kind, value, _type}, _zone),

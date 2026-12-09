@@ -223,6 +223,27 @@ defmodule Smolquery.QueryService.FoldTest do
       end
     end
 
+    test "a TIMESTAMPTZ_NS bound is cut to the microsecond too, and is a bound only in UTC (review of T-776)" do
+      literal = "CAST('2026-09-19 10:11:00.123456789' AS TIMESTAMPTZ_NS)"
+
+      for bound <- [literal, "#{literal} + INTERVAL 0 SECOND"] do
+        below = "SELECT * FROM analytics.events WHERE ts < #{bound}"
+
+        assert conjuncts(below) == %{@events => [{"ts", :lt, ~N[2026-09-19 10:11:00.123457]}]}
+
+        assert conjuncts("SELECT * FROM analytics.events WHERE ts >= #{bound}") ==
+                 %{@events => [{"ts", :ge, ~N[2026-09-19 10:11:00.123456]}]}
+
+        Engine.query!(@engine, "SET TimeZone = 'America/Phoenix'")
+
+        try do
+          assert conjuncts(below) == %{}
+        after
+          Engine.query!(@engine, "SET TimeZone = 'UTC'")
+        end
+      end
+    end
+
     test "every ClickHouse macro that reads the clock is known to read it" do
       reading =
         for statement <- ClickHouseFunctions.statements(),
