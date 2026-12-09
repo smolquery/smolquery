@@ -226,6 +226,22 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
       refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
     end
 
+    test "is false when the loader exits before it answers", %{folder: folder} do
+      {:ok, loader} = GenServer.start(ExtensionLoader, check: :once, protected?: &any/1)
+      :sys.suspend(loader)
+
+      asked =
+        Task.async(fn -> ExtensionLoader.checked?(loader, folder.directory, [folder.good]) end)
+
+      assert Eventually.until(fn ->
+               Process.info(loader, :message_queue_len) == {:message_queue_len, 1}
+             end)
+
+      Process.exit(loader, :kill)
+
+      refute Task.await(asked)
+    end
+
     test "is false after the loader starts again", %{folder: folder} do
       loader = once!()
       assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
