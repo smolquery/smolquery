@@ -280,6 +280,8 @@ One note per release, newest first.
 - **Extensions.** An extension fits only its own DuckDB version. The images install the 2.0.1 files. A node with its own `SMOLQUERY_EXTENSION_DIRECTORY` needs the 2.0.1 files there before it starts, or network access to download them.
 - **Fewer threads to load an extension (T-415).** DuckDB 2.0.1 checks an extension file on the threads that it already has. DuckDB 2.0.0 started more threads for each load.
 - **`age` in a materialized column.** A new materialized column cannot use `age`, because with one argument it reads the clock. Columns that exist keep working. Use `date_diff` or a subtraction instead.
+- **A `TIMESTAMPTZ_NS` bound keeps the files it needs.** A filter such as `ts < CAST('… .123456789' AS TIMESTAMPTZ_NS)` could skip the file whose first row is in that microsecond, and the answer then missed that row. Such a bound is now cut to the microsecond in the safe direction, as a `TIMESTAMP_NS` bound already was.
+- **`TIMESTAMPTZ_NS` in a materialized column.** A new materialized column cannot cast to `TIMESTAMPTZ_NS`, the same as to the other types with a time zone. DuckDB 2.0.0 has fewer functions for this type, so such a column can fail on a 2.0.0 node during a rollout or after a rollback.
 
 ### 0.30.0: `hasToken` is 3 to 11 times faster (T-771)
 
