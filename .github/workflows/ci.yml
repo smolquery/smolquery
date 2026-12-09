@@ -26,7 +26,7 @@ jobs:
           path: |
             deps
             _build
-          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
+          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
       - run: mix deps.get
@@ -49,7 +49,7 @@ jobs:
           path: |
             deps
             _build
-          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
+          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
       - run: mix deps.get
@@ -97,14 +97,14 @@ jobs:
           path: |
             deps
             _build
-          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
+          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
       - name: Cache DuckDB extensions
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.duckdb
-          key: duckdb-${{ runner.os }}-${{ hashFiles('mix.lock') }}
+          key: duckdb-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
 
       # The vmagent integration test downloads a 143 MB release tarball into
       # this directory; the key names the version the test pins (@version).
@@ -155,7 +155,7 @@ jobs:
           path: |
             deps
             _build
-          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
+          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
       - name: Cache PLTs

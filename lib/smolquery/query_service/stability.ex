@@ -14,10 +14,13 @@ defmodule Smolquery.QueryService.Stability do
 
   `CONSISTENT` and `CONSISTENT_WITHIN_QUERY` are stable. The second reads
   something that moves between statements, the clock above all, and what a
-  reader may do with such an answer is the reader's to say.
+  reader may do with such an answer is the reader's to say. An overload that
+  only the session's time zone moves is `CONSISTENT` here
+  (`Smolquery.Engine.FunctionStability`).
   """
 
   alias Smolquery.Engine.Ast
+  alias Smolquery.Engine.FunctionStability
   alias Smolquery.Identifier
   alias Smolquery.QueryService.ClickHouseFunctions
 
@@ -68,7 +71,7 @@ defmodule Smolquery.QueryService.Stability do
   """
   @spec within_query_names_sql([String.t()]) :: String.t()
   def within_query_names_sql(names),
-    do: names_sql(names, "stability = 'CONSISTENT_WITHIN_QUERY'")
+    do: names_sql(names, "#{FunctionStability.sql()} = 'CONSISTENT_WITHIN_QUERY'")
 
   @doc """
   A scalar SQL expression: the list of `names` the catalog has as anything

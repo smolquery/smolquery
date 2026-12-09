@@ -107,7 +107,7 @@ received value, and the accepted shape.
 
 ### Engine and the write path
 
-The build packages DuckDB 2.0.0 through ADBC (Arrow Database Connectivity)
+The build packages DuckDB 2.0.1 through ADBC (Arrow Database Connectivity)
 0.12.1. Every database process uses that same driver version. The build target
 selects the compile-time asset, one of DuckDB's `duckdb-shared-libs-*.tar.gz`
 release archives. macOS uses the universal asset. Linux GNU uses the matching

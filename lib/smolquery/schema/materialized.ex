@@ -28,7 +28,9 @@ defmodule Smolquery.Schema.Materialized do
      stray semicolon cannot survive the round trip.
   2. Every function is a *scalar* function — never an aggregate, a table
      function or a macro — and `CONSISTENT` in `duckdb_functions().stability`,
-     every overload of it. That is what makes L5 sound — a rewrite recomputes
+     every overload of it, where an overload that only the session's time zone
+     moves counts as consistent (`Smolquery.Engine.FunctionStability`). That is
+     what makes L5 sound — a rewrite recomputes
      the value, so it must be the same value — and what refuses `now()`
      (`CONSISTENT_WITHIN_QUERY`), `random()` and `gen_random_uuid()`
      (`VOLATILE`). What DuckDB calls consistent but reads the clock, the
@@ -60,6 +62,7 @@ defmodule Smolquery.Schema.Materialized do
 
   alias Smolquery.Engine
   alias Smolquery.Engine.Ast
+  alias Smolquery.Engine.FunctionStability
   alias Smolquery.Identifier
   alias Smolquery.Schema
   alias Smolquery.Schema.Field
@@ -291,7 +294,7 @@ defmodule Smolquery.Schema.Materialized do
 
     sql =
       "SELECT function_name, list(DISTINCT function_type), " <>
-        "list(DISTINCT coalesce(stability, 'UNKNOWN')) FILTER (WHERE function_type = 'scalar') " <>
+        "list(DISTINCT coalesce(#{FunctionStability.sql()}, 'UNKNOWN')) FILTER (WHERE function_type = 'scalar') " <>
         "FROM duckdb_functions() WHERE function_name IN (#{placeholders}) GROUP BY ALL"
 
     with {:ok, %{rows: rows}} <- Engine.query(engine, sql, functions) do

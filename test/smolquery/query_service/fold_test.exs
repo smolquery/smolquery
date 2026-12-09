@@ -51,6 +51,10 @@ defmodule Smolquery.QueryService.FoldTest do
             {"TIMESTAMP '2026-09-19 10:11:00' + INTERVAL 5 MINUTE",
              ~N[2026-09-19 10:16:00.000000]},
             {"CAST('2026-09-19' AS DATE) + 1", ~D[2026-09-20]},
+            {"date_trunc('hour', TIMESTAMP '2026-09-19 10:11:00')",
+             ~N[2026-09-19 10:00:00.000000]},
+            {"TIMESTAMP '2026-09-19 10:11:00' AT TIME ZONE 'America/Phoenix'",
+             ~N[2026-09-19 17:11:00.000000]},
             {"40 + 2", 42}
           ] do
         sql = "SELECT * FROM analytics.events WHERE ts >= #{bound}"

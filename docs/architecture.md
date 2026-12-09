@@ -299,8 +299,9 @@ security boundary, run once at definition and never again: DuckDB parses the
 expression and an allowlist walks the AST (a column reference must name a
 regular column of this table; no subquery, window, star, parameter, or
 lambda, cast to a time-zoned type); every function is a *scalar* function
-and `CONSISTENT` in `duckdb_functions()`, which is what makes a recompute at
-every rewrite sound and what refuses an aggregate, `now()` and `random()`,
+and `CONSISTENT` in `duckdb_functions()` (an overload that only the session's
+time zone moves counts, `Smolquery.Engine.FunctionStability`), which is what
+makes a recompute at every rewrite sound and what refuses an aggregate, `now()` and `random()`,
 with the wall-clock, environment and time-zone readers DuckDB calls
 consistent (`current_localtimestamp()`, `version()`, `to_timestamp()`, ...)
 refused by name; and the expression binds, casts to the column's type, and

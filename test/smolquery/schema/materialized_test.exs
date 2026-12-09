@@ -37,6 +37,20 @@ defmodule Smolquery.Schema.MaterializedTest do
                )
     end
 
+    test "arithmetic and a time function, whose time-zoned overloads the session's zone moves (T-776)" do
+      for {expression, type} <- [
+            {"id + 1", :int64},
+            {"id - ts_int", :int64},
+            {"date_trunc('hour', epoch_ms(ts_int))", :timestamp},
+            {"epoch_ms(ts_int) + INTERVAL 1 HOUR", :timestamp},
+            {"time_bucket(INTERVAL 5 MINUTE, epoch_ms(ts_int))", :timestamp},
+            {"year(epoch_ms(ts_int))", :int64},
+            {"strftime(epoch_ms(ts_int), '%Y')", :string}
+          ] do
+        assert {:ok, %Materialized{expression: ^expression}} = validate(expression, type)
+      end
+    end
+
     test "a comment or a trailing semicolon does not survive into the canonical text" do
       assert {:ok, %Materialized{canonical: "epoch_ms(ts_int)"}} =
                validate("epoch_ms(ts_int) -- computed\n")
