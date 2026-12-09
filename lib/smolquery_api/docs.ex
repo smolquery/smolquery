@@ -180,7 +180,8 @@ defmodule SmolqueryApi.Docs do
           "Seals what the buffer holds for the table now, past the seal size and age " <>
             "thresholds, and answers when those rows are in sealed segments in the " <>
             "catalog. Waits for the rows held at the call, not for later writes. " <>
-            "Answers the unsealed entries and bytes before and after. 504 at the " <>
+            "Answers the unsealed entries and bytes before and after, summed and per " <>
+            "write partition. Keeps max_live_claims and the seal backoff. 504 at the " <>
             "timeout, with the depth left: the seal goes on, and a second call waits " <>
             "on the same claims. 503 when the buffer owner changed or is down: retry.",
         "request" => %{"timeoutMs" => "optional, default 60000, at most 900000"}

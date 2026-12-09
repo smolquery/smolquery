@@ -19,6 +19,8 @@ defmodule SmolqueryApi.FlushController do
 
   alias Smolquery.BufferService
   alias Smolquery.Catalog
+  alias Smolquery.IngestService
+  alias Smolquery.Partitions
   alias SmolqueryApi.DatasetController
   alias SmolqueryApi.Errors
   alias SmolqueryApi.Json
@@ -28,22 +30,40 @@ defmodule SmolqueryApi.FlushController do
   @max_timeout_ms 900_000
 
   @doc """
-  Seals one table's buffered rows on its buffer owner, and answers the
-  depth before and after.
+  Seals one table's buffered rows, every write partition on its own buffer
+  owner and all at once, and answers the depth before and after: summed,
+  and per partition.
   """
   @spec create(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def create(conn, %{"dataset" => dataset, "table" => table}) do
     table_ref = {dataset, table}
 
     with {:ok, timeout_ms} <- timeout_ms(conn.body_params),
-         {:ok, _schema} <- Catalog.table_schema(DatasetController.catalog(conn), table_ref) do
+         {:ok, schema} <- Catalog.table_schema(DatasetController.catalog(conn), table_ref) do
+      buffer = buffer_name(conn)
+
       conn
-      |> buffer_name()
-      |> BufferService.Client.force_seal(table_ref, timeout_ms: timeout_ms)
-      |> answer_table(conn)
+      |> partition_refs(table_ref, schema)
+      |> Task.async_stream(&BufferService.Client.force_seal(buffer, &1, timeout_ms: timeout_ms),
+        timeout: :infinity
+      )
+      |> Enum.map(fn {:ok, result} -> result end)
+      |> answer_table(table_ref, conn)
     else
       {:error, reason} -> Errors.from_reason(conn, reason)
     end
+  end
+
+  @doc """
+  The buffer refs a table's writes go to: its own, and one per extra write
+  partition (`Smolquery.Partitions`). The count is the table's catalog count
+  or the deployment's `write_partitions`, whichever is higher, as the ingest
+  service counts it.
+  """
+  @spec partition_refs(Plug.Conn.t(), Catalog.table_ref(), Smolquery.Schema.t()) ::
+          [Catalog.table_ref()]
+  def partition_refs(conn, table_ref, schema) do
+    Partitions.refs(table_ref, Partitions.count(schema.partitions, write_partitions(conn)))
   end
 
   @doc """
@@ -67,30 +87,76 @@ defmodule SmolqueryApi.FlushController do
     end
   end
 
-  defp answer_table({:ok, report}, conn), do: Json.send_json(conn, 200, report_json(report))
+  defp answer_table(results, table_ref, conn) do
+    timed_out = for {:error, {:seal_timeout, report}} <- results, do: report
+    sealed = for {:ok, report} <- results, do: report
 
-  defp answer_table({:error, {:seal_timeout, report}}, conn) do
-    Json.send_json(conn, 504, %{
-      "error" => %{
-        "code" => 504,
-        "status" => "DEADLINE_EXCEEDED",
-        "message" => "the buffer still holds unsealed rows; the seal goes on, call again to wait"
-      },
-      "flush" => report_json(report)
-    })
+    failures =
+      for {:error, reason} <- results, not match?({:seal_timeout, _report}, reason), do: reason
+
+    cond do
+      :not_owner in failures ->
+        Errors.send_error(
+          conn,
+          503,
+          "UNAVAILABLE",
+          "the table's buffer owner changed during the call; retry the request"
+        )
+
+      failures != [] ->
+        Errors.send_error(
+          conn,
+          503,
+          "UNAVAILABLE",
+          "the buffer could not seal: #{inspect(hd(failures))}"
+        )
+
+      timed_out != [] ->
+        Json.send_json(conn, 504, %{
+          "error" => %{
+            "code" => 504,
+            "status" => "DEADLINE_EXCEEDED",
+            "message" =>
+              "the buffer still holds unsealed rows; the seal goes on, call again to wait"
+          },
+          "flush" => table_json(table_ref, sealed ++ timed_out)
+        })
+
+      true ->
+        Json.send_json(conn, 200, table_json(table_ref, sealed))
+    end
   end
 
-  defp answer_table({:error, :not_owner}, conn) do
-    Errors.send_error(
-      conn,
-      503,
-      "UNAVAILABLE",
-      "the table's buffer owner changed during the call; retry the request"
-    )
+  defp table_json({dataset, table}, reports) do
+    %{
+      "dataset" => dataset,
+      "table" => table,
+      "unsealedBefore" => total(reports, :before),
+      "unsealedAfter" => total(reports, :after),
+      "elapsedMs" => reports |> Enum.map(& &1.elapsed_ms) |> Enum.max(fn -> 0 end),
+      "partitions" => reports |> Enum.sort_by(& &1.table_ref) |> Enum.map(&report_json/1)
+    }
   end
 
-  defp answer_table({:error, reason}, conn) do
-    Errors.send_error(conn, 503, "UNAVAILABLE", "the buffer could not seal: #{inspect(reason)}")
+  defp total(reports, key) do
+    Enum.reduce(reports, %{entries: 0, bytes: 0}, fn report, acc ->
+      depth = Map.fetch!(report, key)
+      %{entries: acc.entries + depth.entries, bytes: acc.bytes + depth.bytes}
+    end)
+  end
+
+  defp write_partitions(conn) do
+    {:ok, runtime} = Runtime.fetch(conn.private.smolquery_api)
+
+    case IngestService.Runtime.fetch(runtime.ingest_name) do
+      {:ok, ingest} ->
+        ingest.write_partitions
+
+      :error ->
+        :smolquery
+        |> Application.get_env(Smolquery.IngestService, [])
+        |> Keyword.get(:write_partitions, 1)
+    end
   end
 
   defp node_json({node, {:ok, %{sealed: sealed, timed_out: timed_out}}}) do
