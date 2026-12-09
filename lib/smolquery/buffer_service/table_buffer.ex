@@ -460,6 +460,27 @@ defmodule Smolquery.BufferService.TableBuffer do
   @spec force_seal(GenServer.server(), timeout()) :: :ok
   def force_seal(buffer, timeout \\ 5_000), do: GenServer.call(buffer, :force_seal, timeout)
 
+  @doc """
+  The operator's forced seal (PL-84 D1), without the drain's licence.
+
+  With `nil` it commits the accumulator once, under the `:flush` reason, and
+  answers the watermark: the time read in this process after the commit
+  settled, on the clock `Smolquery.Segments.Id.generate/0` stamps entries
+  with. Every row held at the call is in an entry at or before it.
+
+  With a watermark it commits nothing. It signals the live claims again and
+  claims more of the entries at or before the watermark, past the seal
+  thresholds but never past `max_live_claims` or a claim backoff. Rows
+  written after the call stay in group commit and are not claimed. So the
+  limits of a normal seal all hold; only the wait for a threshold is gone.
+
+  Answers `{:error, :not_owner}` on a node that does not own the table.
+  """
+  @spec seal_held(GenServer.server(), non_neg_integer() | nil, timeout()) ::
+          {:ok, non_neg_integer()} | {:error, :not_owner}
+  def seal_held(buffer, watermark, timeout \\ 5_000),
+    do: GenServer.call(buffer, {:seal_held, watermark}, timeout)
+
   @impl GenServer
   def init({runtime, table_ref}) do
     Process.flag(:trap_exit, true)
@@ -611,6 +632,16 @@ defmodule Smolquery.BufferService.TableBuffer do
   end
 
   def handle_call(:maintain, _from, state), do: {:reply, :ok, run_maintenance(state)}
+
+  def handle_call({:seal_held, watermark}, _from, state) do
+    if RingEpoch.owner?(state.runtime.name, state.table_ref) do
+      {watermark, state} = held_watermark(state, watermark)
+
+      {:reply, {:ok, watermark}, state |> reap() |> signal_held(watermark)}
+    else
+      {:reply, {:error, :not_owner}, state}
+    end
+  end
 
   def handle_call(:force_seal, _from, state) do
     state = state |> handoff(:drain) |> await_in_flight()
@@ -1037,6 +1068,50 @@ defmodule Smolquery.BufferService.TableBuffer do
       |> force_claim()
     else
       state
+    end
+  end
+
+  defp held_watermark(state, nil) do
+    state = state |> handoff(:flush) |> await_in_flight()
+
+    {System.system_time(:millisecond), state}
+  end
+
+  defp held_watermark(state, watermark), do: {watermark, state}
+
+  defp signal_held(state, watermark) do
+    claims = HotManifest.live_claims(state.runtime.manifest, state.table_ref)
+
+    claims
+    |> Enum.reduce(state, &force_signal_or_resize(&2, &1))
+    |> claim_held(watermark, length(claims))
+  end
+
+  defp claim_held(state, _watermark, live) when live >= state.runtime.max_live_claims,
+    do: state
+
+  defp claim_held(state, watermark, live) do
+    held = Enum.take_while(claimable(state), &stamped_by?(&1.id, watermark))
+
+    cond do
+      held == [] ->
+        state
+
+      claim_backing_off?(state) ->
+        state
+
+      true ->
+        case try_claim_and_signal(state, held) do
+          {:ok, state} -> claim_held(state, watermark, live + 1)
+          {:error, state} -> state
+        end
+    end
+  end
+
+  defp stamped_by?(id, watermark) do
+    case Id.timestamp(id) do
+      {:ok, timestamp} -> timestamp <= watermark
+      :error -> false
     end
   end
 
