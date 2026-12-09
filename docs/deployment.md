@@ -271,7 +271,7 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
-### Unreleased: seal and compact a table now, and see when it has settled (PL-84, T-784 to T-786)
+### 0.33.0: seal and compact a table now, and see when it has settled (PL-84, T-784 to T-786)
 
 **TL;DR.** New API routes run background work now instead of on its timer: `POST /v1/datasets/:ds/tables/:t/flush` seals what the buffer holds for one table, `POST /v1/flush` for every table, and `POST /v1/datasets/:ds/tables/:t/compact` runs one compaction pass of a table on every storage node. `GET /v1/datasets/:ds/tables/:t/background` answers whether background work is left, without a data scan. Nothing to change on upgrade.
 
