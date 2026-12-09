@@ -271,6 +271,10 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### 0.31.0: Phoenix LiveView 1.2.16 (T-778)
+
+**TL;DR.** Phoenix LiveView moves from 1.2.15 to 1.2.16, its fixed release for CVE-2026-144442 in `Phoenix.Component.dynamic_tag/1`. Nothing to change on upgrade.
+
 ### 0.31.0: DuckDB can check the extension files once per node (T-775)
 
 **TL;DR.** A new setting, `SMOLQUERY_EXTENSION_CHECK=once`, makes a query's engine start with about 5% of the CPU. It is off by default, and nothing changes on upgrade.
