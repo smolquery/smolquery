@@ -3,8 +3,10 @@ defmodule Smolquery.Engine.ExtensionFile do
   What the node knows about an extension's file without reading it (T-775).
 
   `identity/1` is the file's path, device, inode, size and times. Two equal
-  identities are the same, unchanged file: a user other than root cannot set
-  the time of the last change (`ctime`).
+  identities are the same, unchanged file if it was `settled?/3` when the first
+  was read: a user other than root cannot set the time of the last change
+  (`ctime`), but the times are in whole seconds, so two changes in one second
+  can look like one.
 
   `protected?/2` is whether the node's own user is kept from changing the
   file. Not being able to write it is not enough, because an owner can give
@@ -46,6 +48,13 @@ defmodule Smolquery.Engine.ExtensionFile do
         {:error, reason}
     end
   end
+
+  @doc """
+  Whether the file had been unchanged for `seconds` at `now`, a time in seconds
+  from before its identity was read. Any later change then shows in `ctime`.
+  """
+  @spec settled?(identity(), integer(), non_neg_integer()) :: boolean()
+  def settled?(identity, now, seconds), do: now - identity.ctime >= seconds
 
   @doc """
   Whether the user `uid` this node runs as can change neither the file at

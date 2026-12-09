@@ -50,6 +50,16 @@ defmodule Smolquery.Engine.ExtensionFileTest do
     end
   end
 
+  describe "settled?/3" do
+    test "holds once the last change is the given seconds old", %{path: path} do
+      {:ok, identity} = ExtensionFile.identity(path)
+
+      refute ExtensionFile.settled?(identity, identity.ctime + 1, 2)
+      assert ExtensionFile.settled?(identity, identity.ctime + 2, 2)
+      refute ExtensionFile.settled?(identity, identity.ctime - 1, 0)
+    end
+  end
+
   describe "protected?/2" do
     setup do
       {:ok, uid} = ExtensionFile.node_user()
