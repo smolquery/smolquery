@@ -210,7 +210,8 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
 
     test "is false for a file the node can change, by default and from then on", %{folder: folder} do
       by_default =
-        start_supervised!({ExtensionLoader, name: __MODULE__.ByDefault, check: :once},
+        start_supervised!(
+          {ExtensionLoader, name: __MODULE__.ByDefault, check: :once, settled_after: 0},
           id: :by_default
         )
 
@@ -242,6 +243,18 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
       refute Task.await(asked)
     end
 
+    test "is false for a file that changed in the two seconds before the load", %{folder: folder} do
+      loader =
+        start_supervised!(
+          {ExtensionLoader, name: __MODULE__.Settling, check: :once, protected?: &any/1},
+          id: :settling
+        )
+
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+    end
+
     test "is false after the loader starts again", %{folder: folder} do
       loader = once!()
       assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
@@ -257,7 +270,8 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
 
   defp once!(protected? \\ &any/1) do
     start_supervised!(
-      {ExtensionLoader, name: __MODULE__.Once, check: :once, protected?: protected?}
+      {ExtensionLoader,
+       name: __MODULE__.Once, check: :once, protected?: protected?, settled_after: 0}
     )
   end
 

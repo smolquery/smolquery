@@ -53,7 +53,10 @@ defmodule Smolquery.Engine.ExtensionLoader do
       included, each have the identity they had before it
       (`Smolquery.Engine.ExtensionFile`). A file the load installed had none,
       so the next load is the one remembered;
-    * the node's user can change none of them.
+    * the node's user can change none of them;
+    * none of them changed in the last two seconds before it. File times are in
+      whole seconds, so a second change in the same second would not show. The
+      next load is the one remembered.
 
   `checked?/3` reads each identity and each right again. The list is kept per
   folder and per list of extensions, and both come from the node's
@@ -64,6 +67,8 @@ defmodule Smolquery.Engine.ExtensionLoader do
 
   alias Smolquery.Engine.ExtensionFile
   alias Smolquery.Telemetry
+
+  @settled_after 2
 
   @files "SELECT current_setting('extension_directory') AS directory, " <>
            "current_setting('allow_unsigned_extensions') AS unsigned, " <>
@@ -88,6 +93,8 @@ defmodule Smolquery.Engine.ExtensionLoader do
       DuckDB checked
     * `:protected?` — whether the node's user is kept from changing the file
       at a path, `Smolquery.Engine.ExtensionFile.protected?/2` by default
+    * `:settled_after` — how many seconds a file must be unchanged before a load
+      of it is remembered, 2 by default
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -134,7 +141,13 @@ defmodule Smolquery.Engine.ExtensionLoader do
     check = Keyword.get(opts, :check, :every_load)
     protected? = Keyword.get_lazy(opts, :protected?, fn -> protected_by_default(check) end)
 
-    {:ok, %{check: check, protected?: protected?, checked: %{}}}
+    {:ok,
+     %{
+       check: check,
+       protected?: protected?,
+       settled_after: Keyword.get(opts, :settled_after, @settled_after),
+       checked: %{}
+     }}
   end
 
   @impl true
@@ -142,9 +155,11 @@ defmodule Smolquery.Engine.ExtensionLoader do
     do: {:reply, apart(fn -> timed(adbc, extensions) end), state}
 
   def handle_call({:load, adbc, extensions}, _from, %{check: :once} = state) do
+    asked = System.os_time(:second)
+
     case apart(fn -> load_and_identify(adbc, extensions) end) do
       {:ok, directory, identities} ->
-        {:reply, :ok, remember(state, {directory, extensions}, identities)}
+        {:reply, :ok, remember(state, {directory, extensions}, identities, asked)}
 
       other ->
         {:reply, other, state}
@@ -170,8 +185,10 @@ defmodule Smolquery.Engine.ExtensionLoader do
     end
   end
 
-  defp remember(state, key, identities) do
-    if Enum.all?(identities, &unchanged?(&1, state.protected?)),
+  defp remember(state, key, identities, asked) do
+    settled? = &ExtensionFile.settled?(&1, asked, state.settled_after)
+
+    if Enum.all?(identities, &(settled?.(&1) and unchanged?(&1, state.protected?))),
       do: put_in(state.checked[key], identities),
       else: state
   end
