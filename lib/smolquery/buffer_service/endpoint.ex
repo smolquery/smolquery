@@ -19,6 +19,7 @@ defmodule Smolquery.BufferService.Endpoint do
 
   alias Smolquery.BufferService.Backlog
   alias Smolquery.BufferService.Drain
+  alias Smolquery.BufferService.ForceSeal
   alias Smolquery.BufferService.HotManifest
   alias Smolquery.BufferService.HotManifest.Entry
   alias Smolquery.BufferService.Load
@@ -328,6 +329,27 @@ defmodule Smolquery.BufferService.Endpoint do
     end
   catch
     :exit, {:noproc, _call} -> :ok
+  end
+
+  @doc """
+  Force-seals `table_ref` on this node, its ring owner, and waits until every
+  row it held at the call is sealed (`Smolquery.BufferService.ForceSeal.table/3`).
+  """
+  @spec force_seal(atom(), Store.table_ref(), keyword()) ::
+          {:ok, ForceSeal.report()} | {:error, term()}
+  def force_seal(name, table_ref, opts) do
+    with {:ok, runtime} <- runtime(name), do: ForceSeal.table(runtime, table_ref, opts)
+  end
+
+  @doc """
+  Force-seals every table this node owns, and waits for each
+  (`Smolquery.BufferService.ForceSeal.owned/2`).
+  """
+  @spec force_seal_owned(atom(), keyword()) ::
+          {:ok, %{sealed: [ForceSeal.report()], timed_out: [ForceSeal.report()]}}
+          | {:error, term()}
+  def force_seal_owned(name, opts) do
+    with {:ok, runtime} <- runtime(name), do: {:ok, ForceSeal.owned(runtime, opts)}
   end
 
   defp deliver(runtime, table_ref, schema, payload, byte_size, batch_id, retries) do

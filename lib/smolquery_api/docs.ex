@@ -174,6 +174,29 @@ defmodule SmolqueryApi.Docs do
       },
       %{
         "method" => "POST",
+        "path" => "/v1/datasets/:dataset/tables/:table/flush",
+        "auth" => "bearer",
+        "summary" =>
+          "Seals what the buffer holds for the table now, past the seal size and age " <>
+            "thresholds, and answers when those rows are in sealed segments in the " <>
+            "catalog. Waits for the rows held at the call, not for later writes. " <>
+            "Answers the unsealed entries and bytes before and after. 504 at the " <>
+            "timeout, with the depth left: the seal goes on, and a second call waits " <>
+            "on the same claims. 503 when the buffer owner changed or is down: retry.",
+        "request" => %{"timeoutMs" => "optional, default 60000, at most 900000"}
+      },
+      %{
+        "method" => "POST",
+        "path" => "/v1/flush",
+        "auth" => "bearer",
+        "summary" =>
+          "The table flush for every table, on every buffer node at once. Answers " <>
+            "each node's tables, sealed and timed out apart. 200 when all are sealed, " <>
+            "504 when a table timed out, 503 when a node did not answer.",
+        "request" => %{"timeoutMs" => "optional, default 60000, at most 900000"}
+      },
+      %{
+        "method" => "POST",
         "path" => "/v1/datasets/:dataset/tables/:table/insert",
         "auth" => "bearer",
         "summary" =>

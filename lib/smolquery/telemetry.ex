@@ -102,6 +102,9 @@ defmodule Smolquery.Telemetry do
       [:smolquery, :compact, :lane]       %{duration_us}, meta %{lane: :hour | :span | :fresh}
                                           — one per lane per compaction sweep (T-603), and one
                                           per fresh tick (T-627)
+      [:smolquery, :force, :flush]        %{duration_us}, meta %{scope: :table | :all,
+                                          result: :ok | :timeout | :error} — one per
+                                          forced flush the API asked for (PL-84 D1)
       [:smolquery, :compact, :span_paused] %{count}, meta %{reason: :abandoned_spill |
                                           :spill_floor}
                                           — a sweep that ran its hour level only, because
@@ -320,6 +323,7 @@ defmodule Smolquery.Telemetry do
     [:smolquery, :compact, :conflict],
     [:smolquery, :compact, :span_paused],
     [:smolquery, :compact, :lane],
+    [:smolquery, :force, :flush],
     [:smolquery, :hot_manifest, :change],
     [:smolquery, :hot_manifest, :compaction],
     [:smolquery, :hot_manifest, :read],
@@ -439,6 +443,10 @@ defmodule Smolquery.Telemetry do
       "Sweeps that ran the hour level only because spilling was unsafe, by reason: " <>
         "abandoned_spill (a recycled engine's merge still spills) or spill_floor (the spill " <>
         "filesystem is below compact_spill_floor_bytes) (T-601).",
+    "smolquery_force_flushes_total" =>
+      "Forced flushes, by scope (one table or all) and result (ok, timeout, error) (PL-84 D1).",
+    "smolquery_force_flush_microseconds_total" =>
+      "Time forced flushes waited for their seals, by scope (PL-84 D1).",
     "smolquery_compaction_lane_microseconds_total" =>
       "Time each compaction lane took, by lane (hour or span per sweep, fresh per fresh tick), listing, sizing " <>
         "and planning included; rate over wall time is each lane's share of a node (T-603).",
@@ -705,6 +713,7 @@ defmodule Smolquery.Telemetry do
     "TableController" => :catalog,
     "ColumnController" => :catalog,
     "SegmentController" => :catalog,
+    "FlushController" => :ops,
     "ConnectionController" => :connection,
     "HealthController" => :ops,
     "MetricsController" => :ops,
@@ -1071,6 +1080,17 @@ defmodule Smolquery.Telemetry do
     )
   end
 
+  def handle_event([:smolquery, :force, :flush], measurements, meta, nil) do
+    scope = force_scope(meta)
+
+    bump({"smolquery_force_flushes_total", [scope: scope, result: force_result(meta)]}, 1)
+
+    bump(
+      {"smolquery_force_flush_microseconds_total", [scope: scope]},
+      Map.get(measurements, :duration_us, 0)
+    )
+  end
+
   def handle_event([:smolquery, :compact, :span_paused], _measurements, meta, nil) do
     bump({"smolquery_compaction_span_paused_total", [reason: span_paused_reason(meta)]}, 1)
   end
@@ -1389,6 +1409,12 @@ defmodule Smolquery.Telemetry do
   end
 
   defp bucket(_family, _labels, _bounds, _value), do: :ok
+
+  defp force_scope(%{scope: scope}) when scope in [:table, :all], do: scope
+  defp force_scope(_meta), do: :unknown
+
+  defp force_result(%{result: result}) when result in [:ok, :timeout, :error], do: result
+  defp force_result(_meta), do: :unknown
 
   defp s3_op(%{op: op}) when op in [:put, :head, :list, :delete], do: op
   defp s3_op(_meta), do: :unknown

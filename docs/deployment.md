@@ -271,6 +271,15 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### Unreleased: seal a table now with `POST .../flush` (PL-84, T-784)
+
+**TL;DR.** Two new API routes seal what the buffer holds without waiting for `seal_max_age_ms`: `POST /v1/datasets/:ds/tables/:t/flush` for one table and `POST /v1/flush` for every table. Nothing to change on upgrade.
+
+- **Use:** before a backup, a measurement, or a schema change, or in a test that wants sealed files. An acked row was already durable and readable; this only seals it sooner.
+- **Auth:** the API key, as the other table routes.
+- **Limits:** a force lifts no limit. Seals still go through `max_concurrent_seals` and the seal backoff, and each claim is bounded by the claim byte valve. A timeout (default 60 s) answers 504 and the seals finish in the background.
+- **Watch:** `smolquery_force_flushes_total{scope,result}` and `smolquery_force_flush_microseconds_total{scope}`.
+
 ### 0.32.0: remote write goes to the buffer as NDJSON (T-774)
 
 **TL;DR.** The VictoriaMetrics edge writes a remote write block as NDJSON text, one series at a time, and no longer builds a map for each sample. The stored values and the answers are the same. Nothing to change on upgrade, but read the points about limits.
