@@ -430,7 +430,7 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
           "list_filter(map_entries(labels), lambda e: e.key NOT IN (#{dropped}))"
       end
 
-    {[{"kw", "map_from_entries(#{entries})"}], params ++ names}
+    {[{"kw", "map_from_entries(list_sort(#{entries}))"}], params ++ names}
   end
 
   defp key_columns(%__MODULE__{labels: labels}, params) do

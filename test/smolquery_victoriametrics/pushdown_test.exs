@@ -567,6 +567,51 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
     end
   end
 
+  describe "over the stack, a series of more than 32 labels in two orders" do
+    @describetag :tmp_dir
+    @describetag timeout: 600_000
+
+    setup context do
+      stack = VictoriaMetricsStack.start(context)
+      labels = Map.new(1..40, &{"l#{&1}", "v#{&1}"}) |> Map.put("__name__", "wide")
+
+      :ok =
+        VictoriaMetricsStack.write(stack, [
+          {labels, for(i <- 0..9, do: {@t0_ms + i * 30_000, 1.0})}
+        ])
+
+      :ok =
+        VictoriaMetricsStack.write_rows(
+          stack,
+          labels,
+          for(i <- 0..9, do: {@t0_ms + 15_000 + i * 30_000, 10.0})
+        )
+
+      %{stack: stack}
+    end
+
+    test "a without aggregate answers what the evaluator answers", %{stack: stack} do
+      for query <- [
+            "sum without () (sum_over_time(wide[1m]))",
+            "sum without (l1) (count_over_time(wide[2m]))",
+            "max without (l2, l3) (wide)"
+          ] do
+        assert {:ok, %Pushdown{without: names}} = plan(query)
+        assert is_list(names), query
+
+        params = %{
+          "query" => query,
+          "start" => "#{@t0}",
+          "end" => "#{@t0 + 300}",
+          "step" => "15s"
+        }
+
+        assert {query, answer(stack, "/api/v1/query_range", params)} ==
+                 {query, evaluated(stack, :range, params)}
+      end
+    end
+  end
+
   defp evaluated(stack, :range, params) do
     {:ok, start} = Params.time(params, "start", 0)
     {:ok, finish} = Params.time(params, "end", 0)

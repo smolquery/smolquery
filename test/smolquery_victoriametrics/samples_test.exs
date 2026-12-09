@@ -149,6 +149,19 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
              ]
     end
 
+    test "series/4 counts a series of more than 32 labels once, in whatever order its rows hold them",
+         %{stack: stack} do
+      labels = Map.new(1..40, &{"l#{&1}", "v#{&1}"}) |> Map.put("__name__", "wide")
+
+      :ok = VictoriaMetricsStack.write(stack, [{labels, [{@from, 1.0}]}])
+      :ok = VictoriaMetricsStack.write_rows(stack, labels, [{@from + 15_000, 2.0}])
+
+      one = %{stack.runtime | max_series: 1}
+
+      assert {:ok, series} = Samples.series(one, selector("wide"), {@from, @from + @hour})
+      assert Map.values(series) == [%{name: "wide", labels: Map.delete(labels, "__name__")}]
+    end
+
     test "select/4 reads each series with its samples in time order", %{stack: stack} do
       assert {:ok, [%{labels: labels, timestamps: timestamps, values: values}]} =
                Samples.select(stack.runtime, selector(~s|up{job="b"}|), {@from, @from + @hour})

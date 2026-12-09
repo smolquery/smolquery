@@ -173,8 +173,9 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   def series_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}) do
     with {:ok, predicate, params} <- where(expr, from_ms, to_ms) do
       {:ok,
-       "SELECT series, name, labels FROM #{table(runtime)} WHERE #{predicate} " <>
-         "GROUP BY series, name, labels LIMIT #{runtime.max_series + 1}", params}
+       "SELECT series, any_value(name) AS name, any_value(labels) AS labels " <>
+         "FROM #{table(runtime)} WHERE #{predicate} GROUP BY series LIMIT #{runtime.max_series + 1}",
+       params}
     end
   end
 
