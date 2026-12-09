@@ -293,6 +293,28 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
       assert state(opened) == %{state(fresh!(folder)) | "loaded" => [[folder.good_path]]}
     end
 
+    test "loads with autoload and autoinstall off while the check is off", %{folder: folder} do
+      caller = self()
+      {:ok, known} = Agent.start_link(fn -> nil end)
+
+      watching = fn _path ->
+        with links when is_list(links) <- Agent.get(known, & &1) do
+          for database <- links(caller) -- links, do: send(caller, {:opened, opened(database)})
+        end
+
+        true
+      end
+
+      loader = once!(watching)
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+      Agent.update(known, fn _ -> links(caller) end)
+
+      assert {:ok, _database} = ExtensionLoader.open_checked(loader, [folder.good])
+
+      assert_received {:opened,
+                       %{"unsigned" => [true], "autoload" => [false], "autoinstall" => [false]}}
+    end
+
     test "opens nothing for a list that was never checked, or with every_load", %{folder: folder} do
       every_load =
         start_supervised!({ExtensionLoader, name: __MODULE__.EveryLoad, protected?: &any/1},
@@ -321,7 +343,18 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
     end
   end
 
-  defp links, do: self() |> Process.info(:links) |> elem(1) |> Enum.sort()
+  defp links(pid \\ self()), do: pid |> Process.info(:links) |> elem(1) |> Enum.sort()
+
+  defp opened(database) do
+    Task.async(fn ->
+      {:ok, adbc} = Adbc.Connection.start_link(database: database)
+      opened = Map.take(state(adbc), ["unsigned", "autoload", "autoinstall"])
+      GenServer.stop(adbc)
+
+      opened
+    end)
+    |> Task.await()
+  end
 
   defp state(adbc) do
     {:ok, result} =
