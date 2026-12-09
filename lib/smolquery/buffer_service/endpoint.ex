@@ -332,14 +332,26 @@ defmodule Smolquery.BufferService.Endpoint do
   end
 
   @doc """
-  The unsealed depth of `table_ref` on this node: entries and their bytes,
-  one counter lookup (`HotManifest.depth/2`).
+  The unsealed depth of `table_refs` on this node, summed, split by whether
+  this node owns each ref: `owned`, and `held`, what it holds for refs it
+  does not own (a follower's copies, or a tail adopted after a ring
+  change). One counter lookup per ref (`HotManifest.depth/2`).
   """
-  @spec depth(atom(), Store.table_ref()) ::
-          {:ok, %{entries: non_neg_integer(), bytes: non_neg_integer()}} | {:error, term()}
-  def depth(name, table_ref) do
-    with {:ok, runtime} <- runtime(name),
-         do: {:ok, HotManifest.depth(runtime.manifest, table_ref)}
+  @spec depths(atom(), [Store.table_ref()]) ::
+          {:ok, %{owned: HotManifest.depth(), held: HotManifest.depth()}} | {:error, term()}
+  def depths(name, table_refs) do
+    with {:ok, runtime} <- runtime(name) do
+      {owned, held} = Enum.split_with(table_refs, &RingEpoch.owner?(name, &1))
+
+      {:ok, %{owned: summed_depth(runtime, owned), held: summed_depth(runtime, held)}}
+    end
+  end
+
+  defp summed_depth(runtime, table_refs) do
+    Enum.reduce(table_refs, %{entries: 0, bytes: 0}, fn table_ref, acc ->
+      depth = HotManifest.depth(runtime.manifest, table_ref)
+      %{entries: acc.entries + depth.entries, bytes: acc.bytes + depth.bytes}
+    end)
   end
 
   @doc """

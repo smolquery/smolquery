@@ -67,6 +67,7 @@ defmodule Smolquery.StorageService.Sealer do
   require Logger
 
   alias Smolquery.BufferService.SealConsumer
+  alias Smolquery.Partitions
   alias Smolquery.Segments.Store
   alias Smolquery.StorageService.Handoff
   alias Smolquery.StorageService.Routing
@@ -234,7 +235,7 @@ defmodule Smolquery.StorageService.Sealer do
 
   defp record(state, attempt, _result) do
     record_attempt(:ok, attempt)
-    Settle.changed(state.runtime.name, attempt.table_ref)
+    Settle.changed(state.runtime.name, Partitions.parent(attempt.table_ref))
 
     %{
       state

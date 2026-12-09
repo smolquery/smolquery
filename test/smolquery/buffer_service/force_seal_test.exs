@@ -10,8 +10,11 @@ defmodule Smolquery.BufferService.ForceSealTest do
 
   alias Smolquery.BufferService
   alias Smolquery.BufferService.Client
+  alias Smolquery.BufferService.Endpoint
   alias Smolquery.BufferService.ForceSeal
+  alias Smolquery.BufferService.HotManifest
   alias Smolquery.BufferService.RingEpoch
+  alias Smolquery.BufferService.Routing
   alias Smolquery.BufferService.Runtime
   alias Smolquery.Cluster.ConfigStore.Memory
   alias Smolquery.Schema
@@ -244,14 +247,48 @@ defmodule Smolquery.BufferService.ForceSealTest do
     assert ForceSeal.table(runtime, @table_a) == {:error, :not_owner}
   end
 
-  test "Client.depth/2 answers the unsealed depth on the table's owner", context do
+  test "Client.depths/2 sums the unsealed depth of every ref on every node", context do
     name = start_buffer_service(context)
+    here = node()
+    nothing = %{entries: 0, bytes: 0}
 
-    assert {:ok, owner, %{entries: 0, bytes: 0}} = Client.depth(name, @table_a)
-    assert owner == node()
+    assert %{^here => {:ok, %{owned: ^nothing, held: ^nothing}}} =
+             Client.depths(name, [@table_a, @table_b])
 
     {:ok, _ack} = Client.write_batch(name, @table_a, batch(1..2))
-    assert {:ok, _owner, %{entries: 1, bytes: bytes}} = Client.depth(name, @table_a)
+    {:ok, _ack} = Client.write_batch(name, @table_b, batch(3..3))
+
+    assert %{^here => {:ok, %{owned: %{entries: 2, bytes: bytes}, held: ^nothing}}} =
+             Client.depths(name, [@table_a, @table_b])
+
     assert bytes > 0
+  end
+
+  test "Endpoint.depths/2 counts a ref this node does not own as held", context do
+    source = start_buffer_service(context)
+    {:ok, _ack} = Client.write_batch(source, @table_a, batch(1..2))
+    {:ok, source_runtime} = Runtime.fetch(source)
+    [entry] = HotManifest.pending(source_runtime.manifest, @table_a, 1)
+
+    other = :"buffer2@nonexistent.invalid"
+
+    name =
+      start_buffer_service(context,
+        dir: Path.join(context.tmp_dir, "split"),
+        ring: [node(), other]
+      )
+
+    {:ok, runtime} = Runtime.fetch(name)
+    routing = Routing.resolve(name)
+    refs = for i <- 1..64, do: {"analytics", "t#{i}"}
+    owned = Enum.find(refs, &(Routing.owner(routing, &1) == node()))
+    foreign = Enum.find(refs, &(Routing.owner(routing, &1) == other))
+
+    for ref <- [owned, foreign],
+        do: {:ok, _put} = HotManifest.put_entry(runtime.manifest, ref, entry)
+
+    depth = %{entries: 1, bytes: entry.byte_size}
+
+    assert Endpoint.depths(name, [owned, foreign]) == {:ok, %{owned: depth, held: depth}}
   end
 end

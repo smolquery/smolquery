@@ -6,6 +6,7 @@ defmodule Smolquery.StorageService.SealerTest do
   alias Smolquery.StorageService.Routing
   alias Smolquery.StorageService.Runtime
   alias Smolquery.StorageService.Sealer
+  alias Smolquery.StorageService.Settle
   alias Smolquery.Test.Eventually
   alias Smolquery.Test.HandoffProbe
 
@@ -58,6 +59,18 @@ defmodule Smolquery.StorageService.SealerTest do
 
     HandoffProbe.release(attempt)
     assert Eventually.until(fn -> Sealer.sealing(name) == [] end)
+  end
+
+  @tag :tmp_dir
+  test "records a seal as a change of its table, a partition's under the parent (PL-84 D3)", %{
+    name: name
+  } do
+    :ok = Settle.new(name)
+
+    run_attempt(name, {"analytics", "events__p1"})
+
+    assert is_integer(Settle.read(name, @events).last_change_at)
+    assert Settle.read(name, {"analytics", "events__p1"}).last_change_at == nil
   end
 
   @tag :tmp_dir

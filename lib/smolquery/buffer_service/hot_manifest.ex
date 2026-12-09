@@ -257,6 +257,9 @@ defmodule Smolquery.BufferService.HotManifest do
   """
   @type claim :: %{ids: [String.t()], keys: [String.t()]}
 
+  @typedoc "Unsealed entries and their bytes, as `depth/2` counts them."
+  @type depth :: %{entries: non_neg_integer(), bytes: non_neg_integer()}
+
   @typedoc """
   What a plan pinned at or after an entry's seal needs of it (`entries_at/4`):
   who it is, and the claim keys the membership rule rejects it by.
@@ -435,10 +438,7 @@ defmodule Smolquery.BufferService.HotManifest do
   Retired entries waiting out `retire_grace_ms` are not in it: the reaper
   drains those on its own, and refusing commits cannot hurry it.
   """
-  @spec depth(t(), Store.table_ref() | :node) :: %{
-          entries: non_neg_integer(),
-          bytes: non_neg_integer()
-        }
+  @spec depth(t(), Store.table_ref() | :node) :: depth()
   def depth(%__MODULE__{table: table}, key) do
     case :ets.lookup(depths(table), key) do
       [{_key, entries, bytes}] -> %{entries: entries, bytes: bytes}

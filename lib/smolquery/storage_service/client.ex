@@ -127,10 +127,11 @@ defmodule Smolquery.StorageService.Client do
   (`Smolquery.StorageService.Settle.read/2`): its last compaction pass, if
   that pass left work, and its last seal or compaction commit (PL-84 D3).
   ETS reads on each node; no node's scheduler is called, so a long merge
-  does not hold the answer.
+  does not hold the answer. A node that did not answer is `:unavailable`;
+  one whose read raised is `{:failed, reason}`.
   """
   @spec background(atom(), Store.table_ref()) ::
-          %{node() => {:ok, Settle.facts()} | {:error, :unavailable}}
+          %{node() => {:ok, Settle.facts()} | {:error, :unavailable | {:failed, term()}}}
   def background(name, table_ref) do
     name
     |> Routing.resolve()
@@ -146,6 +147,8 @@ defmodule Smolquery.StorageService.Client do
     {:ok, :erpc.call(node, Settle, :read, [name, table_ref], @background_timeout_ms)}
   catch
     :error, {:erpc, _unreachable} -> {:error, :unavailable}
+    :error, {:exception, reason, _stack} -> {:error, {:failed, reason}}
+    :exit, {:exception, reason} -> {:error, {:failed, reason}}
   end
 
   defp compact_at(node, name, table_ref, timeout_ms) do

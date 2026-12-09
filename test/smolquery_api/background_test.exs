@@ -13,6 +13,7 @@ defmodule SmolqueryApi.BackgroundControllerTest do
   alias Smolquery.BufferService
   alias Smolquery.Catalog
   alias Smolquery.Schema
+  alias Smolquery.StorageService.Runtime, as: StorageRuntime
   alias Smolquery.StorageService.Settle
   alias Smolquery.Test.ApiEndpoint
   alias Smolquery.Test.MapCatalog
@@ -63,7 +64,7 @@ defmodule SmolqueryApi.BackgroundControllerTest do
 
     on_exit(fn -> Runtime.delete(name) end)
 
-    %{name: name, buffer: buffer, storage: storage}
+    %{name: name, buffer: buffer, storage: storage, catalog: catalog}
   end
 
   defp background(name) do
@@ -125,7 +126,43 @@ defmodule SmolqueryApi.BackgroundControllerTest do
     body = background(name)
     refute body["settled"]
     assert body["buffer"]["unsealedEntries"] == 1
-    assert body["buffer"]["node"] == Atom.to_string(node())
+    assert body["buffer"]["heldEntries"] == 0
+
+    assert [%{"node" => node, "status" => "ok", "unsealedEntries" => 1}] =
+             body["buffer"]["nodes"]
+
+    assert node == Atom.to_string(node())
+  end
+
+  test "counts rows on every write partition of the table", %{
+    name: name,
+    buffer: buffer,
+    storage: storage,
+    catalog: catalog
+  } do
+    :ok = Catalog.put_partitions(catalog, @table, 3)
+    :ok = Settle.new(storage)
+    :ok = Settle.passed(storage, [@table], Settle.now(), MapSet.new())
+    assert background(name)["settled"]
+
+    batch = %{schema: Schema.new!([{"id", :int64}]), rows: [%{"id" => 1}]}
+    {:ok, _ack} = BufferService.Client.write_batch(buffer, {"analytics", "events__p2"}, batch)
+
+    body = background(name)
+    refute body["settled"]
+    assert body["buffer"]["unsealedEntries"] == 1
+  end
+
+  test "a storage node whose read raised says error, and the table is not settled", %{
+    name: name,
+    storage: storage
+  } do
+    :ets.new(Module.concat(StorageRuntime.scheduler(storage), "Settle"), [:named_table, :private])
+
+    body = background(name)
+
+    refute body["settled"]
+    assert [%{"status" => "error", "reason" => ":badarg"}] = body["compaction"]["nodes"]
   end
 
   test "an unknown table is 404", %{name: name} do
