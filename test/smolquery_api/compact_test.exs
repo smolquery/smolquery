@@ -18,6 +18,7 @@ defmodule SmolqueryApi.CompactControllerTest do
   alias Smolquery.Schema
   alias Smolquery.Segments.Id
   alias Smolquery.Segments.Store
+  alias Smolquery.StorageService.Runtime, as: StorageRuntime
   alias Smolquery.StorageService.Scheduler
   alias Smolquery.Test.ApiEndpoint
   alias Smolquery.Test.MapCatalog
@@ -60,7 +61,8 @@ defmodule SmolqueryApi.CompactControllerTest do
       catalog = MapCatalog.new()
       :ok = Catalog.create_dataset(catalog, "analytics")
       :ok = Catalog.create_table(catalog, @table, schema())
-      %{name: put_api(catalog, :"no_storage_#{:erlang.unique_integer([:positive])}")}
+      storage = :"no_storage_#{:erlang.unique_integer([:positive])}"
+      %{name: put_api(catalog, storage), storage: storage}
     end
 
     test "an unknown table is 404, and a bad timeout is 400", %{name: name} do
@@ -80,6 +82,22 @@ defmodule SmolqueryApi.CompactControllerTest do
                JSON.decode!(response.resp_body)
 
       assert node == Atom.to_string(node())
+    end
+
+    test "a pass that raised on a node answers 503 with status error and the reason", %{
+      name: name,
+      storage: storage
+    } do
+      :ets.new(Module.concat(StorageRuntime.scheduler(storage), "Forced"), [:named_table])
+
+      response = post(name, @path)
+
+      assert response.status == 503
+
+      assert %{"nodes" => [%{"status" => "error", "reason" => reason}]} =
+               JSON.decode!(response.resp_body)
+
+      assert reason == ":badarg"
     end
 
     test "the route needs the API key", %{name: name} do

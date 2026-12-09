@@ -268,10 +268,12 @@ defmodule Smolquery.StorageService.Scheduler do
 
   `{:error, :busy}` when a forced pass of the table already waits here,
   `{:error, :timeout}` when the pass did not end within `timeout` (it goes
-  on), and `{:error, :unavailable}` when no scheduler runs here.
+  on), `{:error, :unavailable}` when no scheduler runs here, and
+  `{:error, {:failed, reason}}` when the pass could not run, such as a
+  catalog that did not answer or a scheduler that exited during the call.
   """
   @spec compact(atom(), Catalog.table_ref(), timeout()) ::
-          {:ok, map()} | {:error, :busy | :timeout | :unavailable}
+          {:ok, map()} | {:error, :busy | :timeout | :unavailable | {:failed, term()}}
   def compact(name, table_ref, timeout) do
     marks = forced(name)
 
@@ -283,12 +285,14 @@ defmodule Smolquery.StorageService.Scheduler do
   end
 
   defp forced_pass(name, table_ref, timeout) do
-    with {:ok, report} <- GenServer.call(Runtime.scheduler(name), {:compact, table_ref}, timeout) do
-      {:ok, for_table(report, table_ref)}
+    case GenServer.call(Runtime.scheduler(name), {:compact, table_ref}, timeout) do
+      {:ok, report} -> {:ok, for_table(report, table_ref)}
+      {:error, reason} -> {:error, {:failed, reason}}
     end
   catch
     :exit, {:timeout, _call} -> {:error, :timeout}
     :exit, {:noproc, _call} -> {:error, :unavailable}
+    :exit, {reason, {GenServer, :call, _args}} -> {:error, {:failed, reason}}
   end
 
   defp for_table(report, table_ref) do

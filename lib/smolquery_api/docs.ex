@@ -196,7 +196,7 @@ defmodule SmolqueryApi.Docs do
             "sweep: caps, cooldowns and quarantine. Answers each node's swaps and " <>
             "more, true when the pass left work: call again until no node says more. " <>
             "409 when a forced pass of the table already runs on a node, 504 at the " <>
-            "timeout (the pass goes on), 503 when a node did not answer.",
+            "timeout (the pass goes on), 503 when a node did not answer or its pass could not run.",
         "request" => %{"timeoutMs" => "optional, default 300000, at most 900000"}
       },
       %{

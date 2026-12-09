@@ -451,7 +451,7 @@ defmodule Smolquery.Telemetry do
       "Forced flushes, by scope (one table or all) and result (ok, timeout, error) (PL-84 D1).",
     "smolquery_force_compactions_total" =>
       "Forced compaction passes, by result: ok, busy (a forced pass of the table already " <>
-        "waited on a node), timeout, unavailable (PL-84 D2).",
+        "waited on a node), timeout, unavailable, error (a pass could not run) (PL-84 D2).",
     "smolquery_force_compaction_microseconds_total" =>
       "Time forced compaction passes took, all storage nodes at once (PL-84 D2).",
     "smolquery_force_flush_microseconds_total" =>
@@ -1430,7 +1430,7 @@ defmodule Smolquery.Telemetry do
   defp bucket(_family, _labels, _bounds, _value), do: :ok
 
   defp compact_force_result(%{result: result})
-       when result in [:ok, :busy, :timeout, :unavailable],
+       when result in [:ok, :busy, :timeout, :unavailable, :error],
        do: result
 
   defp compact_force_result(_meta), do: :unknown

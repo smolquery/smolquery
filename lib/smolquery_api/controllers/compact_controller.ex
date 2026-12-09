@@ -67,7 +67,11 @@ defmodule SmolqueryApi.CompactController do
     }
   end
 
-  defp node_json({node, {:error, reason}}) do
+  defp node_json({node, {:error, {:failed, reason}}}) do
+    %{"node" => Atom.to_string(node), "status" => "error", "reason" => inspect(reason)}
+  end
+
+  defp node_json({node, {:error, reason}}) when reason in [:busy, :timeout, :unavailable] do
     %{"node" => Atom.to_string(node), "status" => Atom.to_string(reason)}
   end
 
@@ -92,6 +96,7 @@ defmodule SmolqueryApi.CompactController do
 
     cond do
       MapSet.member?(statuses, "unavailable") -> 503
+      MapSet.member?(statuses, "error") -> 503
       MapSet.member?(statuses, "timeout") -> 504
       MapSet.member?(statuses, "busy") -> 409
       true -> 200

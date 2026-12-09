@@ -137,4 +137,13 @@ defmodule Smolquery.StorageService.ClientTest do
              node() => {:error, :unavailable}
            }
   end
+
+  test "compact/3 answers a pass that raised on the node as failed, not a crash (PL-84 D2)" do
+    name = :"no_storage_#{:erlang.unique_integer([:positive])}"
+    :ets.new(Module.concat(Runtime.scheduler(name), "Forced"), [:named_table])
+    here = node()
+
+    assert %{^here => {:error, {:failed, :badarg}}} =
+             Client.compact(name, {"analytics", "events"}, timeout_ms: 100)
+  end
 end
