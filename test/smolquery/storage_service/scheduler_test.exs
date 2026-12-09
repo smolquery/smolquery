@@ -25,6 +25,7 @@ defmodule Smolquery.StorageService.SchedulerTest do
   alias Smolquery.StorageService.Routing
   alias Smolquery.StorageService.Runtime
   alias Smolquery.StorageService.Scheduler
+  alias Smolquery.StorageService.Settle
   alias Smolquery.Test.Eventually
   alias Smolquery.Test.SegmentFixture
 
@@ -1309,6 +1310,31 @@ defmodule Smolquery.StorageService.SchedulerTest do
                |> Map.new(fn {node, {:ok, report}} ->
                  {node, {:ok, Map.take(report, [:compacted, :more])}}
                end)
+    end
+  end
+
+  describe "settle facts (PL-84 D3)" do
+    test "a sweep records its pass and its compaction, then a quiet pass", context do
+      :ok = Settle.new(context.storage)
+      runtime = start_scheduler(context, [])
+      for index <- 1..3, do: seal(runtime, context.catalog, index, (index * 10)..(index * 10 + 9))
+
+      before = Settle.now()
+      assert {:ok, %{compacted: [_swap]}} = Scheduler.sweep(context.storage)
+
+      assert %{last_pass_at: first_pass, work_left: true, last_change_at: changed_at} =
+               Settle.read(context.storage, @table)
+
+      assert first_pass >= before
+      assert changed_at >= first_pass
+
+      Process.sleep(2)
+      assert {:ok, %{compacted: []}} = Scheduler.sweep(context.storage)
+
+      assert %{last_pass_at: second_pass, work_left: false, last_change_at: ^changed_at} =
+               Settle.read(context.storage, @table)
+
+      assert second_pass > changed_at
     end
   end
 end

@@ -200,6 +200,18 @@ defmodule SmolqueryApi.Docs do
         "request" => %{"timeoutMs" => "optional, default 300000, at most 900000"}
       },
       %{
+        "method" => "GET",
+        "path" => "/v1/datasets/:dataset/tables/:table/background",
+        "auth" => "bearer",
+        "summary" =>
+          "Whether background work is left for the table, without reading its data. " <>
+            "buffer: the unsealed entries and bytes on the buffer owner. compaction: " <>
+            "each storage node's last pass (lastPassAt, workLeft) and lastChangeAt, " <>
+            "the newest seal or compaction commit, all in epoch milliseconds. settled " <>
+            "is true when nothing is unsealed and every node's last pass found no work " <>
+            "and began after lastChangeAt. Cheap enough to poll."
+      },
+      %{
         "method" => "POST",
         "path" => "/v1/flush",
         "auth" => "bearer",

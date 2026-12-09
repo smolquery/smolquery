@@ -724,6 +724,7 @@ defmodule Smolquery.Telemetry do
     "SegmentController" => :catalog,
     "FlushController" => :ops,
     "CompactController" => :ops,
+    "BackgroundController" => :ops,
     "ConnectionController" => :connection,
     "HealthController" => :ops,
     "MetricsController" => :ops,

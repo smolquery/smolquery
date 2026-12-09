@@ -8,6 +8,7 @@ defmodule Smolquery.StorageService.ClientTest do
   alias Smolquery.StorageService.Routing
   alias Smolquery.StorageService.Runtime
   alias Smolquery.StorageService.Sealer
+  alias Smolquery.StorageService.Settle
   alias Smolquery.Test.HandoffProbe
 
   @events {"analytics", "events"}
@@ -145,5 +146,20 @@ defmodule Smolquery.StorageService.ClientTest do
 
     assert %{^here => {:error, {:failed, :badarg}}} =
              Client.compact(name, {"analytics", "events"}, timeout_ms: 100)
+  end
+
+  test "background/2 answers each node's settle facts, read from ETS (PL-84 D3)" do
+    name = :"background_#{:erlang.unique_integer([:positive])}"
+    table = {"analytics", "events"}
+
+    assert Client.background(name, table) == %{
+             node() => {:ok, %{last_pass_at: nil, work_left: nil, last_change_at: nil}}
+           }
+
+    :ok = Settle.new(name)
+    :ok = Settle.passed(name, [table], 1_234, MapSet.new())
+
+    assert {:ok, %{last_pass_at: 1_234, work_left: false}} =
+             name |> Client.background(table) |> Map.fetch!(node())
   end
 end

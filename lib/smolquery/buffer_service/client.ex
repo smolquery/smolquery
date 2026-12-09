@@ -224,6 +224,23 @@ defmodule Smolquery.BufferService.Client do
   end
 
   @doc """
+  The unsealed depth of `table_ref` on its ring owner: entries and their
+  bytes, one counter lookup there (PL-84 D3). Answers with the owner.
+  """
+  @spec depth(atom(), Store.table_ref()) ::
+          {:ok, node(), %{entries: non_neg_integer(), bytes: non_neg_integer()}}
+          | {:error, term()}
+  def depth(name, table_ref) do
+    routing = Routing.resolve(name)
+    owner = Routing.owner(routing, table_ref)
+
+    case invoke(routing, owner, :control, :depth, [name, table_ref], :control) do
+      {:ok, depth} -> {:ok, owner, depth}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
   Seals everything the buffer holds for `table_ref` now, and answers once it
   is sealed and registered in the catalog (PL-84 D1).
 

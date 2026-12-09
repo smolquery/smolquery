@@ -32,6 +32,7 @@ defmodule SmolqueryApi.Router do
       POST /v1/datasets/:ds/tables/:table/flush    seal what the buffer holds now
       POST /v1/flush                               the same for every table
       POST /v1/datasets/:ds/tables/:table/compact  one compaction pass now
+      GET  /v1/datasets/:ds/tables/:table/background  is background work left?
       POST /v1/datasets/:ds/tables/:table/insert   streaming insert
       GET  /v1/connections                         list federated connections
       POST /v1/connections                         register one (replaces by name)
@@ -83,6 +84,7 @@ defmodule SmolqueryApi.Router do
     post "/v1/datasets/:dataset/tables/:table/flush", FlushController, :create
     post "/v1/flush", FlushController, :all
     post "/v1/datasets/:dataset/tables/:table/compact", CompactController, :create
+    get "/v1/datasets/:dataset/tables/:table/background", BackgroundController, :show
     post "/v1/datasets/:dataset/tables/:table/insert", InsertController, :create
     post "/v1/datasets/:dataset/tables/:table/columns", ColumnController, :create
     delete "/v1/datasets/:dataset/tables/:table/columns/:column", ColumnController, :delete
