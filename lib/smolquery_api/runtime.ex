@@ -35,7 +35,8 @@ defmodule SmolqueryApi.Runtime do
 
   `buffer_name` is the buffer service instance the flush routes seal through
   (`SmolqueryApi.FlushController`), as `ingest_name` is the ingest service the
-  insert route writes through.
+  insert route writes through. `storage_name` is the storage service instance
+  the compact route runs its pass through (`SmolqueryApi.CompactController`).
   """
 
   alias Smolquery.Catalog
@@ -49,6 +50,7 @@ defmodule SmolqueryApi.Runtime do
     :catalog_opts,
     ingest_name: Smolquery.IngestService,
     buffer_name: Smolquery.BufferService,
+    storage_name: Smolquery.StorageService,
     query_name: Smolquery.QueryService,
     max_ndjson_bytes: 8_000_000,
     insert_max_in_flight_bytes: nil
@@ -61,6 +63,7 @@ defmodule SmolqueryApi.Runtime do
           catalog_opts: keyword() | nil,
           ingest_name: atom(),
           buffer_name: atom(),
+          storage_name: atom(),
           query_name: atom(),
           max_ndjson_bytes: pos_integer(),
           insert_max_in_flight_bytes: pos_integer() | nil
@@ -97,6 +100,7 @@ defmodule SmolqueryApi.Runtime do
       Keyword.take(config, [
         :ingest_name,
         :buffer_name,
+        :storage_name,
         :query_name,
         :max_ndjson_bytes,
         :insert_max_in_flight_bytes

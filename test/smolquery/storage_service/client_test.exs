@@ -129,4 +129,12 @@ defmodule Smolquery.StorageService.ClientTest do
     end)
     |> then(&{"analytics", "t#{&1}"})
   end
+
+  test "compact/3 answers unavailable from a node that runs no scheduler (PL-84 D2)" do
+    name = :"no_storage_#{:erlang.unique_integer([:positive])}"
+
+    assert Client.compact(name, {"analytics", "events"}, timeout_ms: 100) == %{
+             node() => {:error, :unavailable}
+           }
+  end
 end

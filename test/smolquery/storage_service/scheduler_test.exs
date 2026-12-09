@@ -21,9 +21,11 @@ defmodule Smolquery.StorageService.SchedulerTest do
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
 
+  alias Smolquery.StorageService.Client, as: StorageClient
   alias Smolquery.StorageService.Routing
   alias Smolquery.StorageService.Runtime
   alias Smolquery.StorageService.Scheduler
+  alias Smolquery.Test.Eventually
   alias Smolquery.Test.SegmentFixture
 
   import ExUnit.CaptureLog
@@ -1236,6 +1238,77 @@ defmodule Smolquery.StorageService.SchedulerTest do
       seal(runtime, catalog, 2, 11..20)
 
       assert {:ok, %{compacted: [%{replaced: 2}], failed: []}} = Scheduler.sweep(storage)
+    end
+  end
+
+  describe "compact/3, a forced pass of one table (PL-84 D2)" do
+    @clicks {"analytics", "clicks"}
+
+    setup context do
+      :ok = Catalog.create_table(context.catalog, @clicks, schema())
+      :ok
+    end
+
+    defp marked?(storage, table_ref) do
+      :ets.member(Module.concat(Runtime.scheduler(storage), "Forced"), table_ref)
+    end
+
+    test "compacts the named table only, and says when work is left", context do
+      runtime = start_scheduler(context, [])
+
+      for index <- 1..3, do: seal(runtime, context.catalog, index, (index * 10)..(index * 10 + 9))
+      for index <- 4..6, do: seal(runtime, context.catalog, index, 1..5, @clicks)
+
+      assert {:ok, report} = Scheduler.compact(context.storage, @table, 30_000)
+      assert [%{table: @table, replaced: 3}] = report.compacted
+      assert report.more
+      assert report.quarantined == []
+
+      assert {:ok, [_one, _two, _three]} = Catalog.segments(context.catalog, @clicks, :current)
+
+      assert {:ok, %{compacted: [], more: false}} =
+               Scheduler.compact(context.storage, @table, 30_000)
+
+      refute marked?(context.storage, @table)
+    end
+
+    test "a table that waits for a forced pass answers busy to the next request", context do
+      start_scheduler(context, [])
+      scheduler = Process.whereis(Runtime.scheduler(context.storage))
+      :sys.suspend(scheduler)
+
+      first = Task.async(fn -> Scheduler.compact(context.storage, @table, 30_000) end)
+      assert Eventually.until(fn -> marked?(context.storage, @table) end)
+
+      assert Scheduler.compact(context.storage, @table, 30_000) == {:error, :busy}
+      assert Scheduler.compact(context.storage, @clicks, 1) == {:error, :timeout}
+
+      :sys.resume(scheduler)
+      assert {:ok, %{more: false}} = Task.await(first)
+      assert {:ok, _report} = Scheduler.compact(context.storage, @table, 30_000)
+    end
+
+    test "a pass past the timeout answers timeout, goes on, and clears its mark", context do
+      start_scheduler(context, [])
+      scheduler = Process.whereis(Runtime.scheduler(context.storage))
+      :sys.suspend(scheduler)
+
+      assert Scheduler.compact(context.storage, @table, 50) == {:error, :timeout}
+      assert marked?(context.storage, @table)
+
+      :sys.resume(scheduler)
+      assert Eventually.until(fn -> not marked?(context.storage, @table) end)
+    end
+
+    test "Client.compact/3 runs the pass on every storage node and answers each", context do
+      start_scheduler(context, [])
+
+      assert %{node() => {:ok, %{compacted: [], more: false}}} ==
+               context.storage
+               |> StorageClient.compact(@table, timeout_ms: 30_000)
+               |> Map.new(fn {node, {:ok, report}} ->
+                 {node, {:ok, Map.take(report, [:compacted, :more])}}
+               end)
     end
   end
 end

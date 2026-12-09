@@ -271,14 +271,15 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
-### Unreleased: seal a table now with `POST .../flush` (PL-84, T-784)
+### Unreleased: seal and compact a table now (PL-84, T-784, T-785)
 
-**TL;DR.** Two new API routes seal what the buffer holds without waiting for `seal_max_age_ms`: `POST /v1/datasets/:ds/tables/:t/flush` for one table and `POST /v1/flush` for every table. Nothing to change on upgrade.
+**TL;DR.** New API routes run background work now instead of on its timer: `POST /v1/datasets/:ds/tables/:t/flush` seals what the buffer holds for one table, `POST /v1/flush` for every table, and `POST /v1/datasets/:ds/tables/:t/compact` runs one compaction pass of a table on every storage node. Nothing to change on upgrade.
 
 - **Use:** before a backup, a measurement, or a schema change, or in a test that wants sealed files. An acked row was already durable and readable; this only seals it sooner.
 - **Auth:** the API key, as the other table routes.
 - **Limits:** a force lifts no limit. Seals still go through `max_concurrent_seals` and the seal backoff, each claim is bounded by the claim valves, and `max_live_claims` still bounds the outstanding claims. A partitioned table is flushed on every write partition. A timeout (default 60 s) answers 504 and the seals finish in the background.
-- **Watch:** `smolquery_force_flushes_total{scope,result}` and `smolquery_force_flush_microseconds_total{scope}`.
+- **Compaction memory:** a forced pass keeps the sweep's caps, spill gate, cooldown and quarantine, so it cannot start a merge a sweep would not (T-603, T-622). It runs in the node's scheduler, never beside a sweep. One forced pass of a table waits per node at a time; another call answers 409.
+- **Watch:** `smolquery_force_flushes_total{scope,result}`, `smolquery_force_flush_microseconds_total{scope}`, `smolquery_force_compactions_total{result}` and `smolquery_force_compaction_microseconds_total`.
 
 ### 0.32.0: remote write goes to the buffer as NDJSON (T-774)
 

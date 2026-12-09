@@ -179,6 +179,20 @@ defmodule Smolquery.TelemetryTest do
     assert Telemetry.render() =~ "# HELP smolquery_force_flushes_total Forced flushes"
   end
 
+  test "counts forced compaction passes by result, with their time (PL-84 D2)" do
+    busy = ~s({result="busy"})
+    before_busy = value("smolquery_force_compactions_total", busy)
+    before_us = value("smolquery_force_compaction_microseconds_total")
+
+    :telemetry.execute([:smolquery, :force, :compact], %{duration_us: 2_000}, %{result: :busy})
+
+    assert value("smolquery_force_compactions_total", busy) == before_busy + 1
+    assert value("smolquery_force_compaction_microseconds_total") == before_us + 2_000
+
+    :telemetry.execute([:smolquery, :force, :compact], %{duration_us: 1}, %{result: :surprise})
+    assert value("smolquery_force_compactions_total", ~s({result="unknown"})) >= 1
+  end
+
   test "counts runner boots by outcome with their time (PL-77)" do
     ok = ~s({outcome="ok"})
     failed = ~s({outcome="error"})

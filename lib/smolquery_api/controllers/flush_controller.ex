@@ -38,7 +38,7 @@ defmodule SmolqueryApi.FlushController do
   def create(conn, %{"dataset" => dataset, "table" => table}) do
     table_ref = {dataset, table}
 
-    with {:ok, timeout_ms} <- timeout_ms(conn.body_params),
+    with {:ok, timeout_ms} <- timeout_ms(conn.body_params, @default_timeout_ms),
          {:ok, schema} <- Catalog.table_schema(DatasetController.catalog(conn), table_ref) do
       buffer = buffer_name(conn)
 
@@ -71,7 +71,7 @@ defmodule SmolqueryApi.FlushController do
   """
   @spec all(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def all(conn, _params) do
-    case timeout_ms(conn.body_params) do
+    case timeout_ms(conn.body_params, @default_timeout_ms) do
       {:ok, timeout_ms} ->
         nodes =
           conn
@@ -193,11 +193,18 @@ defmodule SmolqueryApi.FlushController do
     }
   end
 
-  defp timeout_ms(%{"timeoutMs" => ms}) when is_integer(ms) and ms > 0 and ms <= @max_timeout_ms,
-    do: {:ok, ms}
+  @doc """
+  The `timeoutMs` of an operator route's optional JSON body: `default` when
+  the body has none, a positive integer of at most 15 min, or an invalid
+  param.
+  """
+  @spec timeout_ms(map(), pos_integer()) :: {:ok, pos_integer()} | {:error, term()}
+  def timeout_ms(%{"timeoutMs" => ms}, _default)
+      when is_integer(ms) and ms > 0 and ms <= @max_timeout_ms,
+      do: {:ok, ms}
 
-  defp timeout_ms(%{"timeoutMs" => _ms}), do: {:error, {:invalid_param, "timeoutMs"}}
-  defp timeout_ms(_body), do: {:ok, @default_timeout_ms}
+  def timeout_ms(%{"timeoutMs" => _ms}, _default), do: {:error, {:invalid_param, "timeoutMs"}}
+  def timeout_ms(_body, default), do: {:ok, default}
 
   defp buffer_name(conn) do
     {:ok, runtime} = Runtime.fetch(conn.private.smolquery_api)
