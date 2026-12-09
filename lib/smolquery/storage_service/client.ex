@@ -77,6 +77,9 @@ defmodule Smolquery.StorageService.Client do
     end
   end
 
+  @typedoc "Why a node's forced pass did not answer a report."
+  @type compact_error :: :busy | :timeout | :unavailable | {:failed, term()}
+
   @doc """
   Runs one compaction pass of `table_ref` now, on every storage node at once,
   and answers each node's result (PL-84 D2).
@@ -84,12 +87,15 @@ defmodule Smolquery.StorageService.Client do
   Compaction is owned per time bucket, so every node owns a part of the
   table; each runs `Smolquery.StorageService.Scheduler.compact/3`. A node's
   answer is its pass report, with `more` set when the pass left work for
-  another, or `{:error, :busy | :timeout | :unavailable}`. `:timeout_ms`
-  bounds each node's pass (default #{@default_compact_timeout_ms}); a merge
-  cannot be cancelled, so a pass past it goes on.
+  another, or an error from a closed set: `:busy`, `:timeout`,
+  `:unavailable` (no scheduler, or the node did not answer), or
+  `{:failed, reason}` (the pass could not run, or raised on the node).
+  `:timeout_ms` bounds each node's pass (default
+  #{@default_compact_timeout_ms}); a merge cannot be cancelled, so a pass
+  past it goes on.
   """
   @spec compact(atom(), Store.table_ref(), keyword()) ::
-          %{node() => {:ok, map()} | {:error, :busy | :timeout | :unavailable}}
+          %{node() => {:ok, map()} | {:error, compact_error()}}
   def compact(name, table_ref, opts \\ []) do
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_compact_timeout_ms)
     started = System.monotonic_time(:microsecond)
@@ -118,6 +124,8 @@ defmodule Smolquery.StorageService.Client do
   catch
     :error, {:erpc, :timeout} -> {:error, :timeout}
     :error, {:erpc, _unreachable} -> {:error, :unavailable}
+    :error, {:exception, reason, _stack} -> {:error, {:failed, reason}}
+    :exit, {:exception, reason} -> {:error, {:failed, reason}}
   end
 
   defp compact_result(by_node) do
@@ -127,6 +135,7 @@ defmodule Smolquery.StorageService.Client do
       by_node == %{} -> :unavailable
       errors == [] -> :ok
       :unavailable in errors -> :unavailable
+      Enum.any?(errors, &match?({:failed, _reason}, &1)) -> :error
       :timeout in errors -> :timeout
       true -> :busy
     end

@@ -189,6 +189,11 @@ defmodule Smolquery.TelemetryTest do
     assert value("smolquery_force_compactions_total", busy) == before_busy + 1
     assert value("smolquery_force_compaction_microseconds_total") == before_us + 2_000
 
+    failed = ~s({result="error"})
+    before_failed = value("smolquery_force_compactions_total", failed)
+    :telemetry.execute([:smolquery, :force, :compact], %{duration_us: 1}, %{result: :error})
+    assert value("smolquery_force_compactions_total", failed) == before_failed + 1
+
     :telemetry.execute([:smolquery, :force, :compact], %{duration_us: 1}, %{result: :surprise})
     assert value("smolquery_force_compactions_total", ~s({result="unknown"})) >= 1
   end
