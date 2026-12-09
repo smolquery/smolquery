@@ -116,7 +116,8 @@ defmodule Smolquery.Engine.ExtensionLoader do
   @doc """
   Whether DuckDB has checked every file that loading `extensions` from the
   folder `directory` loads, and none of them has changed or can be changed by
-  the node's user. False without a loader.
+  the node's user. False without a loader, and when the loader exits before it
+  answers.
   """
   @spec checked?(GenServer.server(), Path.t() | nil, [extension()]) :: boolean()
   def checked?(loader \\ __MODULE__, directory, extensions) do
@@ -124,6 +125,8 @@ defmodule Smolquery.Engine.ExtensionLoader do
       nil -> false
       pid -> GenServer.call(pid, {:checked?, directory, extensions}, :infinity)
     end
+  catch
+    :exit, _loader_exited -> false
   end
 
   @impl true
