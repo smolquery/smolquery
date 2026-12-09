@@ -45,6 +45,7 @@ defmodule Smolquery.BufferService.Client do
 
   alias Smolquery.BufferService.Endpoint
   alias Smolquery.BufferService.ForceSeal
+  alias Smolquery.BufferService.HotManifest
   alias Smolquery.BufferService.HotManifest.Entry
   alias Smolquery.BufferService.Routing
   alias Smolquery.BufferService.TableBuffer
@@ -224,20 +225,28 @@ defmodule Smolquery.BufferService.Client do
   end
 
   @doc """
-  The unsealed depth of `table_ref` on its ring owner: entries and their
-  bytes, one counter lookup there (PL-84 D3). Answers with the owner.
+  The unsealed depth of `table_refs` on every buffer node at once, each
+  summed and split into what the node owns and what it holds for others
+  (`Smolquery.BufferService.Endpoint.depths/2`, PL-84 D3). A table's rows
+  are unsealed until every node says zero of both: an owner's tail, and a
+  former owner's tail after a ring change.
   """
-  @spec depth(atom(), Store.table_ref()) ::
-          {:ok, node(), %{entries: non_neg_integer(), bytes: non_neg_integer()}}
-          | {:error, term()}
-  def depth(name, table_ref) do
+  @spec depths(atom(), [Store.table_ref()]) ::
+          %{
+            node() =>
+              {:ok, %{owned: HotManifest.depth(), held: HotManifest.depth()}} | {:error, term()}
+          }
+  def depths(name, table_refs) do
     routing = Routing.resolve(name)
-    owner = Routing.owner(routing, table_ref)
 
-    case invoke(routing, owner, :control, :depth, [name, table_ref], :control) do
-      {:ok, depth} -> {:ok, owner, depth}
-      {:error, reason} -> {:error, reason}
-    end
+    routing
+    |> Routing.nodes()
+    |> Task.async_stream(
+      &{&1, invoke(routing, &1, :control, :depths, [name, table_refs], :control)},
+      ordered: false,
+      timeout: :infinity
+    )
+    |> Map.new(fn {:ok, answer} -> answer end)
   end
 
   @doc """

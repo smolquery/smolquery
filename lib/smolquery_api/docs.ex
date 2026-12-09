@@ -205,10 +205,11 @@ defmodule SmolqueryApi.Docs do
         "auth" => "bearer",
         "summary" =>
           "Whether background work is left for the table, without reading its data. " <>
-            "buffer: the unsealed entries and bytes on the buffer owner. compaction: " <>
+            "buffer: the unsealed entries and bytes of every write partition, owned " <>
+            "and held for others, on every buffer node. compaction: " <>
             "each storage node's last pass (lastPassAt, workLeft) and lastChangeAt, " <>
             "the newest seal or compaction commit, all in epoch milliseconds. settled " <>
-            "is true when nothing is unsealed and every node's last pass found no work " <>
+            "is true when no buffer node holds anything unsealed and every storage node's last pass found no work " <>
             "and began after lastChangeAt. Cheap enough to poll."
       },
       %{

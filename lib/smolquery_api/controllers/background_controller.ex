@@ -3,14 +3,19 @@ defmodule SmolqueryApi.BackgroundController do
   The settle signal (PL-84 D3): `GET .../background` answers whether any
   background work is left for a table, without reading its data.
 
-  It reads two things. The buffer part is the unsealed depth on the table's
-  buffer owner, one counter lookup
-  (`Smolquery.BufferService.Client.depth/2`). The compaction part is each
-  storage node's last pass over the table and its last seal or compaction
-  commit (`Smolquery.StorageService.Client.background/2`), ETS reads that
-  never wait on a merge.
+  It reads two things. The buffer part asks every buffer node for the
+  unsealed depth of every write partition of the table, one counter lookup
+  per partition (`Smolquery.BufferService.Client.depths/2`). Each node
+  splits it into what it owns (`unsealedEntries`, `unsealedBytes`) and what
+  it holds for refs it does not own (`heldEntries`, `heldBytes`): a
+  follower's copies, or a tail a former owner adopted after a ring change.
+  The compaction part is each storage node's last pass over the table and
+  its last seal or compaction commit
+  (`Smolquery.StorageService.Client.background/2`), ETS reads that never
+  wait on a merge.
 
-  `settled` is true when the buffer holds nothing unsealed, every storage
+  `settled` is true when every buffer node answered and holds nothing
+  unsealed, owned or held, every storage
   node answered and has passed over the table, no node's last pass left
   work, and every node's last pass began after the newest change on any
   node. It turns true up to one `compact_interval_ms` after the last change,
@@ -25,6 +30,7 @@ defmodule SmolqueryApi.BackgroundController do
   alias Smolquery.StorageService
   alias SmolqueryApi.DatasetController
   alias SmolqueryApi.Errors
+  alias SmolqueryApi.FlushController
   alias SmolqueryApi.Json
   alias SmolqueryApi.Runtime
 
@@ -36,9 +42,13 @@ defmodule SmolqueryApi.BackgroundController do
     table_ref = {dataset, table}
 
     case Catalog.table_schema(DatasetController.catalog(conn), table_ref) do
-      {:ok, _schema} ->
+      {:ok, schema} ->
         {:ok, runtime} = Runtime.fetch(conn.private.smolquery_api)
-        buffer = runtime.buffer_name |> BufferService.Client.depth(table_ref) |> buffer_json()
+
+        buffer =
+          runtime.buffer_name
+          |> BufferService.Client.depths(FlushController.partition_refs(conn, table_ref, schema))
+          |> buffer_json()
 
         nodes =
           runtime.storage_name
@@ -60,16 +70,36 @@ defmodule SmolqueryApi.BackgroundController do
     end
   end
 
-  defp buffer_json({:ok, owner, depth}) do
+  defp buffer_json(by_node) do
+    nodes = by_node |> Enum.sort() |> Enum.map(&buffer_node_json/1)
+    answered = Enum.filter(nodes, &(&1["status"] == "ok"))
+
     %{
-      "status" => "ok",
-      "node" => Atom.to_string(owner),
-      "unsealedEntries" => depth.entries,
-      "unsealedBytes" => depth.bytes
+      "status" => if(nodes != [] and answered == nodes, do: "ok", else: "unavailable"),
+      "unsealedEntries" => sum(answered, "unsealedEntries"),
+      "unsealedBytes" => sum(answered, "unsealedBytes"),
+      "heldEntries" => sum(answered, "heldEntries"),
+      "heldBytes" => sum(answered, "heldBytes"),
+      "nodes" => nodes
     }
   end
 
-  defp buffer_json({:error, reason}), do: %{"status" => "unavailable", "error" => inspect(reason)}
+  defp buffer_node_json({node, {:ok, %{owned: owned, held: held}}}) do
+    %{
+      "node" => Atom.to_string(node),
+      "status" => "ok",
+      "unsealedEntries" => owned.entries,
+      "unsealedBytes" => owned.bytes,
+      "heldEntries" => held.entries,
+      "heldBytes" => held.bytes
+    }
+  end
+
+  defp buffer_node_json({node, {:error, reason}}) do
+    %{"node" => Atom.to_string(node), "status" => "unavailable", "error" => inspect(reason)}
+  end
+
+  defp sum(nodes, key), do: Enum.sum_by(nodes, &Map.fetch!(&1, key))
 
   defp node_json({node, {:ok, facts}}) do
     %{
@@ -85,10 +115,18 @@ defmodule SmolqueryApi.BackgroundController do
     %{"node" => Atom.to_string(node), "status" => "unavailable"}
   end
 
+  defp node_json({node, {:error, {:failed, reason}}}) do
+    %{"node" => Atom.to_string(node), "status" => "error", "reason" => inspect(reason)}
+  end
+
   defp newest([]), do: nil
   defp newest(times), do: Enum.max(times)
 
-  defp settled?(%{"status" => "ok", "unsealedEntries" => 0}, [_ | _] = nodes, last_change_at) do
+  defp settled?(
+         %{"status" => "ok", "unsealedEntries" => 0, "heldEntries" => 0},
+         [_ | _] = nodes,
+         last_change_at
+       ) do
     Enum.all?(nodes, &idle_since?(&1, last_change_at))
   end
 
