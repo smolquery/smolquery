@@ -140,7 +140,7 @@ defmodule Smolquery.BufferService.Drain do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     tables = fn -> ForceSeal.running_tables(runtime) end
 
-    ForceSeal.until_sealed(runtime, tables, :all, deadline, poll_ms)
+    ForceSeal.until_sealed(runtime, tables, deadline, poll_ms)
   end
 
   defp left(:ok, name), do: leave(name)

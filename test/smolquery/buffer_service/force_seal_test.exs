@@ -26,7 +26,7 @@ defmodule Smolquery.BufferService.ForceSealTest do
     %{schema: Schema.new!([{"id", :int64}]), rows: for(i <- range, do: %{"id" => i})}
   end
 
-  defp start_buffer_service(context) do
+  defp start_buffer_service(context, overrides \\ []) do
     name = :"force_seal_#{:erlang.unique_integer([:positive])}"
 
     options = [
@@ -41,7 +41,7 @@ defmodule Smolquery.BufferService.ForceSealTest do
       retire_grace_ms: 600_000
     ]
 
-    start_supervised!({BufferService.Supervisor, options}, id: name)
+    start_supervised!({BufferService.Supervisor, Keyword.merge(options, overrides)}, id: name)
     on_exit(fn -> Runtime.delete(name) end)
 
     name
@@ -51,6 +51,20 @@ defmodule Smolquery.BufferService.ForceSealTest do
     assert_receive {:seal_ready, ^table_ref, claim}, 2_000
     :ok = Client.retire(name, table_ref, claim.ids, 1)
     claim
+  end
+
+  defp other_claims(table_ref, ids, wait_ms),
+    do: other_claims_until(table_ref, ids, System.monotonic_time(:millisecond) + wait_ms)
+
+  defp other_claims_until(table_ref, ids, deadline) do
+    wait_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:seal_ready, ^table_ref, %{ids: ^ids}} -> other_claims_until(table_ref, ids, deadline)
+      {:seal_ready, ^table_ref, claim} -> [claim]
+    after
+      wait_ms -> []
+    end
   end
 
   defp force(name, table_ref, opts \\ []) do
@@ -112,6 +126,51 @@ defmodule Smolquery.BufferService.ForceSealTest do
 
     assert {:ok, report} = Task.await(sealing)
     assert report.after.entries == 1
+    assert other_claims(@table_a, claim.ids, 0) == []
+  end
+
+  test "keeps max_live_claims: one claim at a time, the next after a retire", context do
+    name =
+      start_buffer_service(context,
+        seal_max_bytes: 1,
+        claim_valve_factor: 1,
+        max_live_claims: 1,
+        seal_retry_ms: 20
+      )
+
+    for i <- 1..3, do: {:ok, _ack} = Client.write_batch(name, @table_a, batch(i..i))
+
+    sealing = force(name, @table_a)
+
+    for _claim <- 1..3 do
+      assert_receive {:seal_ready, @table_a, claim}, 2_000
+      assert other_claims(@table_a, claim.ids, 150) == []
+      :ok = Client.retire(name, @table_a, claim.ids, 1)
+    end
+
+    assert {:ok, %{after: %{entries: 0}}} = Task.await(sealing)
+  end
+
+  test "commits the accumulator once, as a flush, never as a drain", context do
+    name = start_buffer_service(context)
+    test = self()
+    handler = "force-seal-trigger-#{inspect(test)}"
+
+    :telemetry.attach(
+      handler,
+      [:smolquery, :buffer, :flush_trigger],
+      fn _event, _measurements, %{reason: reason}, _config -> send(test, {:trigger, reason}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    {:ok, _ack} = Client.write_batch(name, @table_a, batch(1..2))
+
+    assert {:error, {:seal_timeout, _report}} =
+             Client.force_seal(name, @table_a, poll_ms: 10, timeout_ms: 200)
+
+    refute_received {:trigger, :drain}
   end
 
   test "times out with the depth left, and leaves the seal to go on", context do
