@@ -2,11 +2,12 @@ defmodule Smolquery.Engine.ExtensionLoader do
   @moduledoc """
   Loads DuckDB extensions one connection at a time on this node.
 
-  `LOAD` verifies an extension's signature, and DuckDB's
-  `ExtensionHelper::CheckExtensionSignature` is not safe to run from two
-  instances at once against the same extension directory: a burst of job
-  engines starting together threw a C++ exception inside it, which ended in
-  `std::terminate` and took the whole VM down, every job with it (T-415).
+  `LOAD` checks an extension's signature, which hashes the whole file. Before
+  2.0.1 DuckDB hashed it on threads it started for each load, and a burst of
+  job engines starting together ended in `std::terminate`, which took the
+  whole VM down, every job with it (T-415). 2.0.1 hashes on the threads the
+  instance already has. The queue stays: a burst of checks still takes every
+  core, and one at a time each of them finishes sooner.
 
   Every `INSTALL` and `LOAD` a `Smolquery.Engine.Connection` runs, at its
   start and for a federated query's extension later, goes through this
@@ -31,9 +32,14 @@ defmodule Smolquery.Engine.ExtensionLoader do
   alive, threads and all, until it next collected garbage (T-724). So each
   load runs in a process of its own that the loader waits on, and the answers
   go with that process's heap when it exits.
+
+  `[:smolquery, :engine, :extension_load]` reports each load, timed from when
+  it leaves the queue.
   """
 
   use GenServer
+
+  alias Smolquery.Telemetry
 
   @typedoc """
   A DuckDB extension: a core one by name, or `{name, :community}` for one
@@ -59,7 +65,7 @@ defmodule Smolquery.Engine.ExtensionLoader do
 
   def load(loader, adbc, extensions) do
     case GenServer.whereis(loader) do
-      nil -> load_each(adbc, extensions)
+      nil -> timed(adbc, extensions)
       pid -> GenServer.call(pid, {:load, adbc, extensions}, :infinity)
     end
   end
@@ -69,7 +75,7 @@ defmodule Smolquery.Engine.ExtensionLoader do
 
   @impl true
   def handle_call({:load, adbc, extensions}, _from, state),
-    do: {:reply, apart(fn -> load_each(adbc, extensions) end), state}
+    do: {:reply, apart(fn -> timed(adbc, extensions) end), state}
 
   defp apart(fun) do
     {pid, monitor} = spawn_monitor(fn -> exit({:loaded, fun.()}) end)
@@ -79,6 +85,17 @@ defmodule Smolquery.Engine.ExtensionLoader do
       {:DOWN, ^monitor, :process, ^pid, reason} -> {:error, {:loader_crashed, reason}}
     end
   end
+
+  defp timed(adbc, extensions) do
+    Telemetry.span(
+      [:smolquery, :engine, :extension_load],
+      &{%{extensions: length(extensions)}, %{check: :full, result: result(&1)}},
+      fn -> load_each(adbc, extensions) end
+    )
+  end
+
+  defp result(:ok), do: :ok
+  defp result(_failed_or_raised), do: :error
 
   defp load_each(adbc, extensions) do
     Enum.reduce_while(extensions, :ok, fn extension, :ok ->

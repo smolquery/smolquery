@@ -886,6 +886,23 @@ defmodule Smolquery.TelemetryTest do
              before_cold_us + 650_000
   end
 
+  test "counts extension loads by check and result" do
+    labels = ~s({check="full",result="ok"})
+    loads = value("smolquery_engine_extension_loads_total", labels)
+    load_us = value("smolquery_engine_extension_load_microseconds_total", labels)
+
+    :telemetry.execute(
+      [:smolquery, :engine, :extension_load],
+      %{duration_us: 150_000, extensions: 5},
+      %{check: :full, result: :ok}
+    )
+
+    assert value("smolquery_engine_extension_loads_total", labels) == loads + 1
+
+    assert value("smolquery_engine_extension_load_microseconds_total", labels) ==
+             load_us + 150_000
+  end
+
   test "counts the pool's warm engine probes by outcome" do
     before_stale = value("smolquery_query_engine_probes_total", ~s({outcome="stale"}))
     before_ok_us = value("smolquery_query_engine_probe_microseconds_total", ~s({outcome="ok"}))

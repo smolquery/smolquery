@@ -59,6 +59,22 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
       assert Eventually.until(fn -> threads.() < before + 64 end)
     end
 
+    test "reports each load: how long, how many, and that DuckDB checked each file", %{adbc: adbc} do
+      loader = start_supervised!({ExtensionLoader, name: __MODULE__.Reporting})
+      event = [:smolquery, :engine, :extension_load]
+      ref = :telemetry_test.attach_event_handlers(self(), [event])
+
+      assert ExtensionLoader.load(loader, adbc, [:sqlite]) == :ok
+
+      assert_receive {^event, ^ref, %{duration_us: us, extensions: 1},
+                      %{check: :full, result: :ok}}
+
+      assert us > 0
+
+      assert {:error, _reason} = ExtensionLoader.load(loader, adbc, ["no such extension"])
+      assert_receive {^event, ^ref, %{extensions: 1}, %{check: :full, result: :error}}
+    end
+
     test "nothing to load returns at once", %{adbc: adbc} do
       assert ExtensionLoader.load(__MODULE__.Absent, adbc, []) == :ok
     end
