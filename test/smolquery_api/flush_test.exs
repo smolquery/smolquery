@@ -50,12 +50,12 @@ defmodule SmolqueryApi.FlushControllerTest do
     Runtime.put(Runtime.new(name: name, api_key: @key, catalog: catalog, buffer_name: buffer))
     on_exit(fn -> Runtime.delete(name) end)
 
-    %{name: name, buffer: buffer}
+    %{name: name, buffer: buffer, catalog: catalog}
   end
 
-  defp write(buffer, range) do
+  defp write(buffer, range, table_ref \\ @table) do
     batch = %{schema: Schema.new!([{"id", :int64}]), rows: for(i <- range, do: %{"id" => i})}
-    {:ok, _ack} = BufferService.Client.write_batch(buffer, @table, batch)
+    {:ok, _ack} = BufferService.Client.write_batch(buffer, table_ref, batch)
   end
 
   defp post(name, path, body \\ nil) do
@@ -74,9 +74,9 @@ defmodule SmolqueryApi.FlushControllerTest do
     |> then(&ApiEndpoint.request(name, &1))
   end
 
-  defp retire_next(buffer) do
-    assert_receive {:seal_ready, @table, claim}, 2_000
-    :ok = BufferService.Client.retire(buffer, @table, claim.ids, 1)
+  defp retire_next(buffer, table_ref \\ @table) do
+    assert_receive {:seal_ready, ^table_ref, claim}, 2_000
+    :ok = BufferService.Client.retire(buffer, table_ref, claim.ids, 1)
   end
 
   test "seals the table and answers the depth before and after", %{name: name, buffer: buffer} do
@@ -90,10 +90,36 @@ defmodule SmolqueryApi.FlushControllerTest do
     body = JSON.decode!(response.resp_body)
     assert body["dataset"] == "analytics"
     assert body["table"] == "events"
-    assert body["node"] == Atom.to_string(node())
+    assert [%{"node" => node, "table" => "events"}] = body["partitions"]
+    assert node == Atom.to_string(node())
     assert body["unsealedBefore"]["entries"] == 1
     assert body["unsealedAfter"] == %{"entries" => 0, "bytes" => 0}
     assert is_integer(body["elapsedMs"])
+  end
+
+  test "seals every write partition of a partitioned table", %{
+    name: name,
+    buffer: buffer,
+    catalog: catalog
+  } do
+    :ok = Catalog.put_partitions(catalog, @table, 3)
+    refs = [@table, {"analytics", "events__p1"}, {"analytics", "events__p2"}]
+    for ref <- refs, do: write(buffer, 1..2, ref)
+
+    flushing = Task.async(fn -> post(name, "/v1/datasets/analytics/tables/events/flush") end)
+    for ref <- refs, do: retire_next(buffer, ref)
+    response = Task.await(flushing)
+
+    assert response.status == 200
+    body = JSON.decode!(response.resp_body)
+    assert body["unsealedBefore"]["entries"] == 3
+    assert body["unsealedAfter"] == %{"entries" => 0, "bytes" => 0}
+
+    assert Enum.map(body["partitions"], & &1["table"]) == [
+             "events",
+             "events__p1",
+             "events__p2"
+           ]
   end
 
   test "answers 504 with the depth left at the timeout", %{name: name, buffer: buffer} do
@@ -105,6 +131,7 @@ defmodule SmolqueryApi.FlushControllerTest do
     body = JSON.decode!(response.resp_body)
     assert body["error"]["status"] == "DEADLINE_EXCEEDED"
     assert body["flush"]["unsealedAfter"]["entries"] == 1
+    assert [%{"unsealedAfter" => %{"entries" => 1}}] = body["flush"]["partitions"]
   end
 
   test "an unknown table is 404, and a bad timeout is 400", %{name: name} do

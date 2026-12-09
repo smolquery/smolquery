@@ -277,7 +277,7 @@ One note per release, newest first.
 
 - **Use:** before a backup, a measurement, or a schema change, or in a test that wants sealed files. An acked row was already durable and readable; this only seals it sooner.
 - **Auth:** the API key, as the other table routes.
-- **Limits:** a force lifts no limit. Seals still go through `max_concurrent_seals` and the seal backoff, and each claim is bounded by the claim byte valve. A timeout (default 60 s) answers 504 and the seals finish in the background.
+- **Limits:** a force lifts no limit. Seals still go through `max_concurrent_seals` and the seal backoff, each claim is bounded by the claim valves, and `max_live_claims` still bounds the outstanding claims. A partitioned table is flushed on every write partition. A timeout (default 60 s) answers 504 and the seals finish in the background.
 - **Watch:** `smolquery_force_flushes_total{scope,result}` and `smolquery_force_flush_microseconds_total{scope}`.
 
 ### 0.32.0: remote write goes to the buffer as NDJSON (T-774)
