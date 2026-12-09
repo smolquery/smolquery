@@ -5,6 +5,7 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
   alias Smolquery.Engine.Connection
   alias Smolquery.Engine.ExtensionLoader
   alias Smolquery.Test.Eventually
+  alias Smolquery.Test.ExtensionFolder
 
   @database __MODULE__.Database
 
@@ -120,5 +121,135 @@ defmodule Smolquery.Engine.ExtensionLoaderTest do
       assert {:error, {:extension_failed, "definitely_not_an_extension", _}} =
                Connection.load_extensions(conn, [:definitely_not_an_extension])
     end
+  end
+
+  describe "checked?/3" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: tmp_dir} do
+      %{folder: ExtensionFolder.build!(tmp_dir)}
+    end
+
+    test "is false until a load with the check on, then true for that list and folder", %{
+      folder: folder
+    } do
+      loader = once!()
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+
+      assert ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good, folder.wrong])
+      refute ExtensionLoader.checked?(loader, folder.directory <> "/", [folder.good])
+      refute ExtensionLoader.checked?(loader, nil, [folder.good])
+    end
+
+    test "is false with every_load, the default, and without a loader", %{folder: folder} do
+      loader =
+        start_supervised!({ExtensionLoader, name: __MODULE__.EveryLoad, protected?: &any/1})
+
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+      refute ExtensionLoader.checked?(__MODULE__.Absent, folder.directory, [folder.good])
+    end
+
+    test "is false for a file that DuckDB refused", %{folder: folder} do
+      loader = once!()
+
+      assert {:error, {:extension_failed, _name, _reason}} =
+               ExtensionLoader.load(loader, fresh!(folder), [folder.wrong])
+
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.wrong])
+    end
+
+    test "is false after a load that had the check off", %{folder: folder} do
+      loader = once!()
+      adbc = fresh!(folder, allow_unsigned_extensions: "true")
+
+      assert ExtensionLoader.load(loader, adbc, [folder.wrong]) == :ok
+
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.wrong])
+    end
+
+    test "is false after a load of what was loaded already", %{folder: folder} do
+      adbc = fresh!(folder)
+      assert ExtensionLoader.load(__MODULE__.Absent, adbc, [folder.good]) == :ok
+      loader = once!()
+
+      assert ExtensionLoader.load(loader, adbc, [folder.good]) == :ok
+
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+    end
+
+    test "is false once the file is replaced, until DuckDB has checked the new one", %{
+      folder: folder
+    } do
+      loader = once!()
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+
+      File.cp!(folder.good_path, folder.good_path <> ".same")
+      File.rename!(folder.good_path <> ".same", folder.good_path)
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+      assert ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+    end
+
+    test "is false for a file that changed while DuckDB checked it", %{folder: folder} do
+      touched = fn path ->
+        File.touch!(path, 1_000_000_000)
+        true
+      end
+
+      loader = once!(touched)
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+    end
+
+    test "is false for a file the node can change, by default and from then on", %{folder: folder} do
+      by_default =
+        start_supervised!({ExtensionLoader, name: __MODULE__.ByDefault, check: :once},
+          id: :by_default
+        )
+
+      assert ExtensionLoader.load(by_default, fresh!(folder), [folder.good]) == :ok
+      refute ExtensionLoader.checked?(by_default, folder.directory, [folder.good])
+
+      {:ok, protected} = Agent.start_link(fn -> true end)
+      loader = once!(fn _path -> Agent.get(protected, & &1) end)
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+      assert ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+
+      Agent.update(protected, fn _ -> false end)
+      refute ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+    end
+
+    test "is false after the loader starts again", %{folder: folder} do
+      loader = once!()
+      assert ExtensionLoader.load(loader, fresh!(folder), [folder.good]) == :ok
+      assert ExtensionLoader.checked?(loader, folder.directory, [folder.good])
+
+      stop_supervised!(ExtensionLoader)
+
+      refute ExtensionLoader.checked?(once!(), folder.directory, [folder.good])
+    end
+  end
+
+  defp any(_path), do: true
+
+  defp once!(protected? \\ &any/1) do
+    start_supervised!(
+      {ExtensionLoader, name: __MODULE__.Once, check: :once, protected?: protected?}
+    )
+  end
+
+  defp fresh!(folder, opts \\ []) do
+    database = start_supervised!({DuckDB, opts}, id: make_ref())
+    {:ok, adbc} = Adbc.Connection.start_link(database: database)
+    {:ok, _set} = Adbc.Connection.query(adbc, "SET extension_directory = '#{folder.directory}'")
+
+    adbc
   end
 end

@@ -35,11 +35,42 @@ defmodule Smolquery.Engine.ExtensionLoader do
 
   `[:smolquery, :engine, :extension_load]` reports each load, timed from when
   it leaves the queue.
+
+  ## The files DuckDB has checked
+
+  With `check: :once` the loader remembers which files passed DuckDB's check,
+  and `checked?/3` says whether a list of extensions would load exactly those
+  files again (T-775). Nothing is remembered by default, `:every_load`, and
+  nothing outlives this process, so each start of the node checks every file
+  at least once.
+
+  A list is remembered by what one load of it did, as DuckDB reports it:
+
+    * the database had its check on, and no extension from a file was loaded
+      before. A `LOAD` of a loaded extension checks nothing, so a second
+      connection to a database proves nothing;
+    * the files that are loaded after it, those an extension loaded by itself
+      included, each have the identity they had before it
+      (`Smolquery.Engine.ExtensionFile`). A file the load installed had none,
+      so the next load is the one remembered;
+    * the node's user can change none of them.
+
+  `checked?/3` reads each identity and each right again. The list is kept per
+  folder and per list of extensions, and both come from the node's
+  configuration, so there are as many entries as engines of a different kind.
   """
 
   use GenServer
 
+  alias Smolquery.Engine.ExtensionFile
   alias Smolquery.Telemetry
+
+  @files "SELECT current_setting('extension_directory') AS directory, " <>
+           "current_setting('allow_unsigned_extensions') AS unsigned, " <>
+           "coalesce(list(install_path), []) AS present, " <>
+           "coalesce(list(install_path) FILTER (loaded), []) AS loaded " <>
+           "FROM duckdb_extensions() " <>
+           "WHERE (installed OR loaded) AND install_mode IS DISTINCT FROM 'STATICALLY_LINKED'"
 
   @typedoc """
   A DuckDB extension: a core one by name, or `{name, :community}` for one
@@ -47,9 +78,21 @@ defmodule Smolquery.Engine.ExtensionLoader do
   """
   @type extension :: atom() | String.t() | {atom() | String.t(), :community}
 
+  @doc """
+  Starts the loader.
+
+  ## Options
+
+    * `:name` — the name to register under, this module's by default
+    * `:check` — `:every_load`, the default, or `:once` to remember the files
+      DuckDB checked
+    * `:protected?` — whether the node's user is kept from changing the file
+      at a path, `Smolquery.Engine.ExtensionFile.protected?/2` by default
+  """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
-    GenServer.start_link(__MODULE__, :ok, name: Keyword.get(opts, :name, __MODULE__))
+    {name, opts} = Keyword.pop(opts, :name, __MODULE__)
+    GenServer.start_link(__MODULE__, opts, name: name)
   end
 
   @doc """
@@ -70,12 +113,115 @@ defmodule Smolquery.Engine.ExtensionLoader do
     end
   end
 
-  @impl true
-  def init(:ok), do: {:ok, %{}}
+  @doc """
+  Whether DuckDB has checked every file that loading `extensions` from the
+  folder `directory` loads, and none of them has changed or can be changed by
+  the node's user. False without a loader.
+  """
+  @spec checked?(GenServer.server(), Path.t() | nil, [extension()]) :: boolean()
+  def checked?(loader \\ __MODULE__, directory, extensions) do
+    case GenServer.whereis(loader) do
+      nil -> false
+      pid -> GenServer.call(pid, {:checked?, directory, extensions}, :infinity)
+    end
+  end
 
   @impl true
-  def handle_call({:load, adbc, extensions}, _from, state),
+  def init(opts) do
+    check = Keyword.get(opts, :check, :every_load)
+    protected? = Keyword.get_lazy(opts, :protected?, fn -> protected_by_default(check) end)
+
+    {:ok, %{check: check, protected?: protected?, checked: %{}}}
+  end
+
+  @impl true
+  def handle_call({:load, adbc, extensions}, _from, %{check: :every_load} = state),
     do: {:reply, apart(fn -> timed(adbc, extensions) end), state}
+
+  def handle_call({:load, adbc, extensions}, _from, %{check: :once} = state) do
+    case apart(fn -> load_and_identify(adbc, extensions) end) do
+      {:ok, directory, identities} ->
+        {:reply, :ok, remember(state, {directory, extensions}, identities)}
+
+      other ->
+        {:reply, other, state}
+    end
+  end
+
+  def handle_call({:checked?, directory, extensions}, _from, state) do
+    case state.checked do
+      %{{^directory, ^extensions} => identities} ->
+        {:reply, Enum.all?(identities, &unchanged?(&1, state.protected?)), state}
+
+      _never_checked ->
+        {:reply, false, state}
+    end
+  end
+
+  defp protected_by_default(:every_load), do: fn _path -> false end
+
+  defp protected_by_default(:once) do
+    case ExtensionFile.node_user() do
+      {:ok, uid} -> &ExtensionFile.protected?(&1, uid)
+      :error -> fn _path -> false end
+    end
+  end
+
+  defp remember(state, key, identities) do
+    if Enum.all?(identities, &unchanged?(&1, state.protected?)),
+      do: put_in(state.checked[key], identities),
+      else: state
+  end
+
+  defp unchanged?(identity, protected?) do
+    protected?.(identity.path) and ExtensionFile.identity(identity.path) == {:ok, identity}
+  end
+
+  defp load_and_identify(adbc, extensions) do
+    before = files(adbc)
+
+    with :ok <- timed(adbc, extensions) do
+      checked_files(before, files(adbc))
+    end
+  end
+
+  defp checked_files(
+         {:ok, %{unsigned: false, loaded: [], identities: before}},
+         {:ok, %{unsigned: false, loaded: [_ | _] = loaded, directory: directory}}
+       ) do
+    if Enum.all?(loaded, &is_map_key(before, &1)),
+      do: {:ok, directory, Enum.map(loaded, &before[&1])},
+      else: :ok
+  end
+
+  defp checked_files(_before, _after), do: :ok
+
+  defp files(adbc) do
+    with {:ok, result} <- Adbc.Connection.query(adbc, @files) do
+      %{
+        "directory" => [directory],
+        "unsigned" => [unsigned],
+        "present" => [present],
+        "loaded" => [loaded]
+      } = Adbc.Result.to_map(result)
+
+      {:ok,
+       %{
+         directory: directory,
+         unsigned: unsigned,
+         loaded: loaded,
+         identities: identities(present)
+       }}
+    end
+  catch
+    :exit, reason -> {:error, {:connection_exited, reason}}
+  end
+
+  defp identities(paths) do
+    for path <- paths, {:ok, identity} <- [ExtensionFile.identity(path)], into: %{} do
+      {path, identity}
+    end
+  end
 
   defp apart(fun) do
     {pid, monitor} = spawn_monitor(fn -> exit({:loaded, fun.()}) end)
