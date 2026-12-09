@@ -32,6 +32,10 @@ defmodule SmolqueryApi.Runtime do
   the same seam `Smolquery.QueryService` uses. Given options (or nothing), the
   API starts its own `Smolquery.Catalog.DuckLake` engine; given a
   `%Smolquery.Catalog{}` outright, it reads through that and starts nothing.
+
+  `buffer_name` is the buffer service instance the flush routes seal through
+  (`SmolqueryApi.FlushController`), as `ingest_name` is the ingest service the
+  insert route writes through.
   """
 
   alias Smolquery.Catalog
@@ -44,6 +48,7 @@ defmodule SmolqueryApi.Runtime do
     :catalog,
     :catalog_opts,
     ingest_name: Smolquery.IngestService,
+    buffer_name: Smolquery.BufferService,
     query_name: Smolquery.QueryService,
     max_ndjson_bytes: 8_000_000,
     insert_max_in_flight_bytes: nil
@@ -55,6 +60,7 @@ defmodule SmolqueryApi.Runtime do
           catalog: Catalog.t(),
           catalog_opts: keyword() | nil,
           ingest_name: atom(),
+          buffer_name: atom(),
           query_name: atom(),
           max_ndjson_bytes: pos_integer(),
           insert_max_in_flight_bytes: pos_integer() | nil
@@ -90,6 +96,7 @@ defmodule SmolqueryApi.Runtime do
     |> struct!(
       Keyword.take(config, [
         :ingest_name,
+        :buffer_name,
         :query_name,
         :max_ndjson_bytes,
         :insert_max_in_flight_bytes

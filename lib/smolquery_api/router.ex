@@ -29,6 +29,8 @@ defmodule SmolqueryApi.Router do
       POST /v1/datasets/:ds/tables/:table/columns  add a column
       DELETE /v1/datasets/:ds/tables/:table/columns/:column  drop a column
       DELETE /v1/datasets/:ds/tables/:table/segments  drop segments by path
+      POST /v1/datasets/:ds/tables/:table/flush    seal what the buffer holds now
+      POST /v1/flush                               the same for every table
       POST /v1/datasets/:ds/tables/:table/insert   streaming insert
       GET  /v1/connections                         list federated connections
       POST /v1/connections                         register one (replaces by name)
@@ -77,6 +79,8 @@ defmodule SmolqueryApi.Router do
     get "/v1/datasets/:dataset/tables/:table", TableController, :show
     patch "/v1/datasets/:dataset/tables/:table", TableController, :update
     delete "/v1/datasets/:dataset/tables/:table/segments", SegmentController, :delete
+    post "/v1/datasets/:dataset/tables/:table/flush", FlushController, :create
+    post "/v1/flush", FlushController, :all
     post "/v1/datasets/:dataset/tables/:table/insert", InsertController, :create
     post "/v1/datasets/:dataset/tables/:table/columns", ColumnController, :create
     delete "/v1/datasets/:dataset/tables/:table/columns/:column", ColumnController, :delete

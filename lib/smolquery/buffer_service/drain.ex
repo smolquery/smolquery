@@ -47,7 +47,7 @@ defmodule Smolquery.BufferService.Drain do
 
   require Logger
 
-  alias Smolquery.BufferService.HotManifest
+  alias Smolquery.BufferService.ForceSeal
   alias Smolquery.BufferService.Runtime
   alias Smolquery.BufferService.TableBuffer
   alias Smolquery.Cluster.PgGroup
@@ -77,14 +77,9 @@ defmodule Smolquery.BufferService.Drain do
       {:ok, runtime} ->
         :persistent_term.put(draining_key(name), true)
 
-        timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
-        poll_ms = Keyword.get(opts, :poll_ms, @default_poll_ms)
-        deadline = System.monotonic_time(:millisecond) + timeout_ms
-
-        case wait_for_retirement(runtime, deadline, poll_ms) do
-          :ok -> leave(name)
-          {:error, _reason} = error -> error
-        end
+        runtime
+        |> sealed_all(opts)
+        |> left(name)
 
       :error ->
         {:error, :buffer_service_unavailable}
@@ -121,7 +116,7 @@ defmodule Smolquery.BufferService.Drain do
     case Runtime.fetch(name) do
       {:ok, runtime} ->
         :persistent_term.put(draining_key(name), true)
-        Enum.each(owned_tables(runtime), &flush_table(runtime, &1))
+        Enum.each(ForceSeal.running_tables(runtime), &flush_table(runtime, &1))
         leave(name)
 
       :error ->
@@ -139,6 +134,18 @@ defmodule Smolquery.BufferService.Drain do
   @spec draining?(atom()) :: boolean()
   def draining?(name), do: :persistent_term.get(draining_key(name), false)
 
+  defp sealed_all(runtime, opts) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+    poll_ms = Keyword.get(opts, :poll_ms, @default_poll_ms)
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    tables = fn -> ForceSeal.running_tables(runtime) end
+
+    ForceSeal.until_sealed(runtime, tables, :all, deadline, poll_ms)
+  end
+
+  defp left(:ok, name), do: leave(name)
+  defp left({:error, {:timeout, pending}}, _name), do: {:error, {:drain_timeout, pending}}
+
   defp leave(name) do
     Smolquery.BufferService
     |> PgGroup.Member.process_name(name)
@@ -146,10 +153,6 @@ defmodule Smolquery.BufferService.Drain do
   end
 
   defp draining_key(name), do: {__MODULE__, name}
-
-  defp owned_tables(runtime) do
-    Registry.select(Runtime.registry(runtime.name), [{{:"$1", :_, :_}, [], [:"$1"]}])
-  end
 
   defp flush_table(runtime, table_ref) do
     case Registry.lookup(Runtime.registry(runtime.name), table_ref) do
@@ -162,40 +165,5 @@ defmodule Smolquery.BufferService.Drain do
       :ok
   end
 
-  defp force_seal_table(runtime, table_ref) do
-    case Registry.lookup(Runtime.registry(runtime.name), table_ref) do
-      [{pid, _load}] -> TableBuffer.force_seal(pid, commit_bound_ms(runtime))
-      [] -> :ok
-    end
-  catch
-    :exit, reason ->
-      Logger.warning("drain: force-seal of #{inspect(table_ref)} failed: #{inspect(reason)}")
-      :ok
-  end
-
   defp commit_bound_ms(runtime), do: runtime.write_timeout_ms + 1_000
-
-  defp wait_for_retirement(runtime, deadline, poll_ms) do
-    tables = owned_tables(runtime)
-    Enum.each(tables, &force_seal_table(runtime, &1))
-
-    case unretired(runtime, tables) do
-      [] ->
-        :ok
-
-      pending ->
-        if System.monotonic_time(:millisecond) >= deadline do
-          {:error, {:drain_timeout, pending}}
-        else
-          Process.sleep(poll_ms)
-          wait_for_retirement(runtime, deadline, poll_ms)
-        end
-    end
-  end
-
-  defp unretired(runtime, tables) do
-    Enum.filter(tables, fn table_ref ->
-      HotManifest.pending(runtime.manifest, table_ref, 1) != []
-    end)
-  end
 end

@@ -150,6 +150,35 @@ defmodule Smolquery.TelemetryTest do
     assert before != Telemetry.render()
   end
 
+  test "counts forced flushes by scope and result, with their wait (PL-84 D1)" do
+    ok = ~s({scope="table",result="ok"})
+    timeout = ~s({scope="all",result="timeout"})
+    before_ok = value("smolquery_force_flushes_total", ok)
+    before_timeout = value("smolquery_force_flushes_total", timeout)
+    before_us = value("smolquery_force_flush_microseconds_total", ~s({scope="table"}))
+
+    :telemetry.execute([:smolquery, :force, :flush], %{duration_us: 1_500}, %{
+      scope: :table,
+      result: :ok
+    })
+
+    :telemetry.execute([:smolquery, :force, :flush], %{duration_us: 9}, %{
+      scope: :all,
+      result: :timeout
+    })
+
+    assert value("smolquery_force_flushes_total", ok) == before_ok + 1
+    assert value("smolquery_force_flushes_total", timeout) == before_timeout + 1
+
+    assert value("smolquery_force_flush_microseconds_total", ~s({scope="table"})) ==
+             before_us + 1_500
+
+    :telemetry.execute([:smolquery, :force, :flush], %{duration_us: 1}, %{scope: "x", result: "y"})
+
+    assert value("smolquery_force_flushes_total", ~s({scope="unknown",result="unknown"})) >= 1
+    assert Telemetry.render() =~ "# HELP smolquery_force_flushes_total Forced flushes"
+  end
+
   test "counts runner boots by outcome with their time (PL-77)" do
     ok = ~s({outcome="ok"})
     failed = ~s({outcome="error"})

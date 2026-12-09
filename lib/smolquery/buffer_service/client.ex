@@ -44,6 +44,7 @@ defmodule Smolquery.BufferService.Client do
   """
 
   alias Smolquery.BufferService.Endpoint
+  alias Smolquery.BufferService.ForceSeal
   alias Smolquery.BufferService.HotManifest.Entry
   alias Smolquery.BufferService.Routing
   alias Smolquery.BufferService.TableBuffer
@@ -51,6 +52,9 @@ defmodule Smolquery.BufferService.Client do
   alias Smolquery.Segments.Store
 
   @type batch :: Endpoint.batch()
+
+  @default_force_timeout_ms 60_000
+  @force_margin_ms 5_000
 
   @doc """
   Writes a forward-batch, returning once its rows are durable and queryable.
@@ -220,6 +224,53 @@ defmodule Smolquery.BufferService.Client do
   end
 
   @doc """
+  Seals everything the buffer holds for `table_ref` now, and answers once it
+  is sealed and registered in the catalog (PL-84 D1).
+
+  The call runs on the table's ring owner
+  (`Smolquery.BufferService.ForceSeal.table/3`). `:timeout_ms` bounds the
+  wait (default #{@default_force_timeout_ms}); past it the answer is
+  `{:error, {:seal_timeout, report}}` and the seals go on in the background.
+  A ring change during the call answers `{:error, :not_owner}`: call again.
+  """
+  @spec force_seal(atom(), Store.table_ref(), keyword()) ::
+          {:ok, ForceSeal.report()} | {:error, term()}
+  def force_seal(name, table_ref, opts \\ []) do
+    routing = Routing.resolve(name)
+    opts = Keyword.put_new(opts, :timeout_ms, @default_force_timeout_ms)
+
+    owner = Routing.owner(routing, table_ref)
+
+    measured_force(:table, fn ->
+      invoke_force(routing, owner, :force_seal, [name, table_ref], opts)
+    end)
+  end
+
+  @doc """
+  Seals everything every buffer node holds for the tables it owns, on all
+  nodes at once, and answers each node's result: its tables sealed and timed
+  out, or the error that kept it from answering.
+
+  A node that fails does not stop the others.
+  """
+  @spec force_seal_all(atom(), keyword()) :: %{node() => {:ok, map()} | {:error, term()}}
+  def force_seal_all(name, opts \\ []) do
+    routing = Routing.resolve(name)
+    opts = Keyword.put_new(opts, :timeout_ms, @default_force_timeout_ms)
+
+    measured_force(:all, fn ->
+      routing
+      |> Routing.nodes()
+      |> Task.async_stream(
+        &{&1, invoke_force(routing, &1, :force_seal_owned, [name], opts)},
+        ordered: false,
+        timeout: :infinity
+      )
+      |> Map.new(fn {:ok, answer} -> answer end)
+    end)
+  end
+
+  @doc """
   The node owning `table_ref`.
   """
   @spec owner(atom(), Store.table_ref()) :: node()
@@ -271,6 +322,38 @@ defmodule Smolquery.BufferService.Client do
     Transport.invoke(transport, node, channel, function, args, timeout(routing, timeout_kind))
   end
 
+  defp invoke_force(routing, node, function, args, opts) do
+    timeout = Keyword.fetch!(opts, :timeout_ms) + routing.write_timeout_ms + @force_margin_ms
+
+    invoke(routing, node, :control, function, args ++ [opts], timeout)
+  end
+
+  defp measured_force(scope, call) do
+    started = System.monotonic_time(:microsecond)
+    answer = call.()
+
+    :telemetry.execute(
+      [:smolquery, :force, :flush],
+      %{duration_us: System.monotonic_time(:microsecond) - started},
+      %{scope: scope, result: force_result(answer)}
+    )
+
+    answer
+  end
+
+  defp force_result({:ok, _report}), do: :ok
+  defp force_result({:error, {:seal_timeout, _report}}), do: :timeout
+  defp force_result({:error, _reason}), do: :error
+
+  defp force_result(%{} = by_node) do
+    cond do
+      Enum.any?(by_node, &match?({_node, {:error, _reason}}, &1)) -> :error
+      Enum.any?(by_node, &match?({_node, {:ok, %{timed_out: [_ | _]}}}, &1)) -> :timeout
+      true -> :ok
+    end
+  end
+
   defp timeout(routing, :write), do: routing.write_timeout_ms
   defp timeout(routing, :control), do: routing.control_timeout_ms
+  defp timeout(_routing, ms) when is_integer(ms), do: ms
 end
