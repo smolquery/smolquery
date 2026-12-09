@@ -125,8 +125,10 @@ defmodule Smolquery.IngestService.Client do
 
     * `:first_row` — the body's first row, decoded, when every row has its columns
       and values of its types. What the validator refuses in it is answered as
-      `insert/4` answers it, and nothing is written. Without it, the flush
-      ignores a key the schema does not name and casts a value of another type
+      `insert/4` answers it, and nothing is written: the errors name the first
+      row, and `[:smolquery, :ingest, :insert]` counts every row as rejected.
+      Without it, the flush ignores a key the schema does not name and casts a
+      value of another type
     * `:row_count` — the rows in the body, so it is not read here to count them.
       It must be exact: the ack reports it
   """
@@ -220,16 +222,22 @@ defmodule Smolquery.IngestService.Client do
   # parses it, so this node spends no CPU per row and the frame never exists to be
   # serialized — T-182 measured those two as 32% and 1% of the ack.
   #
-  # The row count is the non-blank line count, which is one pass over the bytes
-  # rather than a parse, and is what the ack reports. The trade is stated in
-  # `insert_ndjson/4`'s docs: nothing validates per row on this path, so
-  # `insertErrors` is always empty and a value the schema cannot take fails the
-  # whole flush instead of one row.
+  # The row count is the caller's `:row_count`, or else the non-blank line count,
+  # one pass over the bytes rather than a parse; it is what the ack reports. Of the
+  # rows, only the caller's `:first_row` is validated here. When the validator
+  # refuses it, nothing is written and every row counts as rejected, as
+  # `insert/4` counts them. Rows the flush refuses come back at their index.
   defp forward_ndjson(runtime, table_ref, schema, body, opts) do
     case Validator.validate(schema, opts |> Keyword.get(:first_row) |> List.wrap()) do
       {_valid, []} -> forward_counted(runtime, table_ref, schema, body, opts)
-      {_valid, errors} -> nothing_written(errors, 0)
+      {_valid, errors} -> first_row_refused(errors, body, opts)
     end
+  end
+
+  defp first_row_refused(errors, body, opts) do
+    measure(0, Keyword.get_lazy(opts, :row_count, fn -> count_rows(body) end))
+
+    {:ok, %{inserted: 0, errors: errors}}
   end
 
   defp forward_counted(runtime, table_ref, schema, body, opts) do
@@ -363,18 +371,21 @@ defmodule Smolquery.IngestService.Client do
     )
   end
 
-  defp measure(accepted, errors, parse_us \\ 0, write_us \\ 0) do
+  defp measure(accepted, rejected, parse_us \\ 0, write_us \\ 0) do
     :telemetry.execute(
       [:smolquery, :ingest, :insert],
       %{
         accepted: accepted,
-        rejected: length(errors),
+        rejected: rejected_count(rejected),
         parse_us: parse_us,
         write_us: write_us
       },
       %{}
     )
   end
+
+  defp rejected_count(errors) when is_list(errors), do: length(errors)
+  defp rejected_count(count) when is_integer(count), do: count
 
   defp batch(schema, rows, batch_id, true),
     do: with_batch_id(%{schema: schema, rows: rows}, batch_id)
