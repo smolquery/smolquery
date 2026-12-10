@@ -194,8 +194,7 @@ defmodule SmolqueryWeb.ClusterLive.Index do
         context <code>kind-smolquery</code>) and no in-cluster ServiceAccount
         token found — the fleet below still reflects live cluster state, but
         killing/restarting a node is disabled. Bring one up with <code>scripts/kind-up.sh</code>, or deploy with
-        <code>deploy/base/rbac.yaml</code>
-        applied.
+        <code>deploy/base/rbac.yaml</code> applied.
       </div>
 
       <div class="overflow-x-auto">
