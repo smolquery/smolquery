@@ -26,15 +26,18 @@ defmodule Smolquery.QueryService.WorkerTransport do
 
   ## What gen_rpc does not do
 
-  gen_rpc cannot kill a worker when this caller gives up, and a direct call
-  has no deadline of its own. The request therefore carries the job's
-  deadline, and `Smolquery.QueryService.PartialWorker` bounds its own query
-  with it, so an abandoned shard costs at most one deadline. A direct call
-  runs in the shard's task, so when the scatter kills that task the engine's
-  connection dies with it and `Smolquery.Engine.Canceller` stops the statement
-  at once. The
-  rpc itself waits that deadline plus a margin, the same rule the buffer
-  transport follows.
+  A direct call runs in the shard's task, so when the scatter kills that
+  task the engine's connection dies with it and
+  `Smolquery.Engine.Canceller` stops the statement at once. gen_rpc cannot
+  kill a peer's worker when this caller gives up, so a peer request carries
+  `caller`, this process, and `Smolquery.QueryService.PartialWorker`
+  watches it and stops the shard's engine when it goes, even when the
+  connection to this node drops. Every request also carries the job's
+  deadline, which bounds the shard's own query as a backstop. The rpc itself
+  waits that deadline plus a margin, the same rule the buffer transport
+  follows. A node that is full refuses a shard with
+  `{:error, :too_many_shards}`, which comes back as the shard's own result,
+  not as a transport failure.
 
   ## Runners (PL-77)
 
@@ -174,6 +177,7 @@ defmodule Smolquery.QueryService.WorkerTransport do
 
   defp remote(peer, name, request, job_id, timeout_ms) do
     destination = destination(peer, job_id)
+    request = Map.put(request, :caller, self())
 
     case :gen_rpc.call(destination, PartialWorker, :run, [name, request], deadline(timeout_ms)) do
       {:badrpc, :timeout} ->

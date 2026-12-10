@@ -178,6 +178,15 @@ defmodule Smolquery.QueryService.Runtime do
   the plan's row count is the bound known before it runs.
   `row_partial_max_rows` is the largest `LIMIT n` a sampled subquery may
   have and still scatter (T-540): every shard ships up to `n` rows.
+  `max_concurrent_shards` (`8`, `SMOLQUERY_DISTRIBUTED_MAX_CONCURRENT_SHARDS`) is
+  `max_concurrent_jobs` for the scatter shards running on this node, its
+  own and those its peers deal it:
+  `Smolquery.QueryService.PartialWorker.run/2` refuses a shard past it with
+  `{:error, :too_many_shards}` before it starts an engine, and the
+  coordinator answers the job from its single engine. Shards are counted
+  apart from jobs, so a node running `max_concurrent_jobs` jobs still takes
+  its peers' shards. It lives in `distributed` because the struct is at the
+  31-field ceiling `credo` enforces.
   `local_workers`
   is how many instances run on this node when clustering is off, `1` by
   default: fewer than two targets never scatters, so one query node answers
@@ -259,6 +268,7 @@ defmodule Smolquery.QueryService.Runtime do
       value_list_max_rows: 50_000_000,
       row_partial_max_rows: 10_000_000,
       local_workers: 1,
+      max_concurrent_shards: 8,
       worker_memory_limit: nil,
       worker_threads: nil
     },
@@ -327,6 +337,7 @@ defmodule Smolquery.QueryService.Runtime do
             value_list_max_rows: pos_integer(),
             row_partial_max_rows: pos_integer(),
             local_workers: pos_integer(),
+            max_concurrent_shards: pos_integer(),
             worker_memory_limit: String.t() | nil,
             worker_threads: pos_integer() | nil
           },
@@ -472,6 +483,7 @@ defmodule Smolquery.QueryService.Runtime do
       value_list_max_rows: Keyword.get(opts, :value_list_max_rows, 50_000_000),
       row_partial_max_rows: Keyword.get(opts, :row_partial_max_rows, 10_000_000),
       local_workers: Keyword.get(opts, :local_workers, 1),
+      max_concurrent_shards: Keyword.get(opts, :max_concurrent_shards, 8),
       worker_memory_limit: Keyword.get(opts, :worker_memory_limit),
       worker_threads: Keyword.get(opts, :worker_threads)
     }
