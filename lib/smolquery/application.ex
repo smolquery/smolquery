@@ -22,6 +22,12 @@ defmodule Smolquery.Application do
   the cluster and every service start, and the one ordering this module
   does encode: they read the tables it makes (T-609).
 
+  Before anything starts, a node removes the shard output directories a
+  previous run of it left in the spill root
+  (`Smolquery.QueryService.PartialWorker.sweep_abandoned/0`): no shard can
+  be running yet, so this is the one moment its own leftovers are known
+  dead.
+
   A VM that a FLAME backend booted is a burst runner (`Smolquery.Burst`,
   PL-77). It starts telemetry, the extension loader, the engine log
   supervisor and, when its assignment set one, its lifetime clock
@@ -34,12 +40,19 @@ defmodule Smolquery.Application do
 
   use Application
 
+  require Logger
+
+  alias Smolquery.QueryService.PartialWorker
   alias Smolquery.Roles
 
   @impl true
   def start(_type, _args) do
     runner? = Smolquery.Burst.runner?()
-    unless runner?, do: Smolquery.InternalSecret.ensure()
+
+    unless runner? do
+      Smolquery.InternalSecret.ensure()
+      sweep_abandoned_shards()
+    end
 
     Supervisor.start_link(children(runner?), strategy: :one_for_one, name: Smolquery.Supervisor)
   end
@@ -73,6 +86,19 @@ defmodule Smolquery.Application do
     ] ++
       Smolquery.Burst.children() ++
       Smolquery.Cluster.children() ++ Enum.flat_map(Roles.enabled(), &subtree/1)
+  end
+
+  @spec sweep_abandoned_shards() :: :ok
+  defp sweep_abandoned_shards do
+    case PartialWorker.sweep_abandoned() do
+      [] ->
+        :ok
+
+      swept ->
+        Logger.warning(fn ->
+          "swept #{length(swept)} shard output dir(s) a previous run left behind"
+        end)
+    end
   end
 
   defp subtree(:api), do: [SmolqueryApi.Supervisor]

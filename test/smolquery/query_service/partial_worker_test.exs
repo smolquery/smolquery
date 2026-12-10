@@ -16,6 +16,7 @@ defmodule Smolquery.QueryService.PartialWorkerTest do
 
   @moduletag :tmp_dir
   @table {"analytics", "events"}
+  @slow_sql "SELECT max(a.range * b.range) FROM range(100000) a, range(100000) b"
 
   setup %{tmp_dir: tmp_dir} do
     spill_dir = Application.get_env(:smolquery, :spill_dir)
@@ -58,7 +59,7 @@ defmodule Smolquery.QueryService.PartialWorkerTest do
     %{store: store, spec: spec, request: request, tmp_dir: tmp_dir}
   end
 
-  describe "run/2 admission" do
+  describe "run/2" do
     setup do
       name = :"partial_admission_#{System.unique_integer([:positive])}"
 
@@ -125,9 +126,66 @@ defmodule Smolquery.QueryService.PartialWorkerTest do
              ),
              "the slot never came back after the running shard ended"
     end
+
+    test "a shard killed mid-scan leaves no output directory behind",
+         %{name: name, shard: shard, tmp_dir: tmp_dir} do
+      running = spawn(fn -> PartialWorker.run(name, %{shard | partial_sql: @slow_sql}) end)
+
+      assert Eventually.until(fn -> output_directories(tmp_dir) != [] end, 200, 25),
+             "the shard never started"
+
+      own_prefix =
+        "smolquery-partial-" <> URI.encode(Atom.to_string(node()), &URI.char_unreserved?/1) <> "-"
+
+      assert [directory] = output_directories(tmp_dir)
+      assert Path.basename(directory) =~ ~r/\A#{Regex.escape(own_prefix)}\d+\z/
+
+      Process.exit(running, :kill)
+
+      assert Eventually.until(fn -> output_directories(tmp_dir) == [] end, 100, 20),
+             "the killed shard left #{inspect(output_directories(tmp_dir))}"
+    end
+  end
+
+  describe "sweep_abandoned/0" do
+    test "removes this node's shard output and leaves another node's and other names",
+         %{tmp_dir: tmp_dir} do
+      own_prefix =
+        "smolquery-partial-" <> URI.encode(Atom.to_string(node()), &URI.char_unreserved?/1) <> "-"
+
+      own = [own_prefix <> "1", own_prefix <> "22"]
+
+      kept = [
+        "smolquery-partial-other%40node-1",
+        "smolquery-partial-#{System.pid()}-1",
+        own_prefix <> "x",
+        own_prefix,
+        "duckdb-os1-db"
+      ]
+
+      for entry <- own ++ kept, do: File.mkdir_p!(Path.join([tmp_dir, entry, "inner"]))
+
+      assert Enum.sort(PartialWorker.sweep_abandoned()) == Enum.sort(own)
+      refute Enum.any?(own, &File.exists?(Path.join(tmp_dir, &1)))
+      assert Enum.all?(kept, &File.dir?(Path.join(tmp_dir, &1)))
+    end
   end
 
   describe "run_standalone/1" do
+    test "a standalone shard killed mid-scan leaves no output directory behind",
+         %{request: request, tmp_dir: tmp_dir} do
+      running =
+        spawn(fn -> PartialWorker.run_standalone(%{request | partial_sql: @slow_sql}) end)
+
+      assert Eventually.until(fn -> output_directories(tmp_dir) != [] end, 200, 25),
+             "the shard never started"
+
+      Process.exit(running, :kill)
+
+      assert Eventually.until(fn -> output_directories(tmp_dir) == [] end, 100, 20),
+             "the killed shard left #{inspect(output_directories(tmp_dir))}"
+    end
+
     test "answers a shard with nothing but the request", %{request: request} do
       assert {:ok, %{rows: 1, file_cache: nil, parquet: parquet} = reply} =
                PartialWorker.run_standalone(request)
@@ -560,4 +618,6 @@ defmodule Smolquery.QueryService.PartialWorkerTest do
       )
     end
   end
+
+  defp output_directories(tmp_dir), do: Path.wildcard(Path.join(tmp_dir, "smolquery-partial-*"))
 end

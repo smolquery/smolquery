@@ -271,6 +271,14 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### Unreleased: a killed or crashed shard no longer leaves its output directory behind
+
+**TL;DR.** A scatter shard's output directory under `SMOLQUERY_SPILL_DIR` is now removed when the shard is killed, and at boot a node removes the ones its crashed previous run left. Nothing to change on upgrade.
+
+- **Before.** A shard killed mid-scan left its directory, empty or holding a partial, until someone deleted it. That is how a scattered job that is cancelled, times out or falls back ends its shard on the coordinator and on a burst runner.
+- **New name.** The directory is now `smolquery-partial-<node name>-<n>`, where it was `smolquery-partial-<os pid>-<n>`. The boot step removes only directories with this node's name, so a node sharing the spill root with another keeps the other's, even when both VMs have the same OS pid in their containers. Directories in the old format are not removed: delete any you find once after the upgrade.
+- **Watch:** the warning `swept N shard output dir(s) a previous run left behind` at boot means the previous run of the node crashed or was killed.
+
 ### Unreleased: a query node bounds the scatter shards it runs, and a peer shard stops with its job
 
 **TL;DR.** In a cluster, a query node now runs at most `SMOLQUERY_DISTRIBUTED_MAX_CONCURRENT_SHARDS` (`8`) scatter shards at once, its own and those its peers deal it, and a shard on a peer stops as soon as the job that dealt it is cancelled or falls back. One query node is unaffected: it never scatters (T-769).

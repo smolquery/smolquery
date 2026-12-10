@@ -48,22 +48,44 @@ defmodule Smolquery.QueryService.PartialWorker do
   too, so a node busy with its peers' shards answers its own jobs on one
   engine.
 
-  ## A peer shard dies with its caller
+  ## A shard and its output die with its caller
+
+  Once a shard's engine exists, a watcher owns the engine and the output
+  directory with the shard. It monitors the shard and, for a peer's shard,
+  the coordinator task that awaits it. When the shard ends, its own `after`
+  removes both and then stops the watcher. When the shard is killed, which
+  is how a scatter that halts, a cancelled or timed-out job and a runner
+  losing its caller all end it, the `after` never runs, and the watcher,
+  seeing the shard go down, stops the engine and removes the directory
+  instead. A monitor, not a link: one on a process already gone fires at
+  once, so there is no window before the watcher is ready, and the watcher
+  cannot take the shard down. The `after` releases before it stops the
+  watcher, so a shard killed in between still leaves the watcher to clean
+  up; releasing twice is harmless.
 
   gen_rpc cannot link a peer's shard to the coordinator task that awaits
   it, so `Smolquery.QueryService.WorkerTransport` puts that task in a peer
-  request as `caller`. Once the shard's engine exists, a watcher monitors
-  the shard and `caller`. When either goes down for any reason,
+  request as `caller`. When the task goes down for any reason,
   `:noconnection` included, the watcher stops the engine and removes the
   output directory, so a shard abandoned by a job that fell back or was
   cancelled frees its node at once instead of running to the deadline.
   Stopping the engine kills the processes the shard is linked to, so the
-  shard may die before its own `after` runs, which is why the watcher
-  cleans up too. A process already gone when the watcher starts is
-  reported down at once. The shard's own `after` releases before it stops
-  the watcher, so a shard killed in between still leaves the watcher to
-  clean up; releasing twice is harmless. A direct call and a standalone
-  shard carry no `caller`.
+  shard dies too. A direct call and a standalone shard carry no `caller`:
+  they run in a process that dies with the job, so the watcher watches the
+  shard alone.
+
+  ## Output a previous run left behind
+
+  A node that crashes leaves its shards' output directories behind, with
+  no process left to watch them. Each is named
+  `smolquery-partial-<node>-<n>` after the node that ran it, so
+  `sweep_abandoned/0`, which `Smolquery.Application` calls once before
+  anything starts, removes exactly this node's: none of them can be live
+  yet. The node name, not the OS pid, is what identifies them: a container
+  restarts its VM under the same node name, often with the same pid, and
+  two containers sharing a spill root can have the same pid but never the
+  same node name. Another node's directories and names of any other shape
+  are left alone.
 
   ## A standalone shard (PL-77)
 
@@ -192,6 +214,7 @@ defmodule Smolquery.QueryService.PartialWorker do
   alias Smolquery.Telemetry
 
   @partial_parquet "FORMAT parquet, ROW_GROUP_SIZE_BYTES 33554432"
+  @output_prefix "smolquery-partial-"
 
   @type request :: %{
           required(:table_ref) => Smolquery.Catalog.table_ref(),
@@ -519,13 +542,11 @@ defmodule Smolquery.QueryService.PartialWorker do
     File.rm_rf(directory)
   end
 
-  @spec watch(request() | standalone_request(), JobEngine.t(), Path.t()) :: pid() | nil
-  defp watch(%{caller: caller}, engine, directory) when is_pid(caller) do
-    owners = [self(), caller]
+  @spec watch(request() | standalone_request(), JobEngine.t(), Path.t()) :: pid()
+  defp watch(request, engine, directory) do
+    owners = [self() | List.wrap(request[:caller])]
     spawn(fn -> watched(owners, engine, directory) end)
   end
-
-  defp watch(_request, _engine, _directory), do: nil
 
   @spec watched([pid()], JobEngine.t(), Path.t()) ::
           {:ok, [binary()]} | {:error, File.posix(), binary()}
@@ -537,9 +558,7 @@ defmodule Smolquery.QueryService.PartialWorker do
     end
   end
 
-  @spec unwatch(pid() | nil) :: :ok
-  defp unwatch(nil), do: :ok
-
+  @spec unwatch(pid()) :: :ok
   defp unwatch(watcher) do
     Process.exit(watcher, :kill)
     :ok
@@ -551,10 +570,40 @@ defmodule Smolquery.QueryService.PartialWorker do
   defp measured_read(connection, true), do: ReadBytes.measured(connection)
   defp measured_read(_connection, false), do: nil
 
+  @doc """
+  Removes the shard output directories a previous run of this node left
+  behind under the spill root, and answers their names. It must run before
+  this VM starts any shard; see "Output a previous run left behind".
+  """
+  @spec sweep_abandoned() :: [String.t()]
+  def sweep_abandoned do
+    with root when is_binary(root) <- spill_root(),
+         {:ok, entries} <- File.ls(root) do
+      for entry <- entries,
+          own_output?(entry),
+          match?({:ok, _removed}, File.rm_rf(Path.join(root, entry))),
+          do: entry
+    else
+      _nothing_to_sweep -> []
+    end
+  end
+
+  @spec own_output?(String.t()) :: boolean()
+  defp own_output?(entry),
+    do: Regex.match?(~r/\A#{Regex.escape(node_prefix())}\d+\z/, entry)
+
+  @spec node_prefix() :: String.t()
+  defp node_prefix,
+    do: @output_prefix <> URI.encode(Atom.to_string(node()), &URI.char_unreserved?/1) <> "-"
+
+  @spec spill_root() :: Path.t() | nil
+  defp spill_root, do: Application.get_env(:smolquery, :spill_dir) || System.tmp_dir()
+
+  @spec output_directory_path() :: Path.t()
   defp output_directory_path do
     Path.join(
-      Application.get_env(:smolquery, :spill_dir) || System.tmp_dir!(),
-      "smolquery-partial-#{System.pid()}-#{System.unique_integer([:positive])}"
+      spill_root() || System.tmp_dir!(),
+      node_prefix() <> Integer.to_string(System.unique_integer([:positive]))
     )
   end
 
