@@ -271,6 +271,16 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### Unreleased: a query node bounds the scatter shards it runs, and a peer shard stops with its job
+
+**TL;DR.** In a cluster, a query node now runs at most `SMOLQUERY_DISTRIBUTED_MAX_CONCURRENT_SHARDS` (`8`) scatter shards at once, its own and those its peers deal it, and a shard on a peer stops as soon as the job that dealt it is cancelled or falls back. One query node is unaffected: it never scatters (T-769).
+
+- **Refusals.** A shard past the bound is refused before it starts an engine. A refused scan shard makes its job answer on one engine, with `"scatter": null` and the same rows. A refused merge shard is retried on another peer or leaves its inputs to the final merge.
+- **Sizing.** Every scattered job deals one scan shard to each query node, so the bound is about how many jobs can scatter at once across the whole cluster. Each running shard holds one worker engine (`SMOLQUERY_DISTRIBUTED_WORKER_MEMORY_LIMIT`, default `SMOLQUERY_JOB_MEMORY_LIMIT`), so raise the bound only with the memory for it.
+- **Your own jobs.** The bound counts a node's own shards too, so a node busy with its peers' shards answers its own jobs on one engine.
+- **Abandoned shards.** Before, a peer shard of a cancelled or fallen-back job scanned on until it finished or hit the job's deadline. It now stops at once. If the Erlang distribution connection between two query nodes drops while gen_rpc stays up, the peer's shards of that coordinator stop too, and its jobs fall back.
+- **Watch:** `smolquery_query_shards_refused_total`. A steady rise means the cluster scatters more jobs at once than its nodes take.
+
 ### 0.33.0: seal and compact a table now, and see when it has settled (PL-84, T-784 to T-786)
 
 **TL;DR.** New API routes run background work now instead of on its timer: `POST /v1/datasets/:ds/tables/:t/flush` seals what the buffer holds for one table, `POST /v1/flush` for every table, and `POST /v1/datasets/:ds/tables/:t/compact` runs one compaction pass of a table on every storage node. `GET /v1/datasets/:ds/tables/:t/background` answers whether background work is left, without a data scan. Nothing to change on upgrade.

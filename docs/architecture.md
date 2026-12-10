@@ -1232,8 +1232,19 @@ wider than one instance (`Smolquery.QueryService.Scatter`):
 4. The job engine merges the partials with the final query, inside the
    same result bound as any other query.
 
-Any worker failure falls back to the single-engine path, so distribution
-never fails a query that works without it. A distributed answer carries
+A node admits its shards: it runs at most `max_concurrent_shards` (`8`) at
+once, its own and those its peers deal it, and refuses the next with
+`too_many_shards` before it starts an engine, the way it refuses a job past
+`max_concurrent_jobs`. A shard lives as long as the coordinator task that
+awaits it. A local shard runs in that task, and a runner shard is linked to
+it; a peer shard's request carries the task, and a watcher on the peer stops
+the shard's engine and removes its output when the task goes down, the
+connection to it included. So a job that falls back or is cancelled leaves
+no shard running on any node.
+
+Any worker failure, a `too_many_shards` refusal included, falls back to the
+single-engine path, so distribution never fails a query that works without
+it. A distributed answer carries
 `scatter` on the job (shard count, partial bytes); `null` means the ordinary
 scan answered, fallbacks included. It is on by default;
 `SMOLQUERY_DISTRIBUTED_QUERY=false` is the kill switch, and a job's own

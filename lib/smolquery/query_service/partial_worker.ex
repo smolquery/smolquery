@@ -3,11 +3,11 @@ defmodule Smolquery.QueryService.PartialWorker do
   Runs one shard of a scattered query on whichever node it lands on (PL-49).
 
   `Smolquery.QueryService.WorkerTransport` calls `run/2`: directly on the
-  coordinator's own node, and over gen_rpc from a peer (T-364). Neither
-  path stops the worker when its caller gives up, so the request carries
-  the job's deadline, and the partial query runs under it: a shard whose
-  coordinator gave up stops at that deadline, and the `after` below kills
-  its engine. The request also carries everything shard-specific: the table
+  coordinator's own node, and over gen_rpc from a peer (T-364). A direct
+  call runs in the coordinator's shard task, so the scatter killing that
+  task ends the shard; a peer shard is ended by its caller's watcher, below.
+  Every request carries the job's deadline, and the partial query runs
+  under it. The request also carries everything shard-specific: the table
   and its planned schema, this shard's files, the partial SQL that reads the
   planned table name, and the hot-tier URLs the shard may fetch. The view
   that defines the table over the files is rendered here, not on the
@@ -29,6 +29,41 @@ defmodule Smolquery.QueryService.PartialWorker do
   result leaves DuckDB as a parquet file (`COPY`), not through Arrow →
   Polars — DuckDB intermittently fails to read Polars-written parquet
   (PL-48) — and returns to the coordinator as the file's bytes.
+
+  ## Admission
+
+  A node runs at most `max_concurrent_shards` shards at once: its own, and
+  those its peers deal it. `run/2` registers each shard in the runtime's
+  registry with the value `:shard`, which `Smolquery.QueryService.Client`
+  does not count as a job, counts the registered shards the way the client
+  counts jobs, and refuses with `{:error, :too_many_shards}` past the
+  bound, before it builds an engine, counting the refusal in
+  `[:smolquery, :query, :shard, :refused]`. It counts and then registers,
+  as the client does, so shards that arrive together can overshoot the
+  bound by a few. The registration goes when the shard ends, and with its
+  process if that dies first. The coordinator treats the refusal as any
+  shard failure: a refused scan shard makes the job fall back to its single
+  engine, and a refused merge shard is retried on another peer or leaves
+  its inputs to the final merge. The bound counts this node's own shards
+  too, so a node busy with its peers' shards answers its own jobs on one
+  engine.
+
+  ## A peer shard dies with its caller
+
+  gen_rpc cannot link a peer's shard to the coordinator task that awaits
+  it, so `Smolquery.QueryService.WorkerTransport` puts that task in a peer
+  request as `caller`. Once the shard's engine exists, a watcher monitors
+  the shard and `caller`. When either goes down for any reason,
+  `:noconnection` included, the watcher stops the engine and removes the
+  output directory, so a shard abandoned by a job that fell back or was
+  cancelled frees its node at once instead of running to the deadline.
+  Stopping the engine kills the processes the shard is linked to, so the
+  shard may die before its own `after` runs, which is why the watcher
+  cleans up too. A process already gone when the watcher starts is
+  reported down at once. The shard's own `after` releases before it stops
+  the watcher, so a shard killed in between still leaves the watcher to
+  clean up; releasing twice is harmless. A direct call and a standalone
+  shard carry no `caller`.
 
   ## A standalone shard (PL-77)
 
@@ -165,6 +200,7 @@ defmodule Smolquery.QueryService.PartialWorker do
           required(:partial_sql) => String.t(),
           required(:allowed_paths) => [String.t()],
           optional(:timeout_ms) => timeout(),
+          optional(:caller) => pid(),
           optional(:file_cache) => FileCache.decision(),
           optional(:file_cache_mode) => :auto | boolean(),
           optional(:node_files) => [map()],
@@ -259,9 +295,35 @@ defmodule Smolquery.QueryService.PartialWorker do
   @spec run(atom(), request()) :: {:ok, reply()} | {:error, term()}
   def run(name, request) do
     case Runtime.fetch(name) do
-      {:ok, runtime} -> with_engine(runtime, request)
+      {:ok, runtime} -> admitted(runtime, request)
       :error -> {:error, :query_service_unavailable}
     end
+  end
+
+  @spec admitted(Runtime.t(), request()) :: {:ok, reply()} | {:error, term()}
+  defp admitted(runtime, request) do
+    registry = Runtime.registry(runtime.name)
+
+    if running_shards(registry) < runtime.distributed.max_concurrent_shards do
+      key = {:shard, make_ref()}
+      {:ok, _owner} = Registry.register(registry, key, :shard)
+
+      try do
+        with_engine(runtime, request)
+      after
+        Registry.unregister(registry, key)
+      end
+    else
+      :telemetry.execute([:smolquery, :query, :shard, :refused], %{}, %{})
+      {:error, :too_many_shards}
+    end
+  end
+
+  @spec running_shards(atom()) :: non_neg_integer()
+  defp running_shards(registry) do
+    registry
+    |> Registry.select([{{:_, :_, :shard}, [], [true]}])
+    |> length()
   end
 
   @doc """
@@ -396,6 +458,7 @@ defmodule Smolquery.QueryService.PartialWorker do
 
     directory = output_directory_path()
     path = Path.join(directory, "partial.parquet")
+    watcher = watch(request, engine, directory)
 
     try do
       with :ok <- output_directory(directory),
@@ -445,9 +508,41 @@ defmodule Smolquery.QueryService.PartialWorker do
         {:error, reason} -> {:error, reason}
       end
     after
-      JobEngine.stop(engine)
-      File.rm_rf(directory)
+      release(engine, directory)
+      unwatch(watcher)
     end
+  end
+
+  @spec release(JobEngine.t(), Path.t()) :: {:ok, [binary()]} | {:error, File.posix(), binary()}
+  defp release(engine, directory) do
+    JobEngine.stop(engine)
+    File.rm_rf(directory)
+  end
+
+  @spec watch(request() | standalone_request(), JobEngine.t(), Path.t()) :: pid() | nil
+  defp watch(%{caller: caller}, engine, directory) when is_pid(caller) do
+    owners = [self(), caller]
+    spawn(fn -> watched(owners, engine, directory) end)
+  end
+
+  defp watch(_request, _engine, _directory), do: nil
+
+  @spec watched([pid()], JobEngine.t(), Path.t()) ::
+          {:ok, [binary()]} | {:error, File.posix(), binary()}
+  defp watched(owners, engine, directory) do
+    Enum.each(owners, &Process.monitor/1)
+
+    receive do
+      {:DOWN, _monitor, :process, _owner, _reason} -> release(engine, directory)
+    end
+  end
+
+  @spec unwatch(pid() | nil) :: :ok
+  defp unwatch(nil), do: :ok
+
+  defp unwatch(watcher) do
+    Process.exit(watcher, :kill)
+    :ok
   end
 
   defp read_logging(connection, %{read_bytes: true}), do: ReadBytes.enabled?(connection)
