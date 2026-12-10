@@ -55,6 +55,12 @@ defmodule Smolquery.QueryService.Scatter do
      a single peer it falls back at once, and counts `runners_unreachable`
      if the runner could not be reached: every failed runner's retry would
      land on that one machine, up to `max_inflight` engines at a time.
+     A node runs only `max_concurrent_shards` shards at once and refuses
+     the rest with `:too_many_shards`, a shard failure like any other: a
+     refused scan shard makes the job fall back, and a refused merge shard
+     is retried on another peer or leaves its inputs to the final merge. A shard, here, on a peer or on a runner, lives as long
+     as the task that awaits it, so a job that falls back or is cancelled
+     leaves none running (`Smolquery.QueryService.WorkerTransport`).
   4. Each shard decides for itself whether to read through its node's file
      cache (T-630): the request carries the job's cache mode, not the
      coordinator's verdict, because the shard's blocks land in its own
