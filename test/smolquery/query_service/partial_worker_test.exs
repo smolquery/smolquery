@@ -8,6 +8,8 @@ defmodule Smolquery.QueryService.PartialWorkerTest do
   alias Smolquery.QueryService.Runtime
   alias Smolquery.Schema
   alias Smolquery.Segments.Store
+  alias Smolquery.Test.Eventually
+  alias Smolquery.Test.FixedCatalog
   alias Smolquery.Test.FlameParent
   alias Smolquery.Test.MapCatalog
   alias Smolquery.Test.SegmentFixture
@@ -54,6 +56,75 @@ defmodule Smolquery.QueryService.PartialWorkerTest do
     }
 
     %{store: store, spec: spec, request: request, tmp_dir: tmp_dir}
+  end
+
+  describe "run/2 admission" do
+    setup do
+      name = :"partial_admission_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Smolquery.QueryService.Supervisor,
+         name: name,
+         catalog: FixedCatalog.new(%{snapshot: 1, schemas: %{}, segments: %{}}),
+         engine_extensions: [],
+         warm_engines: 0,
+         distributed: [max_concurrent_shards: 1]}
+      )
+
+      shard = %{
+        table_ref: @table,
+        schema: Schema.new!([{"id", :int64}]),
+        files: [],
+        partial_sql: "SELECT 1 AS one",
+        allowed_paths: [],
+        timeout_ms: 60_000
+      }
+
+      %{name: name, shard: shard}
+    end
+
+    test "a node at max_concurrent_shards refuses the next shard and counts it, then admits once one ends",
+         %{name: name, shard: shard, tmp_dir: tmp_dir} do
+      slow = %{
+        shard
+        | partial_sql: "SELECT max(a.range * b.range) FROM range(100000) a, range(100000) b"
+      }
+
+      running = spawn(fn -> PartialWorker.run(name, slow) end)
+
+      assert Eventually.until(
+               fn -> Path.wildcard(Path.join(tmp_dir, "smolquery-partial-*")) != [] end,
+               200,
+               25
+             ),
+             "the first shard never started"
+
+      handler = "shard-refused-#{System.unique_integer([:positive])}"
+      test_pid = self()
+
+      :telemetry.attach(
+        handler,
+        [:smolquery, :query, :shard, :refused],
+        fn _event, _measurements, _meta, _config ->
+          send(test_pid, :refused)
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert PartialWorker.run(name, shard) == {:error, :too_many_shards}
+      assert_received :refused
+
+      Process.exit(running, :kill)
+
+      assert Eventually.until(
+               fn -> match?({:ok, _reply}, PartialWorker.run(name, shard)) end,
+               100,
+               20
+             ),
+             "the slot never came back after the running shard ended"
+    end
   end
 
   describe "run_standalone/1" do

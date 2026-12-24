@@ -26,15 +26,26 @@ defmodule Smolquery.QueryService.WorkerTransport do
 
   ## What gen_rpc does not do
 
-  gen_rpc cannot kill a worker when this caller gives up, and a direct call
-  has no deadline of its own. The request therefore carries the job's
-  deadline, and `Smolquery.QueryService.PartialWorker` bounds its own query
-  with it, so an abandoned shard costs at most one deadline. A direct call
-  runs in the shard's task, so when the scatter kills that task the engine's
-  connection dies with it and `Smolquery.Engine.Canceller` stops the statement
-  at once. The
-  rpc itself waits that deadline plus a margin, the same rule the buffer
-  transport follows.
+  A direct call runs in the shard's task, so when the scatter kills that
+  task the engine's connection dies with it and
+  `Smolquery.Engine.Canceller` stops the statement at once. gen_rpc cannot
+  kill a peer's worker when this caller gives up, so a peer request carries
+  `caller`, and `Smolquery.QueryService.PartialWorker` watches it and stops
+  the shard's engine when it goes, even when the connection to this node
+  drops. Every request also carries the job's deadline, which bounds the
+  shard's own query as a backstop. The rpc itself waits that deadline plus a
+  margin, the same rule the buffer transport follows. A node that is full
+  refuses a shard with `{:error, :too_many_shards}`, which comes back as the
+  shard's own result, not as a transport failure.
+
+  ## One process per attempt
+
+  A shard that leaves this process, for a peer or a runner, is called from a
+  task of its own, and that task is the `caller` a peer watches. So an attempt
+  ends with its answer: a peer shard whose call failed in transit stops, while
+  the process that called goes on to retry it elsewhere. A runner attempt
+  traps exits, and in its own task the flag never reaches the retry, which
+  has to die with the job.
 
   ## Runners (PL-77)
 
@@ -101,13 +112,14 @@ defmodule Smolquery.QueryService.WorkerTransport do
   answers with the exit reason; a shard that raises on the runner answers
   `{:shard_crashed, ...}`, which is the shard's failure, not the runner's.
 
-  The placed task is linked, and this process traps exits for the rest of
-  its life: linked, a caller that is killed (the job fell back, timed out
-  or was cancelled, and `Task.async_stream/3` killed its shards) takes the
-  task on the runner down with it, so no abandoned shard keeps a runner
-  scanning for a dead pid; trapping, the runner's death reaches this
-  process as a message instead of an exit signal. A `Smolquery.QueryService.Scatter`
-  shard task is a process of its own, so the flag outlives nothing else.
+  The placed task is linked to the attempt, which traps exits: linked, an
+  attempt that is killed takes the task on the runner down with it, so no
+  abandoned shard keeps a runner scanning for a dead pid; trapping, the
+  runner's death reaches the attempt as a message instead of an exit signal.
+  A trapping process outlives its caller, so a guard kills the attempt when
+  the caller goes down for any reason (the job fell back, timed out or was
+  cancelled). An attempt still waiting for a checkout then gives up its place
+  in the pool's queue instead of booting a runner for nobody.
   """
   @spec call(
           target(),
@@ -119,25 +131,14 @@ defmodule Smolquery.QueryService.WorkerTransport do
           {:ok, PartialWorker.reply()} | {:error, term()}
   def call(target, name, request, job_id, timeout_ms)
 
-  def call(%{kind: :runner, pool: pool} = target, _name, request, _job_id, timeout_ms) do
-    Process.flag(:trap_exit, true)
-    deadline = deadline_at(timeout_ms)
+  def call(%{kind: :runner} = target, _name, request, _job_id, timeout_ms) do
     caller = self()
-    ref = make_ref()
-    shard = {Task, fn -> send(caller, {ref, standalone(request)}) end}
 
-    case FLAME.place_child(pool, shard,
-           timeout: Map.get(target, :wait_ms, timeout_ms),
-           link: true
-         ) do
-      {:ok, pid} -> await(pid, ref, deadline, pool)
-      {:error, reason} -> {:error, {:worker_unreachable, {:runner, pool}, {:checkout, reason}}}
-    end
-  rescue
-    ArgumentError -> {:error, {:worker_unreachable, {:runner, pool}, :noproc}}
-  catch
-    :exit, reason ->
-      {:error, {:worker_unreachable, {:runner, pool}, {:checkout, exit_reason(reason)}}}
+    attempt(fn ->
+      Process.flag(:trap_exit, true)
+      guard(caller)
+      lease(target, request, timeout_ms)
+    end)
   end
 
   def call(peer, name, request, _job_id, _timeout_ms) when peer == node() do
@@ -149,7 +150,7 @@ defmodule Smolquery.QueryService.WorkerTransport do
 
   def call(peer, name, request, job_id, timeout_ms) do
     if peer in Node.list() do
-      remote(peer, name, request, job_id, timeout_ms)
+      attempt(fn -> remote(peer, name, request, job_id, timeout_ms) end)
     else
       {:error, {:worker_unreachable, peer, :nodedown}}
     end
@@ -172,8 +173,48 @@ defmodule Smolquery.QueryService.WorkerTransport do
     |> Keyword.get(:channels, @default_channels)
   end
 
+  @spec attempt((-> result)) :: result
+        when result: {:ok, PartialWorker.reply()} | {:error, term()}
+  defp attempt(run), do: run |> Task.async() |> Task.await(:infinity)
+
+  @spec guard(pid()) :: pid()
+  defp guard(caller) do
+    attempt = self()
+
+    spawn(fn ->
+      Enum.each([caller, attempt], &Process.monitor/1)
+
+      receive do
+        {:DOWN, _monitor, :process, _pid, _reason} -> Process.exit(attempt, :kill)
+      end
+    end)
+  end
+
+  @spec lease(target(), PartialWorker.standalone_request(), timeout()) ::
+          {:ok, PartialWorker.reply()} | {:error, term()}
+  defp lease(%{pool: pool} = target, request, timeout_ms) do
+    deadline = deadline_at(timeout_ms)
+    caller = self()
+    ref = make_ref()
+    shard = {Task, fn -> send(caller, {ref, standalone(request)}) end}
+
+    case FLAME.place_child(pool, shard,
+           timeout: Map.get(target, :wait_ms, timeout_ms),
+           link: true
+         ) do
+      {:ok, pid} -> await(pid, ref, deadline, pool)
+      {:error, reason} -> {:error, {:worker_unreachable, {:runner, pool}, {:checkout, reason}}}
+    end
+  rescue
+    ArgumentError -> {:error, {:worker_unreachable, {:runner, pool}, :noproc}}
+  catch
+    :exit, reason ->
+      {:error, {:worker_unreachable, {:runner, pool}, {:checkout, exit_reason(reason)}}}
+  end
+
   defp remote(peer, name, request, job_id, timeout_ms) do
     destination = destination(peer, job_id)
+    request = Map.put(request, :caller, self())
 
     case :gen_rpc.call(destination, PartialWorker, :run, [name, request], deadline(timeout_ms)) do
       {:badrpc, :timeout} ->

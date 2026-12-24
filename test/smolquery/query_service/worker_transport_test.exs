@@ -7,6 +7,7 @@ defmodule Smolquery.QueryService.WorkerTransportTest do
   alias Smolquery.QueryService.WorkerTransport
   alias Smolquery.Schema
   alias Smolquery.Segments.Store
+  alias Smolquery.Test.Eventually
   alias Smolquery.Test.MapCatalog
   alias Smolquery.Test.SegmentFixture
 
@@ -104,6 +105,10 @@ defmodule Smolquery.QueryService.WorkerTransportTest do
     test "a shard that outruns its deadline is killed on the runner, and the runner is freed",
          %{request: request} do
       pool = start_pool()
+
+      assert {:ok, %{rows: 1}} =
+               WorkerTransport.call(%{kind: :runner, pool: pool}, :unused, request, "job", 30_000)
+
       handler = hold_standalone_engines()
 
       task =
@@ -146,28 +151,68 @@ defmodule Smolquery.QueryService.WorkerTransportTest do
                WorkerTransport.call(%{kind: :runner, pool: pool}, :unused, request, "job", 30_000)
     end
 
+    test "a caller that is cancelled dies with its shard, with no error to retry on",
+         %{request: request} do
+      pool = start_pool()
+      hold_standalone_engines()
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          target = %{kind: :runner, pool: pool}
+          send(parent, {:returned, WorkerTransport.call(target, :unused, request, "job", 30_000)})
+        end)
+
+      assert_receive {:shard, shard}, 10_000
+      shard_monitor = Process.monitor(shard)
+      caller_monitor = Process.monitor(caller)
+      Process.exit(caller, :shutdown)
+
+      assert_receive {:DOWN, ^shard_monitor, :process, ^shard, _reason}, 5_000
+      assert_receive {:DOWN, ^caller_monitor, :process, ^caller, :shutdown}, 5_000
+      refute_received {:returned, _result}
+    end
+
+    for reason <- [:kill, :shutdown] do
+      test "a caller that goes down with #{reason} while it waits for a runner leaves the queue",
+           %{request: request} do
+        pool = start_pool()
+        holder = hold_runner(pool)
+        hold_standalone_engines()
+
+        caller =
+          spawn(fn ->
+            WorkerTransport.call(%{kind: :runner, pool: pool}, :unused, request, "job", 30_000)
+          end)
+
+        assert Eventually.until(fn -> waiting(pool) == 1 end)
+        Process.exit(caller, unquote(reason))
+        assert Eventually.until(fn -> waiting(pool) == 0 end)
+
+        send(holder, :release)
+        refute_receive {:shard, _shard}, 300
+      end
+    end
+
+    test "a failed runner leaves its caller not trapping exits", %{request: request} do
+      target = %{kind: :runner, pool: :"no_such_pool_#{System.unique_integer([:positive])}"}
+
+      assert {:error, {:worker_unreachable, {:runner, _pool}, :noproc}} =
+               WorkerTransport.call(target, :unused, request, "job", 5_000)
+
+      assert Process.info(self(), :trap_exit) == {:trap_exit, false}
+    end
+
     test "a lease that waits past wait_ms is a checkout timeout, whatever the shard's deadline",
          %{request: request} do
       pool = start_pool()
-      parent = self()
-
-      holder =
-        spawn_link(fn ->
-          FLAME.call(pool, fn ->
-            send(parent, :held)
-            Process.sleep(:infinity)
-          end)
-        end)
-
-      assert_receive :held, 5_000
-
+      holder = hold_runner(pool)
       target = %{kind: :runner, pool: pool, wait_ms: 200}
 
       assert {:error, {:worker_unreachable, {:runner, ^pool}, {:checkout, :timeout}}} =
                WorkerTransport.call(target, :unused, request, "job", 30_000)
 
-      Process.unlink(holder)
-      Process.exit(holder, :kill)
+      send(holder, :release)
     end
 
     defp start_pool do
@@ -179,6 +224,25 @@ defmodule Smolquery.QueryService.WorkerTransportTest do
 
       pool
     end
+
+    defp hold_runner(pool) do
+      parent = self()
+
+      spawn_link(fn ->
+        FLAME.call(pool, fn ->
+          send(parent, {:held, self()})
+
+          receive do
+            :release -> :ok
+          end
+        end)
+      end)
+
+      assert_receive {:held, holder}, 5_000
+      holder
+    end
+
+    defp waiting(pool), do: pool |> :sys.get_state() |> Map.fetch!(:waiting) |> FLAME.Queue.size()
 
     defp hold_standalone_engines do
       parent = self()
