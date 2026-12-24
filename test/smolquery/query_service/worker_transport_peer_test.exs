@@ -82,28 +82,28 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
       :ok = :erpc.call(node, :application, :set_env, [:smolquery, :spill_dir, tmp_dir])
       {:ok, _started} = :erpc.call(node, Application, :ensure_all_started, [:adbc])
 
-      %{peer_pid: :erpc.call(node, System, :pid, []), tmp_dir: tmp_dir}
+      %{tmp_dir: tmp_dir}
     end
 
     test "a shard whose caller gave up stops running on the peer", context do
-      %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
+      %{node: node, tmp_dir: tmp_dir} = context
       name = start_query_service(node, [])
 
       caller =
         spawn(fn -> WorkerTransport.call(node, name, slow_request(60_000), "job", 60_000) end)
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) != [] end, 200, 25),
+      assert Eventually.until(fn -> shard_directories(tmp_dir) != [] end, 200, 25),
              "the shard never started on the peer"
 
       Process.exit(caller, :kill)
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) == [] end, 100, 20),
-             "the peer still runs the abandoned shard: #{inspect(shard_directories(tmp_dir, peer_pid))}"
+      assert Eventually.until(fn -> shard_directories(tmp_dir) == [] end, 100, 20),
+             "the peer still runs the abandoned shard: #{inspect(shard_directories(tmp_dir))}"
     end
 
     test "a shard retried on the peer after its runner failed stops when the job is cancelled",
          context do
-      %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
+      %{node: node, tmp_dir: tmp_dir} = context
       name = start_query_service(node, [])
       runner = %{kind: :runner, pool: :no_such_pool}
 
@@ -113,17 +113,17 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
           WorkerTransport.call(node, name, slow_request(60_000), "job", 60_000)
         end)
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) != [] end, 200, 25),
+      assert Eventually.until(fn -> shard_directories(tmp_dir) != [] end, 200, 25),
              "the retried shard never started on the peer"
 
       Process.exit(caller, :shutdown)
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) == [] end, 100, 20),
-             "the peer still runs the cancelled shard: #{inspect(shard_directories(tmp_dir, peer_pid))}"
+      assert Eventually.until(fn -> shard_directories(tmp_dir) == [] end, 100, 20),
+             "the peer still runs the cancelled shard: #{inspect(shard_directories(tmp_dir))}"
     end
 
     test "a shard whose connection failed stops on the peer while its caller goes on", context do
-      %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
+      %{node: node, tmp_dir: tmp_dir} = context
       name = start_query_service(node, [])
       parent = self()
 
@@ -137,7 +137,7 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
           Process.sleep(:infinity)
         end)
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) != [] end, 200, 25),
+      assert Eventually.until(fn -> shard_directories(tmp_dir) != [] end, 200, 25),
              "the shard never started on the peer"
 
       client = {:client, WorkerTransport.destination(node, "job")}
@@ -145,21 +145,21 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
 
       assert_receive {:failed, {:error, {:worker_unreachable, ^node, {:badrpc, _reason}}}}, 5_000
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) == [] end, 100, 20),
-             "the peer still runs the failed shard: #{inspect(shard_directories(tmp_dir, peer_pid))}"
+      assert Eventually.until(fn -> shard_directories(tmp_dir) == [] end, 100, 20),
+             "the peer still runs the failed shard: #{inspect(shard_directories(tmp_dir))}"
 
       assert Process.alive?(caller)
       Process.exit(caller, :kill)
     end
 
     test "a peer with max_concurrent_shards 1 refuses the shards past its bound", context do
-      %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
+      %{node: node, tmp_dir: tmp_dir} = context
       name = start_query_service(node, distributed: [max_concurrent_shards: 1])
 
       running =
         spawn(fn -> WorkerTransport.call(node, name, slow_request(60_000), "job-0", 60_000) end)
 
-      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) != [] end, 200, 25),
+      assert Eventually.until(fn -> shard_directories(tmp_dir) != [] end, 200, 25),
              "no shard started on the peer"
 
       refused =
@@ -170,7 +170,7 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
         )
         |> Enum.map(fn {:ok, result} -> result end)
 
-      shards = Enum.count(shard_directories(tmp_dir, peer_pid))
+      shards = Enum.count(shard_directories(tmp_dir))
       Process.exit(running, :kill)
 
       assert refused == List.duplicate({:error, :too_many_shards}, 3)
@@ -208,8 +208,8 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
     name
   end
 
-  defp shard_directories(tmp_dir, peer_pid),
-    do: Path.wildcard(Path.join(tmp_dir, "smolquery-partial-#{peer_pid}-*"))
+  defp shard_directories(tmp_dir),
+    do: Path.wildcard(Path.join(tmp_dir, "smolquery-partial-*"))
 
   defp ensure_distributed do
     case Node.start(:"smolquery_primary@127.0.0.1", :longnames) do
