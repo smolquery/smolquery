@@ -192,10 +192,19 @@ defmodule Smolquery.QueryService.Scatter do
   onto one key the way nodes would.
   """
   @type target ::
-          %{index: non_neg_integer(), kind: :peer, node: node()}
-          | %{index: non_neg_integer(), kind: :runner, pool: atom()}
-          | %{index: non_neg_integer(), kind: :runner, pool: atom(), merge: merge()}
-          | %{index: non_neg_integer(), kind: :peer, node: node(), merge: merge()}
+          %{
+            required(:index) => non_neg_integer(),
+            required(:kind) => :peer,
+            required(:node) => node(),
+            optional(:merge) => merge(),
+            optional(:retry) => true
+          }
+          | %{
+              required(:index) => non_neg_integer(),
+              required(:kind) => :runner,
+              required(:pool) => atom(),
+              optional(:merge) => merge()
+            }
 
   @type merge :: %{
           required(:level) => pos_integer(),
