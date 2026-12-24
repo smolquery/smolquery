@@ -544,7 +544,8 @@ defmodule Smolquery.Telemetry do
         "its own node's cache: used, bypassed or off (T-630).",
     "smolquery_query_shards_refused_total" =>
       "Scatter shards this node refused because it already ran max_concurrent_shards; " <>
-        "a refused scan shard sends its job to its single engine.",
+        "a refused scan shard sends its job to its single engine, and a retried shard " <>
+        "counts each time it asks for a slot.",
     "smolquery_query_file_cache_evicted_bytes_total" =>
       "Bytes the shared sealed-tier read cache deleted to stay under its cap (T-626).",
     "smolquery_query_file_cache_evicted_files_total" =>

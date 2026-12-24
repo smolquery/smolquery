@@ -47,6 +47,7 @@ defmodule Smolquery.QueryService.ScatterIntegrationTest do
   alias Smolquery.Schema.Field
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Store.Local
+  alias Smolquery.Test.Eventually
   alias Smolquery.Test.FileCacheFixture
   alias Smolquery.Test.FlakyStore
   alias Smolquery.Test.SegmentFixture
@@ -1187,6 +1188,77 @@ defmodule Smolquery.QueryService.ScatterIntegrationTest do
     assert %{burst: burst} = job.scatter
     assert burst > 0
     assert [] = Enum.filter(job.trace, &(&1.name == :tree_merge))
+  end
+
+  @tag distributed: [max_concurrent_shards: 3]
+  @tag burst: [max: 3]
+  test "runner shards retried on full peers wait for a slot, and the job still scatters",
+       %{distributed: distributed} do
+    refusals = fail_runners_on_full_peers(distributed, 3, 3)
+
+    assert {:ok, %{state: :done} = job, frame} =
+             Client.query(distributed, "SELECT count(*) AS n, max(id) AS m FROM analytics.events",
+               burst: 3,
+               trace: true
+             )
+
+    assert %{"n" => [15], "m" => [15]} = DataFrame.to_columns(frame)
+    assert %{shards: 6, peers: 6, burst: 0} = job.scatter
+    assert :counters.get(refusals, 1) >= 3
+
+    retried = Enum.filter(job.trace, &(&1.name == :shard and Map.get(&1.meta, :retry, false)))
+    assert [_, _, _] = retried
+    refute Enum.any?(retried, &Map.has_key?(&1.meta, :error))
+  end
+
+  @tag distributed: [max_concurrent_shards: 3]
+  @tag burst: [max: 3, retry_floor_ms: 15_000]
+  test "a retried shard stops waiting for a slot at the retry floor, and the job falls back",
+       %{distributed: distributed} do
+    refusals = fail_runners_on_full_peers(distributed, 3, :infinity)
+
+    assert {:ok, %{state: :done} = job, frame} =
+             Client.query(distributed, "SELECT count(*) AS n, max(id) AS m FROM analytics.events",
+               burst: 3,
+               timeout_ms: 20_000
+             )
+
+    assert %{"n" => [15], "m" => [15]} = DataFrame.to_columns(frame)
+    assert job.scatter == nil
+    assert :counters.get(refusals, 1) > 3
+  end
+
+  defp fail_runners_on_full_peers(name, peers, refusals_until_free) do
+    registry = QueryService.Runtime.registry(name)
+    started = :counters.new(1, [])
+    refusals = :counters.new(1, [])
+    handler = "scatter-full-peers-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach_many(
+      handler,
+      [[:smolquery, :query, :engine], [:smolquery, :query, :shard, :refused]],
+      fn
+        [_, _, :shard, :refused], _measurements, _meta, _config ->
+          :counters.add(refusals, 1, 1)
+
+        _engine, _measurements, %{source: :standalone}, _config ->
+          Eventually.until(fn -> :counters.get(started, 1) >= peers end, 200, 25)
+          Process.exit(self(), :kill)
+
+        _engine, _measurements, _meta, _config ->
+          if match?([{:shard, _ref}], Registry.keys(registry, self())),
+            do: hold_slot(started, refusals, refusals_until_free)
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    refusals
+  end
+
+  defp hold_slot(started, refusals, refusals_until_free) do
+    :counters.add(started, 1, 1)
+    Eventually.until(fn -> :counters.get(refusals, 1) >= refusals_until_free end, 400, 25)
   end
 
   @tag burst: [dead: true, spill: true, spill_inline_max_bytes: 0]

@@ -58,9 +58,13 @@ defmodule Smolquery.QueryService.Scatter do
      A node runs only `max_concurrent_shards` shards at once and refuses
      the rest with `:too_many_shards`, a shard failure like any other: a
      refused scan shard makes the job fall back, and a refused merge shard
-     is retried on another peer or leaves its inputs to the final merge. A
-     shard, here, on a peer or on a runner, lives as long as the task that
-     awaits it, so a job that falls back or is cancelled leaves none running
+     is retried on another peer. A retry that is refused waits and asks the
+     same peer again while more than the retry floor remains, since runners
+     that fail together retry together, on peers whose slots free up as the
+     retries finish. At the floor a scan shard makes the job fall back and a
+     merge shard leaves its inputs to the final merge. A shard, here, on a
+     peer or on a runner, lives as long as the task that awaits it, so a job
+     that falls back or is cancelled leaves none running
      (`Smolquery.QueryService.WorkerTransport`).
   4. Each shard decides for itself whether to read through its node's file
      cache (T-630): the request carries the job's cache mode, not the
@@ -157,6 +161,7 @@ defmodule Smolquery.QueryService.Scatter do
 
   require Logger
 
+  alias Smolquery.Backoff
   alias Smolquery.Burst.Policy
   alias Smolquery.Catalog
   alias Smolquery.Cluster
@@ -177,6 +182,8 @@ defmodule Smolquery.QueryService.Scatter do
   alias Smolquery.Telemetry
 
   @default_spill_root ".tmp"
+  @slot_wait_base_ms 100
+  @slot_wait_max_ms 1_000
 
   @typedoc """
   Where one shard runs: a peer node of this query service, or a runner
@@ -1030,7 +1037,7 @@ defmodule Smolquery.QueryService.Scatter do
   defp retry_host(_target, [], _context), do: nil
 
   defp retry_host(%{index: index} = target, peers, context) do
-    if remaining_ms(context.deadline_ms) > context.runtime.burst.retry_floor_ms do
+    if time_to_retry?(context) do
       peers
       |> Enum.at(rem(index, length(peers)))
       |> Map.merge(%{index: index, retry: true})
@@ -1038,30 +1045,57 @@ defmodule Smolquery.QueryService.Scatter do
     end
   end
 
+  @spec time_to_retry?(map()) :: boolean()
+  defp time_to_retry?(%{deadline_ms: deadline_ms, runtime: runtime}),
+    do: remaining_ms(deadline_ms) > runtime.burst.retry_floor_ms
+
   defp remaining_ms(:infinity), do: :infinity
   defp remaining_ms(deadline_ms), do: deadline_ms - System.monotonic_time(:millisecond)
 
   defp dispatch(target, files, context) do
-    %{runtime: runtime, job_id: job_id} = context
-    remaining_ms = remaining_ms(context.deadline_ms)
-
-    request =
-      target
-      |> request(files, context)
-      |> merge_sql(target, context)
-      |> Map.put(:timeout_ms, remaining_ms)
+    request = target |> request(files, context) |> merge_sql(target, context)
 
     Trace.span(:shard, &shard_meta(target, files, &1), fn ->
-      Telemetry.timed(fn ->
-        WorkerTransport.call(
-          transport(target, runtime),
-          runtime.name,
-          request,
-          job_id,
-          remaining_ms
-        )
-      end)
+      Telemetry.timed(fn -> ask(target, request, context, 1) end)
     end)
+  end
+
+  @spec ask(target(), map(), map(), pos_integer()) ::
+          {:ok, PartialWorker.reply()} | {:error, term()}
+  defp ask(target, request, context, asked) do
+    %{runtime: runtime, job_id: job_id, deadline_ms: deadline_ms} = context
+    remaining_ms = remaining_ms(deadline_ms)
+    request = Map.put(request, :timeout_ms, remaining_ms)
+
+    answer =
+      WorkerTransport.call(
+        transport(target, runtime),
+        runtime.name,
+        request,
+        job_id,
+        remaining_ms
+      )
+
+    case {answer, target} do
+      {{:error, :too_many_shards}, %{retry: true}} ->
+        wait_for_slot(target, request, context, asked)
+
+      _answered_or_first_dispatch ->
+        answer
+    end
+  end
+
+  @spec wait_for_slot(target(), map(), map(), pos_integer()) ::
+          {:ok, PartialWorker.reply()} | {:error, term()}
+  defp wait_for_slot(target, request, context, asked) do
+    asked
+    |> Backoff.exponential(@slot_wait_base_ms, @slot_wait_max_ms)
+    |> :rand.uniform()
+    |> Process.sleep()
+
+    if time_to_retry?(context),
+      do: ask(target, request, context, asked + 1),
+      else: {:error, :too_many_shards}
   end
 
   defp runner_base(0, _base, _runtime), do: nil

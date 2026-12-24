@@ -9,7 +9,9 @@ defmodule Smolquery.Backoff do
   table whose merge keeps failing (T-458). The first two used to spell the
   arithmetic out; the doubling is capped so the exponent cannot grow without
   bound, and the ceiling is the caller's — `seal_backoff_max_ms`,
-  `seal_retry_ms`, and `compact_backoff_max_ms` respectively.
+  `seal_retry_ms`, and `compact_backoff_max_ms` respectively. A scatter shard
+  retried on a full node waits a random part of this wait before it asks
+  again, so shards refused together do not ask together.
   """
 
   @doubling_cap 30

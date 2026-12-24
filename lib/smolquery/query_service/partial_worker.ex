@@ -43,10 +43,11 @@ defmodule Smolquery.QueryService.PartialWorker do
   bound by a few. The registration goes when the shard ends, and with its
   process if that dies first. The coordinator treats the refusal as any
   shard failure: a refused scan shard makes the job fall back to its single
-  engine, and a refused merge shard is retried on another peer or leaves
-  its inputs to the final merge. The bound counts this node's own shards
-  too, so a node busy with its peers' shards answers its own jobs on one
-  engine.
+  engine, and a refused merge shard is retried on another peer. A retry
+  waits for a slot by asking again until the retry floor
+  (`Smolquery.QueryService.Scatter`), and each refusal on the way is
+  counted. The bound counts this node's own shards too, so a node busy with
+  its peers' shards answers its own jobs on one engine.
 
   ## A peer shard dies with its caller
 
