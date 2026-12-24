@@ -105,6 +105,10 @@ defmodule Smolquery.QueryService.WorkerTransportTest do
     test "a shard that outruns its deadline is killed on the runner, and the runner is freed",
          %{request: request} do
       pool = start_pool()
+
+      assert {:ok, %{rows: 1}} =
+               WorkerTransport.call(%{kind: :runner, pool: pool}, :unused, request, "job", 30_000)
+
       handler = hold_standalone_engines()
 
       task =
