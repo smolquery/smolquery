@@ -51,19 +51,19 @@ defmodule Smolquery.QueryService.PartialWorker do
   ## A peer shard dies with its caller
 
   gen_rpc cannot link a peer's shard to the coordinator task that awaits
-  it, so `Smolquery.QueryService.WorkerTransport` puts that task in a peer
-  request as `caller`. Once the shard's engine exists, a watcher monitors
-  the shard and `caller`. When either goes down for any reason,
-  `:noconnection` included, the watcher stops the engine and removes the
-  output directory, so a shard abandoned by a job that fell back or was
-  cancelled frees its node at once instead of running to the deadline.
-  Stopping the engine kills the processes the shard is linked to, so the
-  shard may die before its own `after` runs, which is why the watcher
-  cleans up too. A process already gone when the watcher starts is
-  reported down at once. The shard's own `after` releases before it stops
-  the watcher, so a shard killed in between still leaves the watcher to
-  clean up; releasing twice is harmless. A direct call and a standalone
-  shard carry no `caller`.
+  it, so `Smolquery.QueryService.WorkerTransport` puts the process that
+  awaits this attempt in a peer request as `caller`. Once the shard's engine
+  exists, a watcher monitors the shard and `caller`. When either goes down
+  for any reason, `:noconnection` included, the watcher stops the engine and
+  removes the output directory, so a shard abandoned by a job that fell back
+  or was cancelled, or by an attempt whose connection failed, frees its node
+  at once instead of running to the deadline. Stopping the engine kills the
+  processes the shard is linked to, so the shard may die before its own
+  `after` runs, which is why the watcher cleans up too. A process already
+  gone when the watcher starts is reported down at once. The shard's own
+  `after` releases before it stops the watcher, so a shard killed in between
+  still leaves the watcher to clean up; releasing twice is harmless. A direct
+  call and a standalone shard carry no `caller`.
 
   ## A standalone shard (PL-77)
 

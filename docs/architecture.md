@@ -1235,12 +1235,15 @@ wider than one instance (`Smolquery.QueryService.Scatter`):
 A node admits its shards: it runs at most `max_concurrent_shards` (`8`) at
 once, its own and those its peers deal it, and refuses the next with
 `too_many_shards` before it starts an engine, the way it refuses a job past
-`max_concurrent_jobs`. A shard lives as long as the coordinator task that
-awaits it. A local shard runs in that task, and a runner shard is linked to
-it; a peer shard's request carries the task, and a watcher on the peer stops
-the shard's engine and removes its output when the task goes down, the
-connection to it included. So a job that falls back or is cancelled leaves
-no shard running on any node.
+`max_concurrent_jobs`.
+
+A shard lives as long as the coordinator task that awaits it. A local shard
+runs in that task. A shard for a peer or a runner gets a process of its own
+under the task, one per attempt: a runner shard is linked to it, and a peer
+shard's request carries it, so a watcher on the peer stops the shard's
+engine and removes its output when that process goes down, the connection to
+it included. So a job that falls back or is cancelled, or an attempt that
+failed and is retried elsewhere, leaves no shard running on any node.
 
 Any worker failure, a `too_many_shards` refusal included, falls back to the
 single-engine path, so distribution never fails a query that works without

@@ -101,6 +101,57 @@ defmodule Smolquery.QueryService.WorkerTransportPeerTest do
              "the peer still runs the abandoned shard: #{inspect(shard_directories(tmp_dir, peer_pid))}"
     end
 
+    test "a shard retried on the peer after its runner failed stops when the job is cancelled",
+         context do
+      %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
+      name = start_query_service(node, [])
+      runner = %{kind: :runner, pool: :no_such_pool}
+
+      caller =
+        spawn(fn ->
+          {:error, _unreachable} = WorkerTransport.call(runner, name, @request, "job", 60_000)
+          WorkerTransport.call(node, name, slow_request(60_000), "job", 60_000)
+        end)
+
+      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) != [] end, 200, 25),
+             "the retried shard never started on the peer"
+
+      Process.exit(caller, :shutdown)
+
+      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) == [] end, 100, 20),
+             "the peer still runs the cancelled shard: #{inspect(shard_directories(tmp_dir, peer_pid))}"
+    end
+
+    test "a shard whose connection failed stops on the peer while its caller goes on", context do
+      %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
+      name = start_query_service(node, [])
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          send(
+            parent,
+            {:failed, WorkerTransport.call(node, name, slow_request(60_000), "job", 60_000)}
+          )
+
+          Process.sleep(:infinity)
+        end)
+
+      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) != [] end, 200, 25),
+             "the shard never started on the peer"
+
+      client = {:client, WorkerTransport.destination(node, "job")}
+      Process.exit(:gen_rpc_registry.whereis_name(client), :kill)
+
+      assert_receive {:failed, {:error, {:worker_unreachable, ^node, {:badrpc, _reason}}}}, 5_000
+
+      assert Eventually.until(fn -> shard_directories(tmp_dir, peer_pid) == [] end, 100, 20),
+             "the peer still runs the failed shard: #{inspect(shard_directories(tmp_dir, peer_pid))}"
+
+      assert Process.alive?(caller)
+      Process.exit(caller, :kill)
+    end
+
     test "a peer with max_concurrent_shards 1 refuses the shards past its bound", context do
       %{node: node, peer_pid: peer_pid, tmp_dir: tmp_dir} = context
       name = start_query_service(node, distributed: [max_concurrent_shards: 1])
