@@ -511,6 +511,52 @@ defmodule Smolquery.QueryService.ScatterIntegrationTest do
     assert_received {:scatter, _measurements, _meta}
   end
 
+  test "a positional ORDER BY scatters and answers exactly", %{
+    control: control,
+    distributed: distributed
+  } do
+    both(
+      control,
+      distributed,
+      "SELECT name, count(*), sum(id) FROM analytics.events " <>
+        "GROUP BY name ORDER BY 2 DESC, 1 LIMIT 2"
+    )
+
+    assert_received {:scatter, _measurements, _meta}
+  end
+
+  test "ORDER BY finds its column when two output names differ only in case", %{
+    control: control,
+    distributed: distributed
+  } do
+    for sql <- [
+          ~s|SELECT name AS a, id AS "A", count(*) AS n FROM analytics.events | <>
+            "GROUP BY name, id ORDER BY 1, 2 LIMIT 3",
+          ~s|SELECT id % 3 AS k, sum(id) AS "K" FROM analytics.events GROUP BY id % 3 | <>
+            "ORDER BY id % 3"
+        ] do
+      both(control, distributed, sql)
+
+      assert_received {:scatter, _measurements, _meta}
+    end
+  end
+
+  test "a name DuckDB reads in any case answers as one engine does", %{
+    control: control,
+    distributed: distributed
+  } do
+    for sql <- [
+          ~s|SELECT id % 3 AS k, sum(id) AS "K" FROM analytics.events GROUP BY id % 3 | <>
+            "HAVING sum(id) > 0 ORDER BY 1",
+          ~s|SELECT name, count(*) AS "ID" FROM analytics.events GROUP BY name, id | <>
+            ~s|HAVING "ID" > 14 ORDER BY 1|,
+          ~s|SELECT id % 3 AS "ID", count(*) AS n FROM analytics.events GROUP BY "ID" | <>
+            "ORDER BY 1, 2"
+        ] do
+      both(control, distributed, sql)
+    end
+  end
+
   test "aggregates that merge through a value scatter and answer exactly (T-539)", %{
     control: control,
     distributed: distributed
