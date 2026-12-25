@@ -363,7 +363,9 @@ defmodule Smolquery.Segments.Writer do
   defp written(_result, staged),
     do: {:error, {:segment_facts_failed, "no write statistics for #{staged}"}}
 
-  defp footer_agrees(engine, path, rows) do
+  @doc "The readability gate: DuckDB parses the footer of `path` and counts `rows` rows in it."
+  @spec footer_agrees(atom(), Path.t(), non_neg_integer()) :: :ok | {:error, term()}
+  def footer_agrees(engine, path, rows) do
     case Engine.query(engine, "SELECT num_rows FROM parquet_file_metadata($1)", [path]) do
       {:ok, %{rows: [[^rows] | _rest]}} ->
         :ok
@@ -493,9 +495,12 @@ defmodule Smolquery.Segments.Writer do
     end)
   end
 
-  # One shape for a column's manifest stats, whichever writer produced them —
-  # `Smolquery.BufferService.HotManifest.Entry` reads them by these names.
-  defp column_stats(min, max, null_count),
+  @doc """
+  One shape for a column's manifest stats, whichever writer produced them.
+  `Smolquery.BufferService.HotManifest.Entry` reads them by these names.
+  """
+  @spec column_stats(term(), term(), non_neg_integer()) :: Segment.column_stats()
+  def column_stats(min, max, null_count),
     do: %{min: min, max: max, null_count: null_count}
 
   defp stats_select(type, name) when type in @text_bounded,
