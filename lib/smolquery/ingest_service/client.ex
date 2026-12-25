@@ -19,6 +19,8 @@ defmodule Smolquery.IngestService.Client do
   alias Smolquery.IngestService.Validator
   alias Smolquery.Partitions
   alias Smolquery.RowBinary
+  alias Smolquery.Schema
+  alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Store
 
   @type result :: %{inserted: non_neg_integer(), errors: [Validator.row_errors()]}
@@ -137,6 +139,83 @@ defmodule Smolquery.IngestService.Client do
   def insert_ndjson(name, table_ref, body, opts \\ []) when is_binary(body) do
     with {:ok, runtime} <- runtime(name) do
       with_fresh_schema(runtime, table_ref, &forward_ndjson(runtime, table_ref, &1, body, opts))
+    end
+  end
+
+  @doc """
+  Writes packed columns to the table and answers how many rows are durable.
+
+  `packed` holds a row count and, by column name, that many little-endian
+  64-bit values (`t:Smolquery.Segments.ColumnarWriter.columns/0`). It must have
+  exactly the table's columns, all of them `INT64`, `TIMESTAMP` or `FLOAT64`;
+  anything else is `{:error, {:columns_mismatch, names}}` and writes nothing. No
+  value can be refused after that, so the batch is written whole. Takes the same
+  `:batch_id` option as `insert/4`, with the same dedup semantics. A buffer node
+  on a release that takes no columns answers `{:error, :columns_unsupported}`.
+  """
+  @spec insert_columns(atom(), Store.table_ref(), ColumnarWriter.columns(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def insert_columns(name, table_ref, %{count: _, columns: %{}} = packed, opts \\ []) do
+    with {:ok, runtime} <- runtime(name) do
+      batch_id = Keyword.get(opts, :batch_id)
+
+      with_fresh_schema(
+        runtime,
+        table_ref,
+        &forward_columns(runtime, table_ref, &1, packed, batch_id)
+      )
+    end
+  end
+
+  @spec forward_columns(
+          Runtime.t(),
+          Store.table_ref(),
+          Schema.t(),
+          ColumnarWriter.columns(),
+          String.t() | nil
+        ) :: {:ok, non_neg_integer()} | {:error, term()}
+  defp forward_columns(
+         runtime,
+         table_ref,
+         schema,
+         %{count: count, columns: columns} = packed,
+         batch_id
+       ) do
+    with :ok <- packed_as(schema, columns) do
+      bytes = Enum.sum_by(columns, fn {_name, packed} -> byte_size(packed) end)
+      batch = with_batch_id(%{schema: schema, columns: packed, byte_size: bytes}, batch_id)
+      target = write_target(table_ref, schema, runtime, batch_id)
+
+      started = System.monotonic_time(:microsecond)
+      written = BufferService.Client.write_batch(runtime.buffer_name, target, batch)
+
+      case written do
+        {:ok, _ack} ->
+          measure(count, [], 0, System.monotonic_time(:microsecond) - started)
+          {:ok, count}
+
+        {:error, :invalid_batch} ->
+          {:error, :columns_unsupported}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @spec packed_as(Schema.t(), %{String.t() => binary()}) ::
+          :ok | {:error, {:columns_mismatch, [String.t()]}}
+  defp packed_as(%Schema{fields: fields}, columns) do
+    unpackable = for field <- fields, not ColumnarWriter.packs?(field.type), do: field.name
+
+    unmatched =
+      Enum.map(fields, & &1.name)
+      |> MapSet.new()
+      |> MapSet.symmetric_difference(MapSet.new(Map.keys(columns)))
+
+    case Enum.uniq(unpackable ++ Enum.sort(unmatched)) do
+      [] -> :ok
+      names -> {:error, {:columns_mismatch, names}}
     end
   end
 

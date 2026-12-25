@@ -72,7 +72,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   holding garbage. One measurement on a loaded pod: 1,892 MB of process heaps,
   a live set of 0.0 MB, and 2,394 MB freed by a single forced collection.
 
-  ## Every commit encodes through DuckDB (PL-57)
+  ## Text encodes through DuckDB, packed columns do not (PL-57)
 
   An NDJSON passthrough chunk is spooled as the bytes the client sent. A rows
   chunk — `insert/4`, a batch load — is re-encoded to NDJSON first, so the two
@@ -80,6 +80,12 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   carries the sealed table's types, `MAP(STRING, STRING)` and `VARIANT`
   included; the Explorer writer that once took rows directly could not write
   those (T-399 removed the frame path that fed it).
+
+  A commit of packed columns is the exception. Its chunks are joined, sorted by
+  the clustering key and written by `Smolquery.Segments.ColumnarWriter`, which
+  takes only types whose packed form is what Parquet stores. There is nothing
+  to spool, to probe or to salvage: a commit of columns lands whole or fails
+  whole. The buffer never mixes the two kinds in one commit.
   """
 
   use GenServer
@@ -90,6 +96,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   alias Smolquery.BufferService.Load
   alias Smolquery.BufferService.Replicator
   alias Smolquery.BufferService.Runtime
+  alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Id
   alias Smolquery.Segments.Segment
   alias Smolquery.Segments.Store
@@ -121,6 +128,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
           :chunks => [
             [Writer.row()]
             | {:ndjson, binary(), non_neg_integer()}
+            | {:columns, ColumnarWriter.columns()}
             | {:whole, [Writer.row()] | {:ndjson, binary(), non_neg_integer()}, String.t() | nil}
           ],
           :pending => [{GenServer.from(), :new | {:duplicate, String.t()} | :flush}],
@@ -320,9 +328,31 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     runtime = state.runtime
     prefix = state.prefix
 
-    task = Task.async(fn -> encode_ndjson(runtime, prefix, commit) end)
+    task = Task.async(fn -> encode(runtime, prefix, commit) end)
 
     %{state | encoding: Map.put(state.encoding, task.ref, {commit, started})}
+  end
+
+  @spec encode(Runtime.t(), String.t(), commit()) :: {:ok, Segment.t()} | {:error, term()}
+  defp encode(runtime, prefix, %{chunks: [{:columns, _columns} | _rest]} = commit),
+    do: encode_columns(runtime, prefix, commit)
+
+  defp encode(runtime, prefix, commit), do: encode_ndjson(runtime, prefix, commit)
+
+  @spec encode_columns(Runtime.t(), String.t(), commit()) ::
+          {:ok, Segment.t()} | {:error, term()}
+  defp encode_columns(runtime, prefix, commit) do
+    id = Id.generate()
+
+    commit.chunks
+    |> Enum.map(fn {:columns, columns} -> columns end)
+    |> ColumnarWriter.sorted(commit.schema)
+    |> ColumnarWriter.write(commit.schema,
+      store: runtime.store,
+      prefix: prefix,
+      id: id,
+      engine: Runtime.engine_for(runtime, id)
+    )
   end
 
   # The bytes reach disk here rather than at the API, because the API no longer

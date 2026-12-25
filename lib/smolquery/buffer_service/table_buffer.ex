@@ -83,8 +83,9 @@ defmodule Smolquery.BufferService.TableBuffer do
   a fresh accumulator. One segment always has one schema, and additive evolution
   therefore works at the file level for free — `read_parquet(union_by_name = true)`
   handles the read side. An NDJSON passthrough body and a rows batch share a
-  commit: the committer re-encodes rows to NDJSON, so every chunk takes the
-  same `COPY`.
+  commit: the committer re-encodes rows to NDJSON, so both take the same `COPY`.
+  Packed columns take another writer, so they never share a commit with text:
+  a batch of the other kind flushes the accumulator, as another schema does.
 
   ## Sealing is signalled against a frozen set
 
@@ -188,6 +189,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   alias Smolquery.Catalog
   alias Smolquery.Partitions
   alias Smolquery.Schema
+  alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Id
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
@@ -372,6 +374,25 @@ defmodule Smolquery.BufferService.TableBuffer do
       {:write, schema, {:whole, payload, batch_id}, batch_id, whole_bytes(payload, byte_size)},
       timeout
     )
+  end
+
+  @doc """
+  Accumulates packed columns and returns once they are durable.
+
+  Nothing in them is left to parse, so a flush refuses no row of theirs: the
+  answer is an ack or an error. Otherwise identical to `write/5`, including the
+  dedup semantics.
+  """
+  @spec write_columns(
+          GenServer.server(),
+          Schema.t(),
+          ColumnarWriter.columns(),
+          non_neg_integer(),
+          timeout(),
+          String.t() | nil
+        ) :: {:ok, ack()} | {:duplicate, ack()} | {:error, term()}
+  def write_columns(buffer, %Schema{} = schema, columns, byte_size, timeout, batch_id \\ nil) do
+    GenServer.call(buffer, {:write, schema, {:columns, columns}, batch_id, byte_size}, timeout)
   end
 
   defp whole_bytes(rows, _byte_size) when is_list(rows), do: :erlang.external_size(rows)
@@ -1486,9 +1507,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   defp write_new(state, schema, rows, batch_id, bytes, from) do
     count = chunk_count(rows)
 
-    state =
-      state
-      |> flush_on_schema_change(schema)
+    state = flush_on_change(state, schema, rows)
 
     if full?(state, count, bytes) do
       {:reply, {:error, :buffer_full}, state}
@@ -1503,9 +1522,18 @@ defmodule Smolquery.BufferService.TableBuffer do
     |> handoff_when_full()
   end
 
-  defp flush_on_schema_change(%__MODULE__{chunks: []} = state, _schema), do: state
-  defp flush_on_schema_change(%__MODULE__{schema: schema} = state, schema), do: state
-  defp flush_on_schema_change(state, _schema), do: handoff(state, :schema)
+  @spec flush_on_change(%__MODULE__{}, Schema.t(), [Writer.row()] | tuple()) :: %__MODULE__{}
+  defp flush_on_change(%__MODULE__{chunks: []} = state, _schema, _rows), do: state
+
+  defp flush_on_change(%__MODULE__{schema: schema, chunks: [held | _]} = state, schema, rows) do
+    if packed?(held) == packed?(rows), do: state, else: handoff(state, :schema)
+  end
+
+  defp flush_on_change(state, _schema, _rows), do: handoff(state, :schema)
+
+  @spec packed?([Writer.row()] | tuple()) :: boolean()
+  defp packed?({:columns, _columns}), do: true
+  defp packed?(_text), do: false
 
   defp accumulate(state, schema, rows, count, bytes, batch_id, from) do
     %{
@@ -1552,6 +1580,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   # Counted by the sender, because counting lines again here would be a second
   # pass over bytes this node is deliberately not reading.
   defp chunk_count({:ndjson, _body, count}), do: count
+  defp chunk_count({:columns, %{count: count}}), do: count
   defp chunk_count({:whole, payload, _batch_id}), do: chunk_count(payload)
 
   defp handoff(%__MODULE__{chunks: []} = state, _reason), do: state

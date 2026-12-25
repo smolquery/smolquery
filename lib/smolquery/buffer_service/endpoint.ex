@@ -27,6 +27,7 @@ defmodule Smolquery.BufferService.Endpoint do
   alias Smolquery.BufferService.Runtime
   alias Smolquery.BufferService.TableBuffer
   alias Smolquery.Schema
+  alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
 
@@ -43,10 +44,15 @@ defmodule Smolquery.BufferService.Endpoint do
   at all (T-474, `TableBuffer.write_whole/6`). The payload keys move rather
   than a flag being added, so a buffer node on a release that predates it
   answers `{:error, :invalid_batch}` instead of committing part of the batch.
+
+  `:columns` carries the rows as packed columns, which the flush writes without
+  parsing anything, so no row of it can be refused
+  (`TableBuffer.write_columns/6`).
   """
   @type batch :: %{
           required(:schema) => Schema.t(),
           optional(:rows) => [Writer.row()],
+          optional(:columns) => ColumnarWriter.columns(),
           optional(:ndjson) => binary(),
           optional(:row_count) => non_neg_integer(),
           optional(:byte_size) => non_neg_integer(),
@@ -120,10 +126,15 @@ defmodule Smolquery.BufferService.Endpoint do
        when is_binary(body) and is_integer(count) and is_integer(bytes),
        do: {:ok, {:ndjson, body, count}}
 
+  defp payload(_runtime, %{columns: %{count: count, columns: %{}} = columns, byte_size: bytes})
+       when is_integer(count) and count > 0 and is_integer(bytes),
+       do: {:ok, {:columns, columns}}
+
   defp payload(_runtime, _batch), do: {:error, :invalid_batch}
 
   defp payload_count(rows) when is_list(rows), do: length(rows)
   defp payload_count({:ndjson, _body, count}), do: count
+  defp payload_count({:columns, %{count: count}}), do: count
   defp payload_count({:whole, payload}), do: payload_count(payload)
 
   # The backlog valve (T-457) runs here, beside the drain check and before
@@ -467,6 +478,17 @@ defmodule Smolquery.BufferService.Endpoint do
       schema,
       body,
       count,
+      byte_size,
+      runtime.write_timeout_ms,
+      batch_id
+    )
+  end
+
+  defp buffer_write(buffer, runtime, schema, {:columns, columns}, byte_size, batch_id) do
+    TableBuffer.write_columns(
+      buffer,
+      schema,
+      columns,
       byte_size,
       runtime.write_timeout_ms,
       batch_id
