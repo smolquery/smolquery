@@ -69,6 +69,15 @@ defmodule Smolquery.BufferService.TableBuffer do
   commits settle with the count still above it, and the interval and byte
   caps rule unchanged.
 
+  Neither interval is waited out when everyone is already here. A writer that
+  waits for its answer comes back after the commit that carried it, so when a
+  commit settles, the callers to expect are the ones it answered and the ones
+  that arrived meanwhile. Once that many are pending and nothing is in flight,
+  the window closes at once: nobody is left to wait for. This needs no setting
+  for the number of writers. A writer that leaves costs one idle window, after
+  which one caller fewer is expected. `commit_siblings: 0` turns this off with
+  the rest of the adaptive wait.
+
   ## Backpressure is immediate
 
   A batch that would push the accumulator past `max_buffered_rows` or
@@ -216,6 +225,7 @@ defmodule Smolquery.BufferService.TableBuffer do
     byte_size: 0,
     in_flight: 0,
     in_flight_inserts: 0,
+    expected_inserts: 0,
     in_flight_ids: MapSet.new(),
     release_failures: 0,
     claim_backoff: nil,
@@ -730,6 +740,7 @@ defmodule Smolquery.BufferService.TableBuffer do
       state
       | in_flight: state.in_flight - 1,
         in_flight_inserts: state.in_flight_inserts - inserts,
+        expected_inserts: inserts + inserts(state.pending),
         in_flight_ids: Enum.reduce(batch_ids, state.in_flight_ids, &MapSet.delete(&2, &1))
     }
     |> shorten_window()
@@ -1559,9 +1570,20 @@ defmodule Smolquery.BufferService.TableBuffer do
     cond do
       state.row_count >= state.runtime.flush_max_rows -> handoff(state, :rows)
       state.byte_size >= state.runtime.flush_max_bytes -> handoff(state, :bytes)
+      everyone_returned?(state) -> handoff(state, :returned)
       true -> state
     end
   end
+
+  @spec everyone_returned?(%__MODULE__{}) :: boolean()
+  defp everyone_returned?(%__MODULE__{in_flight: 0, expected_inserts: expected} = state)
+       when expected > 0,
+       do: state.runtime.commit_siblings > 0 and inserts(state.pending) >= expected
+
+  defp everyone_returned?(_state), do: false
+
+  @spec inserts([{GenServer.from(), term()}]) :: non_neg_integer()
+  defp inserts(pending), do: Enum.count(pending, fn {_from, kind} -> kind != :flush end)
 
   # The armed interval says which window this was: `flush_after/1` picks the
   # idle one when fewer than `commit_siblings` inserts are in flight, and the
@@ -1622,7 +1644,7 @@ defmodule Smolquery.BufferService.TableBuffer do
     )
 
     batch_ids = Enum.reverse(state.batch_ids)
-    inserts = Enum.count(state.pending, fn {_from, kind} -> kind != :flush end)
+    inserts = inserts(state.pending)
 
     # `opened_at` is when this accumulator took its first chunk, so the span it
     # closes is how long the *oldest* caller in the group has been waiting before

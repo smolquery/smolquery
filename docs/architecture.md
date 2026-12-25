@@ -1341,12 +1341,12 @@ Commit **size** and **frequency** are first-class, not derived (T-333). Tuning
 the group commit needs both, and a mean answers neither on its own.
 
 - `smolquery_buffer_flush_trigger_total{reason}` says *why* a window closed:
-  `rows`, `bytes`, `interval`, `idle`, `schema`, `flush`, `drain`, or
-  `shutdown`. This is the single fact that names the knob in control. Raising
-  `flush_max_bytes` from 2 MB to 48 MB once changed nothing at 2-8 virtual
-  users, because the 1 s interval was closing every window. That took a
-  before-and-after latency comparison to establish. This counter says it
-  outright.
+  `rows`, `bytes`, `interval`, `idle`, `returned` (every caller to expect is
+  waiting), `schema`, `flush`, `drain`, or `shutdown`. This is the single fact
+  that names the knob in control. Raising `flush_max_bytes` from 2 MB to 48 MB
+  once changed nothing at 2-8 virtual users, because the 1 s interval was
+  closing every window. That took a before-and-after latency comparison to
+  establish. This counter says it outright.
 - `smolquery_buffer_commit_rows_bucket{le}` is the size distribution. A mean of
   5,292 rows is equally consistent with every commit being 5,292 and with half
   being 800 and half 10,000. Seal cost scales as roughly `segments^1.21`, so
