@@ -57,9 +57,15 @@ defmodule Smolquery.Telemetry do
                                           meta %{result: :ok | :error, table_ref: ref}
                                           — scanned_columns: columns the writer counted
                                           with a scan because its COPY gave no stats
+      [:smolquery, :buffer, :log_commit]  %{rows, bytes, duration_us},
+                                          meta %{result: :ok | :error} — a group commit
+                                          of packed columns answered from the commit
+                                          log; its rows reach a micro-segment, and
+                                          `commit` above, later
       [:smolquery, :buffer, :flush_trigger] %{rows, bytes},
                                           meta %{reason: :rows | :bytes | :interval | :idle |
-                                          :returned | :schema | :flush | :drain | :shutdown,
+                                          :returned | :ready | :schema | :flush | :drain |
+                                          :shutdown,
                                           table_ref: ref}
                                           — why a group-commit window closed; the one
                                           fact that says which knob is in control (T-333)
@@ -312,6 +318,7 @@ defmodule Smolquery.Telemetry do
     [:smolquery, :victoriametrics, :query],
     [:smolquery, :ingest, :insert],
     [:smolquery, :buffer, :commit],
+    [:smolquery, :buffer, :log_commit],
     [:smolquery, :buffer, :flush_trigger],
     [:smolquery, :buffer, :admission],
     [:smolquery, :buffer, :dedup],
@@ -405,6 +412,10 @@ defmodule Smolquery.Telemetry do
     "smolquery_buffer_rows_committed_total" => "Rows made durable by group commits.",
     "smolquery_buffer_commit_microseconds_total" =>
       "Time spent in group commits; divide by commits for the mean.",
+    "smolquery_buffer_log_commits_total" =>
+      "Group commits of packed columns answered from the commit log, by result.",
+    "smolquery_buffer_log_commit_microseconds_total" =>
+      "Time spent in commits to the commit log; divide by log commits for the mean.",
     "smolquery_buffer_commit_phase_microseconds_total" =>
       "Time spent in each term of a group commit; divide by commits for the mean.",
     "smolquery_ingest_phase_microseconds_total" =>
@@ -734,7 +745,7 @@ defmodule Smolquery.Telemetry do
   # The closed set of window-close reasons `TableBuffer` names. An unrecognised
   # one counts as `:unknown` rather than creating a series, so the label can
   # never be widened by anything but this list.
-  @flush_reasons ~w(rows bytes interval idle returned schema flush drain shutdown)a
+  @flush_reasons ~w(rows bytes interval idle returned ready schema flush drain shutdown)a
 
   @victoriametrics_sample_results ~w(written nan histogram exemplar refused)
 
@@ -1004,6 +1015,15 @@ defmodule Smolquery.Telemetry do
         Map.get(measurements, :"#{phase}_us", 0)
       )
     end
+  end
+
+  def handle_event([:smolquery, :buffer, :log_commit], measurements, meta, nil) do
+    bump({"smolquery_buffer_log_commits_total", [result: result(meta)]}, 1)
+
+    bump(
+      {"smolquery_buffer_log_commit_microseconds_total", []},
+      Map.get(measurements, :duration_us, 0)
+    )
   end
 
   def handle_event([:smolquery, :buffer, :flush_trigger], _measurements, meta, nil) do

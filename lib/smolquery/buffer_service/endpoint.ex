@@ -26,6 +26,8 @@ defmodule Smolquery.BufferService.Endpoint do
   alias Smolquery.BufferService.RingEpoch
   alias Smolquery.BufferService.Runtime
   alias Smolquery.BufferService.TableBuffer
+  alias Smolquery.BufferService.TableBuffer.CommitLog
+  alias Smolquery.BufferService.TableBuffer.Committer
   alias Smolquery.Schema
   alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Store
@@ -259,9 +261,46 @@ defmodule Smolquery.BufferService.Endpoint do
   """
   @spec hot_manifest(atom(), Store.table_ref()) :: {:ok, [Entry.t()]} | {:error, term()}
   def hot_manifest(name, table_ref) do
-    with {:ok, runtime} <- runtime(name) do
+    with {:ok, runtime} <- runtime(name),
+         :ok <- settle(runtime, table_ref) do
       {:ok, HotManifest.entries(runtime.manifest, table_ref)}
     end
+  end
+
+  @doc """
+  Returns once the manifest shows every row that was acked before the call.
+
+  A commit of packed columns is acked from the table's commit log, before a
+  micro-segment holds its rows
+  (`Smolquery.BufferService.TableBuffer.CommitLog`). Every read of a whole
+  manifest starts here, so a row stays queryable once it is acked. A read of
+  named segments does not need it: a read of the whole named them. For a table
+  without such rows it is one registry lookup and one atomic read. A table
+  whose buffer is gone may have left a log behind, so its directory is listed,
+  and a log found there starts the buffer, which recovers it.
+  """
+  @spec settle(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
+  def settle(%Runtime{} = runtime, table_ref) do
+    case load(runtime, table_ref) do
+      nil ->
+        if CommitLog.any?(runtime, table_ref), do: recover_logged(runtime, table_ref), else: :ok
+
+      load ->
+        if Load.logged?(load), do: land_logged(runtime, table_ref), else: :ok
+    end
+  catch
+    :exit, _reason -> {:error, :buffer_unavailable}
+  end
+
+  @spec recover_logged(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
+  defp recover_logged(runtime, table_ref) do
+    with {:ok, buffer} <- buffer(runtime, table_ref),
+         do: TableBuffer.flush(buffer, runtime.control_timeout_ms)
+  end
+
+  @spec land_logged(Runtime.t(), Store.table_ref()) :: :ok
+  defp land_logged(runtime, table_ref) do
+    runtime |> Runtime.committer_via(table_ref) |> Committer.sync(runtime.control_timeout_ms)
   end
 
   @doc """

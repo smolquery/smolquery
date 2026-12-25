@@ -86,6 +86,35 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   takes only types whose packed form is what Parquet stores. There is nothing
   to spool, to probe or to salvage: a commit of columns lands whole or fails
   whole. The buffer never mixes the two kinds in one commit.
+
+  ## Packed columns are answered from a log
+
+  Where `Smolquery.BufferService.TableBuffer.CommitLog` is usable, a commit of
+  packed columns is one record appended to it and one fsync. Then its callers
+  are answered. The rows stay in this process as the *tail* until one
+  micro-segment is written for all of them: `flush_interval_ms` after the first
+  one, or as soon as the tail reaches the flush thresholds, or when `sync/2`
+  asks for it. A read of the manifest does ask (`Endpoint.settle/2`), so a row
+  is queryable once it is acked, as before.
+
+  A tail that is full while every encoder is busy takes no more commits. They
+  wait in the queue, and their callers with them, so memory holds at most one
+  tail more than the encoders do.
+
+  A tail that cannot be written is tried again every second. Its rows are on
+  disk and acked, so there is no caller to refuse them to. While it waits it
+  holds an encoder, so `sync/2` waits for it too: until it lands, a read of the
+  table fails rather than answer without its rows.
+
+  An append that fails closes the log. What it left behind may be half a
+  record, and a record behind that one would never be read back. So the records
+  before it are written as a segment at once, and the next commit opens a new
+  log.
+
+  Rows that a predecessor left in a log are taken over by `open/2` as tails
+  still to be written, and not written there, because at boot the write pool
+  starts later (`Smolquery.BufferService.Supervisor` says why). Until `open/2`
+  has run, `sync/2` answers nobody.
   """
 
   use GenServer
@@ -96,11 +125,15 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   alias Smolquery.BufferService.Load
   alias Smolquery.BufferService.Replicator
   alias Smolquery.BufferService.Runtime
+  alias Smolquery.BufferService.TableBuffer.CommitLog
   alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Id
   alias Smolquery.Segments.Segment
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
+
+  @retry_ms 1_000
+  @first_try_ms 100
 
   defstruct [
     :buffer,
@@ -109,8 +142,15 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     :prefix,
     :load,
     :log,
+    :rows_log,
+    :tail_timer,
+    logs?: false,
+    accepted: 0,
     queue: :queue.new(),
     encoding: %{},
+    tail: [],
+    tail_rows: 0,
+    tail_bytes: 0,
     syncers: []
   ]
 
@@ -136,7 +176,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
           :row_count => non_neg_integer(),
           :byte_size => non_neg_integer(),
           optional(:opened_at) => integer() | nil,
-          optional(:handed_off_at) => integer() | nil
+          optional(:handed_off_at) => integer() | nil,
+          optional(:number) => pos_integer(),
+          optional(:segment_id) => String.t()
         }
 
   @doc """
@@ -156,22 +198,27 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   Separate from `init/1` because recovery must run between acquiring the
   committer's name — the exclusion against a predecessor still draining —
   and opening the log it will write.
+
+  Answers the batch ids of the rows that a predecessor left in the commit log.
+  They are acked, and `{:landed, batch_ids}` reports each once the manifest
+  holds it.
   """
-  @spec open(GenServer.server(), timeout()) :: :ok | {:error, term()}
+  @spec open(GenServer.server(), timeout()) :: {:ok, [String.t()]} | {:error, term()}
   def open(committer, timeout \\ 15_000), do: GenServer.call(committer, :open, timeout)
 
   @doc """
   Enqueues a frozen batch. The committer replies to every pending caller
   once the batch is durable, then reports `{:commit_done, batch_ids,
-  insert_count}` to the buffer — the count is the commit's `:new` and
+  insert_count, result}` to the buffer — the count is the commit's `:new` and
   `:duplicate` callers, which the buffer's adaptive wait settles against
-  its in-flight total.
+  its in-flight total. A commit that went to the log reports `:logged` and no
+  batch ids; `{:landed, batch_ids}` follows when the manifest holds them.
   """
   @spec commit(GenServer.server(), commit()) :: :ok
   def commit(committer, commit), do: GenServer.cast(committer, {:commit, commit})
 
   @doc """
-  Returns once every previously enqueued commit has completed.
+  Returns once the manifest holds every previously enqueued commit.
   """
   @spec sync(GenServer.server(), timeout()) :: :ok
   def sync(committer, timeout \\ :infinity), do: GenServer.call(committer, :sync, timeout)
@@ -212,24 +259,25 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
        runtime: Keyword.fetch!(opts, :runtime),
        table_ref: Keyword.fetch!(opts, :table_ref),
        prefix: Keyword.fetch!(opts, :prefix),
-       load: Keyword.fetch!(opts, :load)
+       load: Keyword.fetch!(opts, :load),
+       logs?: CommitLog.usable?(Keyword.fetch!(opts, :runtime))
      }}
   end
 
   @impl GenServer
   def handle_call(:open, _from, state) do
     case HotManifest.open_log(state.runtime.manifest, state.table_ref) do
-      {:ok, log} -> {:reply, :ok, %{state | log: log}}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:ok, log} ->
+        {state, batch_ids} = take_over(%{state | log: log})
+        {:reply, {:ok, batch_ids}, settle_syncers(state)}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
   def handle_call(:sync, from, state) do
-    if idle?(state) do
-      {:reply, :ok, state}
-    else
-      {:noreply, %{state | syncers: [from | state.syncers]}}
-    end
+    {:noreply, settle_syncers(%{state | syncers: [{from, state.accepted} | state.syncers]})}
   end
 
   def handle_call({:with_log, fun}, _from, state), do: {:reply, fun.(state.log), state}
@@ -255,7 +303,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     if buffer_exited?(state) do
       {:stop, :shutdown, state}
     else
-      {:noreply, accept(state, commit)}
+      number = state.accepted + 1
+
+      {:noreply, accept(%{state | accepted: number}, Map.put(commit, :number, number))}
     end
   end
 
@@ -280,6 +330,15 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     |> start_queued()
     |> settle_syncers()
     |> noreply()
+  end
+
+  def handle_info({:write_tail, id}, %__MODULE__{rows_log: %CommitLog{id: id}} = state),
+    do: {:noreply, write_tail(state)}
+
+  def handle_info({:retry, ref}, state) when is_map_key(state.encoding, ref) do
+    {{commit, _started}, encoding} = Map.pop(state.encoding, ref)
+
+    {:noreply, start_encode(%{state | encoding: encoding}, commit)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -307,20 +366,181 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   defp idle?(state), do: :queue.is_empty(state.queue) and map_size(state.encoding) == 0
 
   defp accept(state, commit) do
-    if map_size(state.encoding) < state.runtime.encode_concurrency do
-      start_encode(state, commit)
-    else
-      %{state | queue: :queue.in(commit, state.queue)}
-    end
+    if :queue.is_empty(state.queue) and room?(state, commit),
+      do: start(state, commit),
+      else: %{state | queue: :queue.in(commit, state.queue)}
   end
 
   defp start_queued(state) do
-    with false <- map_size(state.encoding) >= state.runtime.encode_concurrency,
-         {{:value, commit}, queue} <- :queue.out(state.queue) do
-      start_encode(%{state | queue: queue}, commit)
+    state = write_full_tail(state)
+
+    with {:value, commit} <- :queue.peek(state.queue),
+         true <- room?(state, commit) do
+      %{state | queue: :queue.drop(state.queue)} |> start(commit) |> start_queued()
     else
-      _at_capacity_or_empty -> state
+      _empty_or_no_room -> state
     end
+  end
+
+  @spec room?(%__MODULE__{}, commit()) :: boolean()
+  defp room?(state, commit) do
+    if logged?(state, commit), do: not tail_full?(state), else: encoder_free?(state)
+  end
+
+  @spec encoder_free?(%__MODULE__{}) :: boolean()
+  defp encoder_free?(state), do: map_size(state.encoding) < state.runtime.encode_concurrency
+
+  @spec logged?(%__MODULE__{}, commit()) :: boolean()
+  defp logged?(%__MODULE__{logs?: true}, %{chunks: [{:columns, _columns} | _rest]}), do: true
+  defp logged?(_state, _commit), do: false
+
+  @spec start(%__MODULE__{}, commit()) :: %__MODULE__{}
+  defp start(state, commit) do
+    if logged?(state, commit),
+      do: state |> write_tail_of_other_schema(commit) |> log(commit) |> write_full_tail(),
+      else: start_encode(state, commit)
+  end
+
+  @spec log(%__MODULE__{}, commit()) :: %__MODULE__{}
+  defp log(state, commit) do
+    started = System.monotonic_time(:microsecond)
+
+    with {:ok, state} <- with_rows_log(state),
+         :ok <- CommitLog.append(state.rows_log, commit) do
+      state |> into_tail(commit) |> answer_logged(commit, started)
+    else
+      {:error, reason} -> refuse_logged(state, commit, {:commit_log_failed, reason})
+    end
+  end
+
+  @spec with_rows_log(%__MODULE__{}) :: {:ok, %__MODULE__{}} | {:error, term()}
+  defp with_rows_log(%__MODULE__{rows_log: nil} = state) do
+    with {:ok, rows_log} <- CommitLog.open(state.runtime, state.table_ref) do
+      timer =
+        Process.send_after(self(), {:write_tail, rows_log.id}, state.runtime.flush_interval_ms)
+
+      {:ok, %{state | rows_log: rows_log, tail_timer: timer}}
+    end
+  end
+
+  defp with_rows_log(state), do: {:ok, state}
+
+  @spec into_tail(%__MODULE__{}, commit()) :: %__MODULE__{}
+  defp into_tail(state, commit) do
+    Load.logged(state.load, commit.row_count)
+
+    %{
+      state
+      | tail: [%{commit | pending: []} | state.tail],
+        tail_rows: state.tail_rows + commit.row_count,
+        tail_bytes: state.tail_bytes + commit.byte_size
+    }
+  end
+
+  @spec answer_logged(%__MODULE__{}, commit(), integer()) :: %__MODULE__{}
+  defp answer_logged(state, commit, started) do
+    duration_us = System.monotonic_time(:microsecond) - started
+
+    Load.drained(state.load, commit.row_count)
+    Load.sample_rate(state.load, commit.row_count, duration_us)
+
+    :telemetry.execute(
+      [:smolquery, :buffer, :log_commit],
+      %{rows: commit.row_count, bytes: commit.byte_size, duration_us: duration_us},
+      %{result: :ok}
+    )
+
+    reply_to_pending(commit.pending, {:ok, %{segment_id: nil, row_count: commit.row_count}}, %{})
+    send(state.buffer, {:commit_done, [], inserts(commit.pending), :logged})
+
+    state
+  end
+
+  @spec refuse_logged(%__MODULE__{}, commit(), term()) :: %__MODULE__{}
+  defp refuse_logged(state, commit, reason) do
+    Load.drained(state.load, commit.row_count)
+
+    :telemetry.execute(
+      [:smolquery, :buffer, :log_commit],
+      %{rows: commit.row_count, bytes: commit.byte_size, duration_us: 0},
+      %{result: :error}
+    )
+
+    reply_to_pending(commit.pending, {:error, reason}, %{})
+    send(state.buffer, {:commit_done, commit.batch_ids, inserts(commit.pending), :error})
+
+    write_tail(state)
+  end
+
+  @spec write_tail_of_other_schema(%__MODULE__{}, commit()) :: %__MODULE__{}
+  defp write_tail_of_other_schema(%__MODULE__{tail: [%{schema: held} | _rest]} = state, commit)
+       when held != commit.schema,
+       do: write_tail(state)
+
+  defp write_tail_of_other_schema(state, _commit), do: state
+
+  @spec write_full_tail(%__MODULE__{}) :: %__MODULE__{}
+  defp write_full_tail(state),
+    do: if(tail_full?(state) and encoder_free?(state), do: write_tail(state), else: state)
+
+  @spec tail_full?(%__MODULE__{}) :: boolean()
+  defp tail_full?(state) do
+    state.tail_rows >= state.runtime.flush_max_rows or
+      state.tail_bytes >= state.runtime.flush_max_bytes
+  end
+
+  @spec write_tail(%__MODULE__{}) :: %__MODULE__{}
+  defp write_tail(%__MODULE__{rows_log: nil} = state), do: state
+
+  defp write_tail(%__MODULE__{rows_log: rows_log, tail: tail} = state) do
+    CommitLog.close(rows_log)
+    Process.cancel_timer(state.tail_timer)
+
+    state = %{state | rows_log: nil, tail_timer: nil, tail: [], tail_rows: 0, tail_bytes: 0}
+
+    case tail do
+      [] ->
+        _deleted = CommitLog.delete(state.runtime, state.table_ref, rows_log.id)
+        state
+
+      commits ->
+        start_encode(state, commits |> Enum.reverse() |> merged(rows_log.id))
+    end
+  end
+
+  @spec merged([CommitLog.logged(), ...], String.t()) :: commit()
+  defp merged([first | _rest] = commits, segment_id) do
+    %{
+      schema: first.schema,
+      chunks: Enum.flat_map(commits, & &1.chunks),
+      pending: [],
+      batch_ids: Enum.flat_map(commits, & &1.batch_ids),
+      row_count: Enum.sum_by(commits, & &1.row_count),
+      byte_size: Enum.sum_by(commits, & &1.byte_size),
+      number: Map.get(first, :number, 0),
+      segment_id: segment_id
+    }
+  end
+
+  @spec take_over(%__MODULE__{}) :: {%__MODULE__{}, [String.t()]}
+  defp take_over(state) do
+    commits =
+      state.runtime
+      |> CommitLog.unwritten(state.table_ref)
+      |> Enum.map(fn {segment_id, records} -> merged(records, segment_id) end)
+
+    Enum.each(commits, &Load.logged(state.load, &1.row_count))
+
+    {Enum.reduce(commits, state, &retry_in(&2, &1, @first_try_ms)),
+     Enum.flat_map(commits, & &1.batch_ids)}
+  end
+
+  @spec retry_in(%__MODULE__{}, commit(), pos_integer()) :: %__MODULE__{}
+  defp retry_in(state, commit, wait_ms) do
+    ref = make_ref()
+    Process.send_after(self(), {:retry, ref}, wait_ms)
+
+    %{state | encoding: Map.put(state.encoding, ref, {commit, 0})}
   end
 
   defp start_encode(state, commit) do
@@ -342,7 +562,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   @spec encode_columns(Runtime.t(), String.t(), commit()) ::
           {:ok, Segment.t()} | {:error, term()}
   defp encode_columns(runtime, prefix, commit) do
-    id = Id.generate()
+    id = Map.get_lazy(commit, :segment_id, &Id.generate/0)
 
     commit.chunks
     |> Enum.map(fn {:columns, columns} -> columns end)
@@ -651,12 +871,6 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     done_at = System.monotonic_time(:microsecond)
     duration_us = done_at - started
 
-    Load.drained(state.load, commit.row_count)
-
-    if match?({:ok, _ack}, result) do
-      Load.sample_rate(state.load, commit.row_count, duration_us)
-    end
-
     :telemetry.execute(
       [:smolquery, :buffer, :commit],
       %{
@@ -676,12 +890,39 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
       }
     )
 
+    settle(state, commit, result, rejected, duration_us)
+  end
+
+  @spec settle(%__MODULE__{}, commit(), term(), map(), integer()) :: %__MODULE__{}
+  defp settle(state, %{segment_id: id} = commit, {:ok, _ack}, _rejected, _duration_us) do
+    :ok = CommitLog.delete(state.runtime, state.table_ref, id)
+    Load.landed(state.load, commit.row_count)
+    send(state.buffer, {:landed, commit.batch_ids})
+
+    state
+  end
+
+  defp settle(state, %{segment_id: _id} = commit, {:error, reason}, _rejected, _duration_us) do
+    Logger.error(
+      "writing logged rows of #{inspect(state.table_ref)} as a segment failed: " <>
+        "#{inspect(reason)} — they stay in the commit log, next attempt in #{@retry_ms} ms"
+    )
+
+    retry_in(state, commit, @retry_ms)
+  end
+
+  defp settle(state, commit, result, rejected, duration_us) do
+    committed? = match?({:ok, _ack}, result)
+
+    Load.drained(state.load, commit.row_count)
+    if committed?, do: Load.sample_rate(state.load, commit.row_count, duration_us)
+
     reply_to_pending(commit.pending, result, rejected)
 
     send(
       state.buffer,
       {:commit_done, commit.batch_ids, inserts(commit.pending),
-       if(match?({:ok, _ack}, result), do: :ok, else: :error)}
+       if(committed?, do: :ok, else: :error)}
     )
 
     state
@@ -760,14 +1001,39 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   defp span(_from, nil), do: 0
   defp span(from, to), do: to - from
 
-  defp settle_syncers(state) do
-    if idle?(state) do
-      Enum.each(state.syncers, &GenServer.reply(&1, :ok))
+  defp settle_syncers(%__MODULE__{log: nil} = state), do: state
+  defp settle_syncers(%__MODULE__{syncers: []} = state), do: state
 
-      %{state | syncers: []}
-    else
-      state
-    end
+  defp settle_syncers(state) do
+    state = if tail_awaited?(state), do: write_tail(state), else: state
+    oldest = oldest_unsettled(state)
+
+    {settled, waiting} = Enum.split_with(state.syncers, fn {_from, upto} -> upto < oldest end)
+    Enum.each(settled, fn {from, _upto} -> GenServer.reply(from, :ok) end)
+
+    %{state | syncers: waiting}
+  end
+
+  @spec tail_awaited?(%__MODULE__{}) :: boolean()
+  defp tail_awaited?(%__MODULE__{tail: []}), do: false
+
+  defp tail_awaited?(%__MODULE__{tail: tail, syncers: syncers}) do
+    first = List.last(tail).number
+
+    Enum.any?(syncers, fn {_from, upto} -> upto >= first end)
+  end
+
+  @spec oldest_unsettled(%__MODULE__{}) :: pos_integer()
+  defp oldest_unsettled(state) do
+    encoding = Enum.map(state.encoding, fn {_ref, {commit, _started}} -> commit.number end)
+
+    queued =
+      case :queue.peek(state.queue) do
+        {:value, commit} -> [commit.number]
+        :empty -> []
+      end
+
+    Enum.min(encoding ++ queued, fn -> state.accepted + 1 end)
   end
 
   # The salvage path answers some callers differently from the rest of their

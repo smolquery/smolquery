@@ -271,7 +271,10 @@ under the new column — is closed at the buffer (T-439): the table's owner
 confirms a batch's ids against the catalog before writing them, one
 `schema_version` read per micro-segment (a group commit has one schema) and the schema again only when that
 version moved, and refuses a stale batch so the ingest edge retries with
-the schema the catalog holds now. A buffer configured without a catalog
+the schema the catalog holds now. For packed columns that commit to the log one
+such read counts for a second, unless the broadcast of a schema change ends it
+sooner, so only a change made in the catalog behind the cluster's back can go
+unseen for that long. A buffer configured without a catalog
 trusts its writers. Each `ALTER` is one DuckLake commit, atomic on its own and
 unrelated to any client transaction: the Postgres wire refuses one inside a
 `BEGIN` block rather than pretend a `ROLLBACK` could undo it.
@@ -354,6 +357,20 @@ What that ack means:
   store and its entry is fsynced into the table's manifest log. There is no
   second mechanism for read-your-writes. The manifest a query plans against is
   the same record that made the rows durable.
+- **Packed columns are durable first and a segment later.** Prometheus remote
+  write arrives as packed columns, in many small requests, and a micro-segment
+  for each costs more than its samples. On a table without replicas and
+  without a shared store, such a commit is one record appended to the table's
+  commit log (`<segment id>.rows`, beside the manifest log) and one fsync, and
+  then the ack. It starts as soon as the commit before it is done; what
+  arrived in between shares it. The rows stay in memory and become one
+  micro-segment `flush_interval_ms` later, or at the flush thresholds, or when
+  a read of the manifest asks for them. That read waits until the segment is
+  in the manifest, so an acked row is still queryable at once. A log is
+  deleted once the manifest holds its segment; the id they share tells a
+  restart which logs are done and which it must write. A shutdown leaves the
+  rows in the log, so a node that is to go back to a version without it has to
+  be drained first.
 - **The manifest log is the authority, not the directory.** On restart, a
   table's buffer replays its log. It then reconciles against the store. A
   segment with no log record was never acked, so the buffer deletes it. To
@@ -1342,11 +1359,14 @@ the group commit needs both, and a mean answers neither on its own.
 
 - `smolquery_buffer_flush_trigger_total{reason}` says *why* a window closed:
   `rows`, `bytes`, `interval`, `idle`, `returned` (every caller to expect is
-  waiting), `schema`, `flush`, `drain`, or `shutdown`. This is the single fact
+  waiting), `ready` (packed columns, and no commit in flight), `schema`, `flush`, `drain`, or `shutdown`. This is the single fact
   that names the knob in control. Raising `flush_max_bytes` from 2 MB to 48 MB
   once changed nothing at 2-8 virtual users, because the 1 s interval was
   closing every window. That took a before-and-after latency comparison to
   establish. This counter says it outright.
+- `smolquery_buffer_log_commits_total` and its `microseconds` total count the
+  commits of packed columns to the commit log, which is what their callers wait
+  for. `smolquery_buffer_commits_total` counts the micro-segments they become.
 - `smolquery_buffer_commit_rows_bucket{le}` is the size distribution. A mean of
   5,292 rows is equally consistent with every commit being 5,292 and with half
   being 800 and half 10,000. Seal cost scales as roughly `segments^1.21`, so
