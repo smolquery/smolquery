@@ -11,8 +11,10 @@ defmodule SmolqueryVictoriaMetrics.Tables do
   rewritten, so after the switch to the new tables a query reads both until
   retention has emptied the old one. A statement that names a table which does
   not exist fails, so a query asks `readable/1` first and names only what is
-  there. The catalog is asked every time: a table that another node has just
-  created holds samples that are already acknowledged.
+  there. The catalog is asked every time, since a table that another node has
+  just created holds samples that are already acknowledged. What is asked is
+  its schema version (`Smolquery.Catalog.schema_version/1`), one small read,
+  and the tables are listed again only when it has moved.
 
   `:points` exists when both of its tables do. The writer creates them before
   the first sample.
@@ -29,32 +31,38 @@ defmodule SmolqueryVictoriaMetrics.Tables do
   and the old one when none does, which the query service then finds missing.
   """
   @spec readable(Runtime.t()) :: {:ok, [source(), ...]} | {:error, {:catalog_unavailable, term()}}
-  def readable(%Runtime{} = runtime) do
-    with {:ok, samples?} <- exists?(runtime, runtime.table),
-         {:ok, points?} <- exists?(runtime, Runtime.points_table(runtime)),
-         {:ok, series?} <- exists?(runtime, Runtime.series_table(runtime)) do
-      case {samples?, points? and series?} do
-        {true, true} -> {:ok, [:samples, :points]}
-        {false, true} -> {:ok, [:points]}
-        {_samples?, false} -> {:ok, [:samples]}
+  def readable(%Runtime{name: name, table: table} = runtime) do
+    key = {__MODULE__, name, table}
+
+    with {:ok, version} <- answered(Catalog.schema_version(runtime.catalog)) do
+      case :persistent_term.get(key, nil) do
+        {^version, sources} -> {:ok, sources}
+        _older -> remember(runtime, key, version)
       end
     end
   end
 
-  @spec exists?(Runtime.t(), Catalog.table_ref()) ::
-          {:ok, boolean()} | {:error, {:catalog_unavailable, term()}}
-  defp exists?(runtime, ref) do
-    case Catalog.table_schema(runtime.catalog, ref) do
-      {:ok, _schema} ->
-        {:ok, true}
+  @spec remember(Runtime.t(), term(), non_neg_integer()) ::
+          {:ok, [source(), ...]} | {:error, {:catalog_unavailable, term()}}
+  defp remember(%Runtime{table: {dataset, table}} = runtime, key, version) do
+    with {:ok, names} <- answered(Catalog.list_tables(runtime.catalog, dataset)) do
+      {_dataset, points} = Runtime.points_table(runtime)
+      {_dataset, series} = Runtime.series_table(runtime)
 
-      {:error, {missing, _name}} when missing in [:unknown_table, :unknown_dataset] ->
-        {:ok, false}
+      sources =
+        case {table in names, points in names and series in names} do
+          {true, true} -> [:samples, :points]
+          {false, true} -> [:points]
+          {_samples?, false} -> [:samples]
+        end
 
-      {:error, reason} ->
-        {:error, {:catalog_unavailable, reason}}
+      :persistent_term.put(key, {version, sources})
+      {:ok, sources}
     end
   end
+
+  defp answered({:ok, answer}), do: {:ok, answer}
+  defp answered({:error, reason}), do: {:error, {:catalog_unavailable, reason}}
 
   @doc "The table with one labeled row for each sample, as SQL names it."
   @spec samples(Runtime.t()) :: String.t()

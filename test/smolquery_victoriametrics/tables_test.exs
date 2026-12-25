@@ -44,13 +44,24 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
     test "points without their labels are not read, and no table at all is the old one",
          context do
       stack = VictoriaMetricsStack.start(context)
-      [_series, points] = VictoriaMetricsStack.tables(:points)
+      [series, points] = VictoriaMetricsStack.tables(:points)
       :ok = VictoriaMetricsStack.create_table(stack.catalog, points)
 
       assert Tables.readable(stack.runtime) == {:ok, [:samples]}
 
       assert Tables.readable(%{stack.runtime | table: {"nowhere", "samples"}}) ==
                {:ok, [:samples]}
+
+      :ok = VictoriaMetricsStack.create_table(stack.catalog, series)
+      assert Tables.readable(stack.runtime) == {:ok, [:samples, :points]}
+    end
+
+    test "a catalog that does not answer is an error, not an empty answer", context do
+      stack = VictoriaMetricsStack.start(context, layout: :points)
+      silent = %{stack.catalog | config: %{stack.catalog.config | engine: :no_such_engine}}
+
+      assert {:error, {:catalog_unavailable, _reason}} =
+               Samples.select(%{stack.runtime | catalog: silent}, selector("up"), {0, 1})
     end
   end
 
