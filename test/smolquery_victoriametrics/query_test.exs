@@ -7,7 +7,7 @@ defmodule SmolqueryVictoriaMetrics.QueryTest do
 
   use ExUnit.Case,
     async: false,
-    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
+    parameterize: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   import Plug.Conn, only: [get_resp_header: 2]
 

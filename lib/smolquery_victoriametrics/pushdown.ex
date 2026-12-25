@@ -447,13 +447,16 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
          {columns, params} = key_columns(plan, params),
          {:ok, described, params} <- described(plan, runtime, params) do
       old_rows =
-        ["series AS old", "name"] ++
-          aliased(columns) ++ ["epoch_ms(ts) AS ts_ms", value_column()]
+        Enum.join(
+          ["series AS old", "name"] ++
+            aliased(columns) ++ ["epoch_ms(ts) AS ts_ms", value_column()],
+          ", "
+        )
 
       both = Enum.join(["series" | keys(plan)] ++ ["ts_ms", "value"], ", ")
 
       {:ok,
-       "old_rows AS (SELECT #{Enum.join(old_rows, ", ")} " <>
+       "old_rows AS (SELECT #{old_rows} " <>
          "FROM #{Tables.samples(runtime)} WHERE #{predicate}), " <>
          "old_ids AS (SELECT old, #{SeriesId.sql("any_value(name)", "old")} AS series " <>
          "FROM old_rows GROUP BY old), #{described}, " <>

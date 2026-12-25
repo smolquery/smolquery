@@ -262,8 +262,10 @@ defmodule SmolqueryVictoriaMetrics.Samples do
          {:ok, times, params} <- matching(nil, params, between) do
       {ids, params} = ids(expr, params)
 
+      folded = Enum.join(["series" | columns], ", ")
+
       {:ok,
-       "described AS (SELECT #{Enum.join(["series" | columns], ", ")} " <>
+       "described AS (SELECT #{folded} " <>
          "FROM #{Tables.series(runtime)} WHERE #{labels} GROUP BY series), " <>
          "points AS (SELECT series, ts, value FROM #{Tables.points(runtime)} " <>
          "WHERE #{times}#{ids} AND series IN (SELECT series FROM described))", params}

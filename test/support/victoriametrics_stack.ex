@@ -25,7 +25,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     * `:split`: all three, the samples of each series in turn in the old table
       and in the new ones, so every series with two samples is in both.
 
-  A test module takes all three with `parameterize: VictoriaMetricsStack.layouts()`.
+  A test module takes all three with `parameterize:`.
   """
 
   import Bitwise
@@ -68,9 +68,6 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
                    {"name", :string, nullable: false},
                    {"labels", {:map, :string, :string}}
                  ])
-
-  @doc "The layouts as the parameters of a test module."
-  def layouts, do: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   @doc """
   Starts the stack under the test's supervisor. `opts` are extra

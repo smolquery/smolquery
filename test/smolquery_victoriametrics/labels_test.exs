@@ -1,7 +1,7 @@
 defmodule SmolqueryVictoriaMetrics.LabelsTest do
   use ExUnit.Case,
     async: false,
-    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
+    parameterize: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Labels

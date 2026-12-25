@@ -6,7 +6,7 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
   """
   use ExUnit.Case,
     async: false,
-    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
+    parameterize: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   alias Explorer.DataFrame
   alias Smolquery.Test.VictoriaMetricsStack
