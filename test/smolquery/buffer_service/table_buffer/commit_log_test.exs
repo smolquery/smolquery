@@ -267,40 +267,67 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       on_exit(fn -> :telemetry.detach(handler) end)
     end
 
-    test "commits at once when none is in flight, and together what arrives meanwhile",
-         context do
-      service = start_service(context)
-      {:ok, _ack} = Client.write_batch(service.name, @table, batch(1..1))
+    defp commit_while_three_arrive(service) do
       buffer = buffer(service)
-      assert_receive {:flush_trigger, ^buffer, :ready, 1}
-
       test = self()
-      committer = Runtime.committer_via(service.runtime, @table)
 
       holder =
         Task.async(fn ->
-          Committer.with_log(committer, fn _log ->
+          Committer.with_log(Runtime.committer_via(service.runtime, @table), fn _log ->
             send(test, {:held, self()})
             receive do: (:release -> :ok)
           end)
         end)
 
       assert_receive {:held, held}
+      first = write_later(service, 2)
+      assert_receive {:flush_trigger, ^buffer, :returned, 1}
 
-      first = Task.async(fn -> Client.write_batch(service.name, @table, batch(2..2)) end)
-      assert_receive {:flush_trigger, ^buffer, :ready, 1}
-
-      later =
-        for id <- 3..5 do
-          Task.async(fn -> Client.write_batch(service.name, @table, batch(id..id)) end)
-        end
-
+      later = for id <- 3..5, do: write_later(service, id)
       assert Eventually.until(fn -> :sys.get_state(buffer).row_count == 3 end)
       send(held, :release)
-
-      assert Enum.all?(Task.await_many([first | later]), &match?({:ok, %{row_count: _}}, &1))
-      assert_receive {:flush_trigger, ^buffer, :ready, 3}
+      assert {:ok, %{row_count: 1}} = Task.await(first)
       assert Task.await(holder) == :ok
+
+      later
+    end
+
+    defp write_later(service, id),
+      do: Task.async(fn -> Client.write_batch(service.name, @table, batch(id..id)) end)
+
+    test "a quiet table commits at once", context do
+      service = start_service(context, commit_siblings: 5, flush_idle_interval_ms: 5_000)
+
+      assert {:ok, %{row_count: 1}} = Client.write_batch(service.name, @table, batch(1..1))
+      buffer = buffer(service)
+      assert_receive {:flush_trigger, ^buffer, :ready, 1}
+    end
+
+    test "what arrives during a commit shares the next with the callers it answered", context do
+      service = start_service(context, commit_siblings: 5, flush_idle_interval_ms: 5_000)
+      {:ok, _ack} = Client.write_batch(service.name, @table, batch(1..1))
+      buffer = buffer(service)
+
+      later = commit_while_three_arrive(service)
+      refute_receive {:flush_trigger, ^buffer, _reason, 3}, 50
+
+      returned = write_later(service, 6)
+      assert_receive {:flush_trigger, ^buffer, :returned, 4}
+      assert Enum.all?(Task.await_many([returned | later]), &match?({:ok, _ack}, &1))
+    end
+
+    test "waits for a caller that stays away no longer than the idle window", context do
+      service = start_service(context, commit_siblings: 5, flush_idle_interval_ms: 100)
+      {:ok, _ack} = Client.write_batch(service.name, @table, batch(1..1))
+      buffer = buffer(service)
+
+      later = commit_while_three_arrive(service)
+      assert_receive {:flush_trigger, ^buffer, :idle, 3}, 1_000
+      assert Enum.all?(Task.await_many(later), &match?({:ok, _ack}, &1))
+
+      Process.sleep(150)
+      assert {:ok, _ack} = Client.write_batch(service.name, @table, batch(6..6))
+      assert_receive {:flush_trigger, ^buffer, :ready, 1}
     end
   end
 

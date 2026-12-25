@@ -58,7 +58,7 @@ defmodule Smolquery.Telemetry do
                                           — scanned_columns: columns the writer counted
                                           with a scan because its COPY gave no stats
       [:smolquery, :buffer, :log_commit]  %{rows, bytes, duration_us},
-                                          meta %{result: :ok | :error} — a group commit
+                                          meta %{result: :ok | :error}: a group commit
                                           of packed columns answered from the commit
                                           log; its rows reach a micro-segment, and
                                           `commit` above, later

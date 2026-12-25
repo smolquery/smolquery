@@ -453,8 +453,8 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
       %{result: :ok}
     )
 
-    reply_to_pending(commit.pending, {:ok, %{segment_id: nil, row_count: commit.row_count}}, %{})
     send(state.buffer, {:commit_done, [], inserts(commit.pending), :logged})
+    reply_to_pending(commit.pending, {:ok, %{segment_id: nil, row_count: commit.row_count}}, %{})
 
     state
   end
@@ -914,7 +914,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   defp settle(state, %{segment_id: _id} = commit, {:error, reason}, _rejected, _duration_us) do
     Logger.error(
       "writing logged rows of #{inspect(state.table_ref)} as a segment failed: " <>
-        "#{inspect(reason)} — they stay in the commit log, next attempt in #{@retry_ms} ms"
+        "#{inspect(reason)}. They stay in the commit log, next attempt in #{@retry_ms} ms"
     )
 
     retry_in(state, commit, @retry_ms)

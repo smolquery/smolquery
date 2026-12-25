@@ -362,8 +362,9 @@ What that ack means:
   for each costs more than its samples. On a table without replicas and
   without a shared store, such a commit is one record appended to the table's
   commit log (`<segment id>.rows`, beside the manifest log) and one fsync, and
-  then the ack. It starts as soon as the commit before it is done; what
-  arrived in between shares it. The rows stay in memory and become one
+  then the ack. It starts as soon as the commit before it is done and the
+  callers that one answered are back; it waits for them no longer than
+  `flush_idle_interval_ms`, so a quiet table commits at once. The rows stay in memory and become one
   micro-segment `flush_interval_ms` later, or at the flush thresholds, or when
   a read of the manifest asks for them. That read waits until the segment is
   in the manifest, so an acked row is still queryable at once. A log is
@@ -1359,7 +1360,7 @@ the group commit needs both, and a mean answers neither on its own.
 
 - `smolquery_buffer_flush_trigger_total{reason}` says *why* a window closed:
   `rows`, `bytes`, `interval`, `idle`, `returned` (every caller to expect is
-  waiting), `ready` (packed columns, and no commit in flight), `schema`, `flush`, `drain`, or `shutdown`. This is the single fact
+  waiting), `ready` (packed columns, and no commit or caller to wait for), `schema`, `flush`, `drain`, or `shutdown`. This is the single fact
   that names the knob in control. Raising `flush_max_bytes` from 2 MB to 48 MB
   once changed nothing at 2-8 virtual users, because the 1 s interval was
   closing every window. That took a before-and-after latency comparison to

@@ -78,15 +78,18 @@ defmodule Smolquery.BufferService.TableBuffer do
   which one caller fewer is expected. `commit_siblings: 0` turns this off with
   the rest of the adaptive wait.
 
-  ## Packed columns do not wait
+  ## Packed columns wait only for callers just answered
 
   Where a commit log applies (`Smolquery.BufferService.TableBuffer.CommitLog`),
-  a commit of packed columns is one write and one fsync, too cheap to wait for
-  company. So it starts as soon as the one before it is done, and what arrived
-  in between shares it: the classic group commit. No interval and no count of
-  callers plays a part. The rows reach a micro-segment later, many commits at a
-  time, and `{:landed, batch_ids}` from the committer says when. Until then
-  their batch ids count as in flight, so a batch sent again is still known.
+  a commit of packed columns is one write and one fsync. It starts as soon as
+  the one before it is done and the callers to expect are back, as above, but
+  the wait for them ends `flush_idle_interval_ms` after that commit. So a table
+  that was quiet for longer commits an insert at once. Without the wait, the
+  callers of a busy table split into two groups that take turns, and each pays
+  for the fsync of the other. The rows reach a micro-segment later, many
+  commits at a time, and `{:landed, batch_ids}` from the committer says when.
+  Until then their batch ids count as in flight, so a batch sent again is still
+  known.
 
   The meter of `Smolquery.BufferService.Load` tells readers of the manifest to
   wait for logged rows. From the moment it is published until recovery is over
@@ -248,6 +251,7 @@ defmodule Smolquery.BufferService.TableBuffer do
     :load,
     :opened_at,
     :verified_at,
+    :settled_at,
     logs?: false,
     chunks: [],
     pending: [],
@@ -797,7 +801,8 @@ defmodule Smolquery.BufferService.TableBuffer do
       state
       | in_flight: state.in_flight - 1,
         in_flight_inserts: state.in_flight_inserts - inserts,
-        expected_inserts: inserts + inserts(state.pending)
+        expected_inserts: inserts + inserts(state.pending),
+        settled_at: monotonic_ms()
     }
     |> forget_in_flight(batch_ids)
     |> shorten_window()
@@ -1670,10 +1675,27 @@ defmodule Smolquery.BufferService.TableBuffer do
   end
 
   @spec handoff_to_log(%__MODULE__{}) :: %__MODULE__{}
-  defp handoff_to_log(%__MODULE__{in_flight: 0} = state),
-    do: if(to_log?(state), do: handoff(state, :ready), else: state)
+  defp handoff_to_log(%__MODULE__{in_flight: 0} = state) do
+    cond do
+      not to_log?(state) -> state
+      everyone_returned?(state) -> handoff(state, :returned)
+      true -> handoff_unless_awaiting(state, awaiting_ms(state))
+    end
+  end
 
   defp handoff_to_log(state), do: state
+
+  @spec handoff_unless_awaiting(%__MODULE__{}, non_neg_integer()) :: %__MODULE__{}
+  defp handoff_unless_awaiting(state, 0), do: handoff(state, :ready)
+  defp handoff_unless_awaiting(%__MODULE__{timer: nil} = state, wait_ms), do: arm(state, wait_ms)
+  defp handoff_unless_awaiting(state, _wait_ms), do: state
+
+  @spec awaiting_ms(%__MODULE__{}) :: non_neg_integer()
+  defp awaiting_ms(%__MODULE__{expected_inserts: 0}), do: 0
+  defp awaiting_ms(%__MODULE__{runtime: %{commit_siblings: 0}}), do: 0
+
+  defp awaiting_ms(state),
+    do: max(state.settled_at + state.runtime.flush_idle_interval_ms - monotonic_ms(), 0)
 
   @spec to_log?(%__MODULE__{}) :: boolean()
   defp to_log?(%__MODULE__{logs?: true, chunks: [chunk | _rest]}), do: packed?(chunk)
@@ -1695,7 +1717,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   # case there is no adaptive window to attribute and `interval` is the honest
   # name for both.
   defp timer_reason(state, interval) do
-    if interval == state.runtime.flush_idle_interval_ms and
+    if interval <= state.runtime.flush_idle_interval_ms and
          interval != state.runtime.flush_interval_ms,
        do: :idle,
        else: :interval
