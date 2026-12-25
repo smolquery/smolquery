@@ -161,6 +161,31 @@ Every sample is one row of `metrics.samples` (`SMOLQUERY_VICTORIAMETRICS_TABLE=d
 - **Retention.** The table's own, set through the API, not something the edge owns. Thirty days: `PATCH /v1/datasets/metrics/tables/samples` with `{"retention": {"column": "ts", "ttlMs": 2592000000}}` ([api.md](api.md)). It is segment-grained, as on any table.
 - **Partitions.** The deployment default, `SMOLQUERY_WRITE_PARTITIONS`, as for any table; `PATCH {"partitions": N}` raises it.
 
+### Labels once a series
+
+A prototype. Two more tables, named after the first, hold the labels once a day for each series instead of beside every sample:
+
+| table | columns | clustering |
+|---|---|---|
+| `metrics.samples_points` | `series`, `ts`, `value` | `series, ts` |
+| `metrics.samples_series` | `until`, `series`, `name`, `labels` | `name, series` |
+
+- **The id.** The top 8 bits of `series` are the first byte of the SHA-256 of the metric name, the low 56 bits those of `metrics.samples.series`. The samples of one metric lie together, and an id of the old table becomes one of the new with the name alone (`SmolqueryVictoriaMetrics.SeriesId`).
+- **`until`.** The first whole UTC hour after the sample whose hour of the day is the id modulo 24. A row speaks for the 48 hours before it. A series has a row a day, and more after a restart, so a query of your own must fold them before it joins them, or it counts samples twice:
+
+  ```sql
+  WITH described AS (
+    SELECT series, any_value(labels) AS labels FROM metrics.samples_series
+    WHERE name = 'up' AND until > :from AND until <= :to + INTERVAL 48 HOUR
+    GROUP BY series)
+  SELECT labels['job'] AS job, count(*)
+  FROM metrics.samples_points LEFT JOIN described USING (series)
+  WHERE ts BETWEEN :from AND :to AND series IN (SELECT series FROM described)
+  GROUP BY job
+  ```
+
+- **Which table a query reads.** Every table that exists. `metrics.samples` is never rewritten, so while both are there a query reads both, and a series with samples in both is one series.
+
 ## The reads
 
 **Grafana.** Add a **Prometheus** datasource. The URL is `http://smolquery:8428`
@@ -220,7 +245,7 @@ count in `smolquery_victoriametrics_request_microseconds_bucket{le="+Inf"}`.
 
 ## What it costs
 
-- **The label routes scan the range.** `/api/v1/labels`, the label values and `/api/v1/series` read every sample between `start` and `end` that the selectors allow. A selector with `name =` prunes to that metric; none prunes by time only. Keep Grafana's label browser to a short range. A series index is T-569.
+- **The label routes scan the range.** `/api/v1/labels`, the label values and `/api/v1/series` read every sample between `start` and `end` that the selectors allow. A selector with `name =` prunes to that metric; none prunes by time only. Keep Grafana's label browser to a short range. A series index is T-569. Over `metrics.samples_series` they read the label rows of the range instead, about one a day for each series. The answer is by the day: a series is listed for up to 24 hours before its first sample and after its last one.
 - **What crosses into the BEAM.** An aggregate over one rollup of a selector, `sum by (job) (rate(m[5m]))` and the other shapes `SmolqueryVictoriaMetrics.Pushdown` covers, runs as one SQL statement in the query service, and the node receives one row per group per step; no sample crosses, and `max_samples` does not apply. Everything else that reads a selector, `rate(m[5m])` on its own, `topk(3, m)`, a rollup over a subquery, is one query job per selector that copies every matched sample into the node as two lists per series, about 50 bytes a sample, and rolls it up in Elixir over what it read. That is what the ceilings above bound. What runs in Elixir above a pushed aggregate (`histogram_quantile`, a binary operator, `topk`) works over groups times steps, not samples.
 - **Measured** by `bench/victoriametrics.exs` on the aarch64 dev box (8 cores), all in the hot tier ([results](../bench/results/victoriametrics.md)):
   - Remote write, 10,000-sample blocks from eight writers: about 345,000 samples a second into an empty table and 363,000 with 2.4 million samples already there; p50 about 210 ms, p99 under 530 ms. The bench frames its blocks as snappy with one literal chunk, so they decode with no copying back-references: a real vmagent's zstd or compressed snappy block costs more to decode than this measures.

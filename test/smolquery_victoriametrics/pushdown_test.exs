@@ -4,7 +4,9 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
   the SQL they become, how a frame reads back, and, over the stack, that a
   pushed aggregate answers byte for byte what the Elixir evaluator answers.
   """
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
 
   alias Explorer.DataFrame
   alias Smolquery.Test.VictoriaMetricsStack

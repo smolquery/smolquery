@@ -1,5 +1,7 @@
 defmodule SmolqueryVictoriaMetrics.LabelsTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
 
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Labels
@@ -105,7 +107,7 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
           {%{"__name__" => "up", "job" => "a"}, [{@t0_ms + 1_000, 1}]},
           {%{"__name__" => "load", "zone" => "z"}, [{@t0_ms + 2_000, 0.5}]},
           {%{"__name__" => "bare"}, [{@t0_ms + 3_000, 2}]},
-          {%{"__name__" => "late", "region" => "r"}, [{@t0_ms + 3_600_000, 1}]}
+          {%{"__name__" => "late", "region" => "r"}, [{@t0_ms + 3 * 86_400_000, 1}]}
         ])
 
       %{stack: stack}

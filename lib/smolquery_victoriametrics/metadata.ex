@@ -50,9 +50,10 @@ defmodule SmolqueryVictoriaMetrics.Metadata do
 
   ## Cost
 
-  Each of the three scans every sample of the selected range the predicate
-  keeps: the cost is proportional to the range scanned, not to the answer,
-  until a series index exists (PL-70, T-569). A selector naming its metric
+  Over `metrics.samples` each of the three scans every sample of the selected
+  range the predicate keeps: the cost is proportional to the range scanned,
+  not to the answer. Over `metrics.samples_series` it is the label rows of the
+  range, about one a day for each series (`SmolqueryVictoriaMetrics.Tables`). A selector naming its metric
   with `=` prunes to that metric's segments; one without a metric, or no
   selector at all, prunes by time only.
 

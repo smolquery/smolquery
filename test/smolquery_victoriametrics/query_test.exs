@@ -5,7 +5,9 @@ defmodule SmolqueryVictoriaMetrics.QueryTest do
   query service and a real buffer.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
 
   import Plug.Conn, only: [get_resp_header: 2]
 

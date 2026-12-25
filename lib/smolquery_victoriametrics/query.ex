@@ -419,6 +419,10 @@ defmodule SmolqueryVictoriaMetrics.Query do
   def failure(:query_service_unavailable),
     do: {503, "unavailable", "the query service is not available here", 5}
 
+  def failure({:catalog_unavailable, _reason}),
+    do:
+      {503, "unavailable", "the catalog could not say which sample tables exist; retry later", 5}
+
   def failure({:job, {:hot_tier_unavailable, _reason}}), do: hot_tier_unavailable()
   def failure({:job, {:hot_tier_unavailable, _ref, _reason}}), do: hot_tier_unavailable()
 

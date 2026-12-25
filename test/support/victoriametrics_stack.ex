@@ -12,6 +12,20 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   attaching the catalog's SQLite file while the edge creates the table on
   its first write can find the file locked. Creating it on the first write
   is `SmolqueryVictoriaMetrics.WriteTest`'s.
+
+  ## Layouts
+
+  `layout` in the context or in `opts` says which tables exist and where
+  `write/2` puts samples (`SmolqueryVictoriaMetrics.Tables`):
+
+    * `:samples`, the default: `metrics.samples`, through the remote-write
+      route;
+    * `:points`: `metrics.samples_points` and `metrics.samples_series` alone,
+      as rows through the ingest service, labels first;
+    * `:split`: all three, the samples of each series in turn in the old table
+      and in the new ones, so every series with two samples is in both.
+
+  A test module takes all three with `parameterize: VictoriaMetricsStack.layouts()`.
   """
 
   import Bitwise
@@ -28,6 +42,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   alias Smolquery.Schema
   alias SmolqueryVictoriaMetrics.Router
   alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.SeriesId
   alias SmolqueryVictoriaMetrics.Write
 
   @password "victoriametrics-stack-password"
@@ -40,6 +55,23 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
             {"value", :float64, nullable: false}
           ])
 
+  @points_table {"metrics", "samples_points"}
+  @series_table {"metrics", "samples_series"}
+  @points_schema Schema.new!([
+                   {"series", :int64, nullable: false},
+                   {"ts", :timestamp, nullable: false},
+                   {"value", :float64, nullable: false}
+                 ])
+  @series_schema Schema.new!([
+                   {"until", :timestamp, nullable: false},
+                   {"series", :int64, nullable: false},
+                   {"name", :string, nullable: false},
+                   {"labels", {:map, :string, :string}}
+                 ])
+
+  @doc "The layouts as the parameters of a test module."
+  def layouts, do: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
+
   @doc """
   Starts the stack under the test's supervisor. `opts` are extra
   `SmolqueryVictoriaMetrics.Runtime` options, such as the query ceilings,
@@ -47,6 +79,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   """
   def start(context, opts \\ []) do
     {query_opts, opts} = Keyword.pop(opts, :query_opts, [])
+    {layout, opts} = Keyword.pop(opts, :layout, Map.get(context, :layout, :samples))
     unique = :erlang.unique_integer([:positive])
     dir = Path.join(context.tmp_dir, "vm_stack_#{unique}")
     lake = :"vm_stack_lake_#{unique}"
@@ -57,8 +90,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     start_supervised!({DuckLake, name: lake, metadata: metadata, data_path: data_path}, id: lake)
     catalog = DuckLake.new(engine: lake)
     :ok = Catalog.create_dataset(catalog, "metrics")
-    :ok = Catalog.create_table(catalog, @table, @schema)
-    :ok = Catalog.put_clustering(catalog, @table, ["name", "ts"])
+    Enum.each(tables(layout), &create_table(catalog, &1))
 
     buffer = :"vm_stack_buffer_#{unique}"
 
@@ -111,8 +143,33 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     Runtime.put(runtime)
     on_exit(fn -> Runtime.delete(name) end)
 
-    %{name: name, runtime: runtime, buffer: buffer, query: query, catalog: catalog}
+    %{
+      name: name,
+      runtime: runtime,
+      buffer: buffer,
+      query: query,
+      catalog: catalog,
+      layout: layout
+    }
   end
+
+  @doc "Creates one of the three tables, with the clustering the edge gives it."
+  def create_table(catalog, {ref, schema, clustering}) do
+    :ok = Catalog.create_table(catalog, ref, schema)
+    :ok = Catalog.put_clustering(catalog, ref, clustering)
+  end
+
+  @doc "The tables of a layout: each one's name, schema and clustering."
+  def tables(:samples), do: [{@table, @schema, ["name", "ts"]}]
+
+  def tables(:points) do
+    [
+      {@series_table, @series_schema, ["name", "series"]},
+      {@points_table, @points_schema, ["series", "ts"]}
+    ]
+  end
+
+  def tables(:split), do: tables(:samples) ++ tables(:points)
 
   @doc """
   The password every request to the stack's edge presents.
@@ -121,8 +178,26 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
 
   @doc """
   Writes `series`, each `{labels, samples}` with `__name__` among the
-  labels and samples as `{timestamp_ms, value}`, in one remote write.
+  labels and samples as `{timestamp_ms, value}`: in one remote write to the
+  old table, and in one insert of labels and one of samples to the new ones.
   """
+  def write(%{layout: :points} = stack, series), do: write_points(stack, series)
+
+  def write(%{layout: :split} = stack, series) do
+    {old, new} =
+      series
+      |> Enum.map(fn {labels, samples} ->
+        {even, odd} =
+          samples |> Enum.with_index() |> Enum.split_with(&(rem(elem(&1, 1), 2) == 0))
+
+        {{labels, Enum.map(even, &elem(&1, 0))}, {labels, Enum.map(odd, &elem(&1, 0))}}
+      end)
+      |> Enum.unzip()
+
+    :ok = write(%{stack | layout: :samples}, old)
+    write_points(stack, new)
+  end
+
   def write(stack, series) do
     body = Enum.map_join(series, &timeseries/1)
 
@@ -155,6 +230,15 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   labels is in hash order, not sorted, and DuckDB stores its `MAP` in that
   order.
   """
+  def write_rows(%{layout: :points} = stack, labels, samples) do
+    {name, others} = Map.pop!(labels, "__name__")
+    id = SeriesId.new(name, Map.to_list(others))
+    rows = for until <- untils(id, samples), do: described(id, name, others, until)
+
+    {:ok, _result} = IngestService.Client.insert(stack.runtime.ingest_name, @series_table, rows)
+    insert_points(stack, for({ts, value} <- samples, do: {id, ts, value}))
+  end
+
   def write_rows(stack, %{"__name__" => name} = labels, samples) do
     others = Map.delete(labels, "__name__")
     series = Write.fingerprint(name, Map.to_list(others))
@@ -167,6 +251,76 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
 
     {:ok, _result} = IngestService.Client.insert(stack.runtime.ingest_name, @table, rows)
     :ok
+  end
+
+  @doc """
+  Writes `series`, as `write/2` takes them, to the new tables: a label row for
+  each day that the samples of a series need one, then the samples.
+  """
+  def write_points(stack, series) do
+    described =
+      for {labels, [_ | _] = samples} <- series do
+        {name, others} = Map.pop!(labels, "__name__")
+        others = Map.reject(others, fn {_label, value} -> value == "" end)
+        {SeriesId.new(name, Map.to_list(others)), name, others, samples}
+      end
+
+    for {id, name, labels, samples} <- described, until <- untils(id, samples) do
+      write_label_row(stack, described(id, name, labels, until))
+    end
+
+    insert_points(
+      stack,
+      for({id, _, _, samples} <- described, {ts, v} <- samples, do: {id, ts, v})
+    )
+  end
+
+  @doc "The rows of `metrics.samples_series` that say the labels of a series until `until_ms`."
+  def described(id, name, labels, until_ms),
+    do: %{"until" => time(until_ms), "series" => id, "name" => name, "labels" => labels}
+
+  @doc "Writes one row of `metrics.samples_series`, its labels in name order."
+  def write_label_row(stack, row) do
+    labels =
+      Enum.map_intersperse(Enum.sort(row["labels"]), ?,, fn {label, value} ->
+        [JSON.encode_to_iodata!(label), ?:, JSON.encode_to_iodata!(value)]
+      end)
+
+    line =
+      IO.iodata_to_binary([
+        ~s({"until":"#{NaiveDateTime.to_iso8601(row["until"])}","series":#{row["series"]},"name":),
+        [JSON.encode_to_iodata!(row["name"]), ~s(,"labels":{), labels, "}}\n"]
+      ])
+
+    {:ok, %{errors: []}} =
+      IngestService.Client.insert_ndjson(stack.runtime.ingest_name, @series_table, line,
+        skip_invalid_rows: false,
+        row_count: 1
+      )
+
+    :ok
+  end
+
+  @doc "Writes samples, each `{series id, timestamp_ms, value}`, and no labels."
+  def insert_points(_stack, []), do: :ok
+
+  def insert_points(stack, points) do
+    rows =
+      for {id, ts, value} <- points,
+          do: %{"series" => id, "ts" => time(ts), "value" => value * 1.0}
+
+    {:ok, %{errors: []}} =
+      IngestService.Client.insert(stack.runtime.ingest_name, @points_table, rows)
+
+    :ok
+  end
+
+  defp untils(id, samples),
+    do: samples |> Enum.map(fn {ts, _value} -> SeriesId.until(id, ts) end) |> Enum.uniq()
+
+  defp time(ms) do
+    {:ok, time} = Write.timestamp(ms)
+    time
   end
 
   defp timeseries({labels, samples}) do

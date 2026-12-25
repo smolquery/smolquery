@@ -97,8 +97,8 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   `columnar` sends every write through `SmolqueryVictoriaMetrics.WriteColumns`
   (`SMOLQUERY_VICTORIAMETRICS_COLUMNAR`, `false`): packed columns into two
   tables named after `table`, `points_table/1` and `series_table/1`, instead of
-  one row with all labels per sample into `table`. Queries still read `table`
-  only. `series_cache_entries` and `series_cache_bytes` bound the cache of
+  one row with all labels per sample into `table`. Queries read every one of
+  them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_entries` and `series_cache_bytes` bound the cache of
   label sets it decodes with (`1_000_000` and 512 MiB).
 
   `catalog` is what the edge creates its table through: a `Smolquery.Catalog`

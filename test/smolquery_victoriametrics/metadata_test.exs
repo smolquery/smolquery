@@ -1,5 +1,7 @@
 defmodule SmolqueryVictoriaMetrics.MetadataTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: Smolquery.Test.VictoriaMetricsStack.layouts()
 
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Metadata
@@ -294,7 +296,7 @@ defmodule SmolqueryVictoriaMetrics.MetadataTest do
     end
 
     test "an empty range answers empty lists", %{stack: stack} do
-      empty = [{"start", "#{@t0 - 600}"}, {"end", "#{@t0 - 60}"}]
+      empty = [{"start", "#{@t0 - 259_200}"}, {"end", "#{@t0 - 172_800}"}]
 
       assert data(get(stack, "/api/v1/labels", empty)) == []
       assert data(get(stack, "/api/v1/label/job/values", empty)) == []
