@@ -59,3 +59,7 @@ deploy/overlays/kind-symmetric/tls/
 
 # snabbkaffe nemesis trace dumps from test runs.
 /snabbkaffe/
+
+# Build trees of the Rust crates and the libraries Rustler copies out of them.
+/native/*/target/
+/priv/native/

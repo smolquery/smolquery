@@ -32,6 +32,11 @@ jobs:
       - run: mix deps.get
       - name: Compile, format, lint, audit & architecture
         run: mix ci
+      - name: Rust format, lint & tests
+        run: |
+          for crate in native/*/; do
+            (cd "$crate" && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+          done
 
   tests:
     name: Tests
