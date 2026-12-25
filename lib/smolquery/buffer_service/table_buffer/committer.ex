@@ -104,7 +104,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   A tail that cannot be written is tried again every second. Its rows are on
   disk and acked, so there is no caller to refuse them to. While it waits it
   holds an encoder, so `sync/2` waits for it too: until it lands, a read of the
-  table fails rather than answer without its rows.
+  table fails rather than answer without its rows. A file that an earlier
+  attempt left under the segment's key is deleted first, since no manifest
+  entry names it and a store refuses to write a key twice.
 
   An append that fails closes the log. What it left behind may be half a
   record, and a record behind that one would never be read back. So the records
@@ -337,6 +339,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
   def handle_info({:retry, ref}, state) when is_map_key(state.encoding, ref) do
     {{commit, _started}, encoding} = Map.pop(state.encoding, ref)
+    discard_unnamed(state, commit.segment_id)
 
     {:noreply, start_encode(%{state | encoding: encoding}, commit)}
   end
@@ -533,6 +536,12 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
     {Enum.reduce(commits, state, &retry_in(&2, &1, @first_try_ms)),
      Enum.flat_map(commits, & &1.batch_ids)}
+  end
+
+  @spec discard_unnamed(%__MODULE__{}, String.t()) :: :ok | {:error, term()}
+  defp discard_unnamed(state, segment_id) do
+    with {:ok, key} <- Store.key(state.prefix, segment_id),
+         do: Store.delete(state.runtime.store, key)
   end
 
   @spec retry_in(%__MODULE__{}, commit(), pos_integer()) :: %__MODULE__{}

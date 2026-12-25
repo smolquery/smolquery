@@ -394,8 +394,11 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       {:ok, _ack} = Client.write_batch(service.name, @table, batch(1..4))
 
       assert {:error, _unavailable} = Client.hot_manifest(service.name, @table)
-      assert [_log] = logs(context)
+      assert [log] = logs(context)
 
+      left_over = Path.join([dir, "metrics/samples", Path.basename(log, ".rows") <> ".parquet"])
+      File.mkdir_p!(Path.dirname(left_over))
+      File.write!(left_over, "of an encoder that died")
       :atomics.put(refuse, 1, 0)
 
       assert Eventually.until(
