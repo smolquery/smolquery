@@ -1,0 +1,116 @@
+//! A series' labels: the raw run of label fields in a `TimeSeries` message,
+//! and the name, sorted labels and fingerprint decoded from one.
+
+use crate::protobuf::{Reader, Refused, Value};
+use sha2::{Digest, Sha256};
+
+pub const LABEL_KEY: u8 = 0x0A;
+const NAME_LABEL: &str = "__name__";
+
+pub struct Series<'a> {
+    pub id: i64,
+    pub name: &'a str,
+    pub labels: Vec<(&'a str, &'a str)>,
+}
+
+/// The length of the label fields `message` starts with. A field that runs past
+/// the end of the message is not part of the run, so the reader of what follows
+/// the run meets it and refuses it.
+#[inline]
+pub fn run_length(message: &[u8]) -> usize {
+    let mut at = 0;
+    while message.get(at) == Some(&LABEL_KEY) {
+        let mut reader = Reader::new(&message[at + 1..]);
+        let Ok(length) = reader.varint() else { break };
+        if length > reader.remaining() as u64 {
+            break;
+        }
+        at = message.len() - reader.remaining() + length as usize;
+    }
+    at
+}
+
+/// The label fields of a message whose labels are not all at its start, joined
+/// into the run they would have made.
+pub fn joined_run(message: &[u8]) -> Result<Vec<u8>, Refused> {
+    let mut run = Vec::new();
+    let mut reader = Reader::new(message);
+    loop {
+        let before = reader.remaining();
+        let Some(field) = reader.field()? else {
+            return Ok(run);
+        };
+        if let (1, Value::Bytes(_)) = (field.number, field.value) {
+            let start = message.len() - before;
+            let end = message.len() - reader.remaining();
+            run.extend_from_slice(&message[start..end]);
+        }
+    }
+}
+
+/// Decodes a run as `SmolqueryVictoriaMetrics.Write` does: labels with an empty
+/// value are dropped, then a repeated name or a missing `__name__` is refused.
+pub fn decode<'a>(run: &'a [u8], frames: &mut Vec<u8>) -> Result<Series<'a>, Refused> {
+    let mut labels = Vec::with_capacity(16);
+    let mut reader = Reader::new(run);
+    while let Some(field) = reader.field()? {
+        if let (1, Value::Bytes(message)) = (field.number, field.value) {
+            let (name, value) = label(message)?;
+            if !value.is_empty() {
+                labels.push((name, value));
+            }
+        }
+    }
+
+    labels.sort_unstable();
+    if labels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(Refused);
+    }
+
+    let name_at = labels
+        .iter()
+        .position(|(name, _)| *name == NAME_LABEL)
+        .ok_or(Refused)?;
+    let (_, name) = labels.remove(name_at);
+
+    Ok(Series {
+        id: fingerprint(name, &labels, frames),
+        name,
+        labels,
+    })
+}
+
+fn label(message: &[u8]) -> Result<(&str, &str), Refused> {
+    let (mut name, mut value) = (&[][..], &[][..]);
+    let mut reader = Reader::new(message);
+    while let Some(field) = reader.field()? {
+        match (field.number, field.value) {
+            (1, Value::Bytes(bytes)) => name = bytes,
+            (2, Value::Bytes(bytes)) => value = bytes,
+            _ => {}
+        }
+    }
+    Ok((
+        std::str::from_utf8(name).map_err(|_| Refused)?,
+        std::str::from_utf8(value).map_err(|_| Refused)?,
+    ))
+}
+
+/// `SmolqueryVictoriaMetrics.Write.fingerprint/2`.
+fn fingerprint(name: &str, sorted: &[(&str, &str)], frames: &mut Vec<u8>) -> i64 {
+    frames.clear();
+    frame(name, frames);
+    for (label, value) in sorted {
+        frame(label, frames);
+        frame(value, frames);
+    }
+    let digest = Sha256::digest(&frames);
+    let mut first = [0; 8];
+    first.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(first)
+}
+
+fn frame(text: &str, frames: &mut Vec<u8>) {
+    frames.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    frames.extend_from_slice(text.as_bytes());
+}

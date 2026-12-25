@@ -203,7 +203,7 @@ defmodule SmolqueryVictoriaMetrics.Write do
   """
   @spec lines(RemoteWrite.series(), lines()) :: {:ok, lines()} | {:error, series_error()}
   def lines(%{samples: samples} = series, lines) do
-    with {:ok, name, sorted} <- labels(series) do
+    with {:ok, name, sorted} <- name_and_labels(series) do
       fields = {name, sorted_fingerprint(name, sorted), sorted}
 
       sample_lines(samples, line_prefix(fields), first_row(lines, fields, samples))
@@ -273,7 +273,13 @@ defmodule SmolqueryVictoriaMetrics.Write do
     ])
   end
 
-  defp labels(%{name: name, labels: labels} = series) do
+  @doc """
+  The metric name of a decoded series and its other labels, sorted, without the
+  ones whose value is empty; an error when it has no name or repeats a label.
+  """
+  @spec name_and_labels(RemoteWrite.series()) ::
+          {:ok, String.t(), [{String.t(), String.t()}]} | {:error, series_error()}
+  def name_and_labels(%{name: name, labels: labels} = series) do
     all = if is_nil(name), do: labels, else: [{"__name__", name} | labels]
     sorted = all |> Enum.reject(&match?({_label, ""}, &1)) |> Enum.sort()
 
