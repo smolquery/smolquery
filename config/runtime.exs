@@ -246,6 +246,15 @@ if victoriametrics_max_decoded =
       )
 end
 
+if victoriametrics_columnar = System.get_env("SMOLQUERY_VICTORIAMETRICS_COLUMNAR") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    columnar:
+      Smolquery.RuntimeConfig.boolean!(
+        "SMOLQUERY_VICTORIAMETRICS_COLUMNAR",
+        victoriametrics_columnar
+      )
+end
+
 if metrics_port = System.get_env("SMOLQUERY_METRICS_PORT") do
   config :smolquery, Smolquery.MetricsServer,
     port: Smolquery.RuntimeConfig.port!("SMOLQUERY_METRICS_PORT", metrics_port)

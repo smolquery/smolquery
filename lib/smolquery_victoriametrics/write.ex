@@ -98,6 +98,7 @@ defmodule SmolqueryVictoriaMetrics.Write do
   alias SmolqueryVictoriaMetrics.Errors
   alias SmolqueryVictoriaMetrics.RemoteWrite
   alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.WriteColumns
 
   @remote_write_v1 "prometheus.WriteRequest"
   @remote_write_v2 "io.prometheus.write.v2.Request"
@@ -147,9 +148,7 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
     with {:ok, inflated} <- inflated_bytes(body, encoding, max),
          :ok <- Admission.resize(conn, byte_size(body) + inflated),
-         {:ok, lines, dropped} <-
-           RemoteWrite.reduce_body(body, encoding, lines(), &lines/2, max_bytes: max),
-         {:ok, written} <- write(runtime, lines, batch_id(body)) do
+         {:ok, written, dropped} <- write_samples(runtime, body, encoding) do
       samples(dropped, written)
       send_resp(conn, 204, "")
     else
@@ -163,6 +162,21 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
       {:error, reason} ->
         answer(conn, reason, runtime)
+    end
+  end
+
+  @spec write_samples(Runtime.t(), binary(), RemoteWrite.encoding()) ::
+          {:ok, non_neg_integer(), RemoteWrite.dropped()} | {:error, term()}
+  defp write_samples(%Runtime{columnar: true} = runtime, body, encoding),
+    do: WriteColumns.write(runtime, body, encoding, batch_id(body))
+
+  defp write_samples(runtime, body, encoding) do
+    max = runtime.max_decoded_bytes
+
+    with {:ok, lines, dropped} <-
+           RemoteWrite.reduce_body(body, encoding, lines(), &lines/2, max_bytes: max),
+         {:ok, written} <- write(runtime, lines, batch_id(body)) do
+      {:ok, written, dropped}
     end
   end
 
@@ -516,6 +530,13 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
   defp describe({:catalog_unavailable, _reason}, _runtime),
     do: unavailable("the catalog could not confirm the table's columns; retry", 1)
+
+  defp describe(:columns_unsupported, _runtime),
+    do:
+      unavailable(
+        "the owning buffer node runs a release that takes no packed columns; finish the rollout",
+        5
+      )
 
   defp describe(:whole_request_unsupported, _runtime),
     do:
