@@ -86,10 +86,10 @@ defmodule Smolquery.Segments.Store.Local do
     target = location(config, key)
     staged = staging_path(config, key)
 
-    with :ok <- File.mkdir_p(Path.dirname(target)),
-         :ok <- File.mkdir_p(Path.dirname(staged)),
+    with :ok <- ensure_directory(Path.dirname(target)),
+         :ok <- ensure_directory(Path.dirname(staged)),
          {:ok, meta} <- encode(staged, encoder),
-         {:ok, %File.Stat{size: size}} <- File.stat(staged),
+         {:ok, %File.Stat{size: size}} <- raw_stat(staged),
          :ok <- sync(staged, config.fsync),
          {:ok, committed_size} <- commit(staged, target, size) do
       {:ok, %{location: target, byte_size: committed_size, meta: meta}}
@@ -141,10 +141,24 @@ defmodule Smolquery.Segments.Store.Local do
     {:ok, Enum.map(swept, &Path.basename/1)}
   end
 
+  @spec ensure_directory(Path.t()) :: :ok | {:error, File.posix()}
+  defp ensure_directory(directory) do
+    case raw_stat(directory) do
+      {:ok, %File.Stat{type: :directory}} -> :ok
+      _other -> File.mkdir_p(directory)
+    end
+  end
+
+  @spec raw_stat(Path.t()) :: {:ok, File.Stat.t()} | {:error, File.posix()}
+  defp raw_stat(path) do
+    with {:ok, info} <- :file.read_file_info(path, [:raw]),
+         do: {:ok, File.Stat.from_record(info)}
+  end
+
   defp commit(staged, target, size) do
     case :file.make_link(staged, target) do
       :ok ->
-        File.rm(staged)
+        :file.delete(staged, [:raw])
         {:ok, size}
 
       {:error, :eexist} ->
