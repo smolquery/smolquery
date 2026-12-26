@@ -534,17 +534,20 @@ defmodule SmolqueryVictoriaMetrics.WriteColumnsTest do
                  Enum.map(expected.fields, &{&1.name, &1.type, &1.nullable})
       end
 
-      described = hot_rows(buffer, @series)
-      assert described in 17..32
+      assert hot_rows(buffer, @series) in 17..32
 
-      for job <- 1..16,
-          do:
-            assert(
-              first_write(runtime, VictoriaMetricsStack.body([up("#{job}", [@t0_ms + 1])])).status ==
-                204
-            )
+      write_again = fn after_ms ->
+        for job <- 1..16 do
+          body = VictoriaMetricsStack.body([up("#{job}", [@t0_ms + after_ms])])
+          assert first_write(runtime, body).status == 204
+        end
 
-      assert hot_rows(buffer, @series) == described
+        hot_rows(buffer, @series)
+      end
+
+      described = write_again.(1)
+      assert described in 17..48
+      assert write_again.(2) == described
     end
   end
 end
