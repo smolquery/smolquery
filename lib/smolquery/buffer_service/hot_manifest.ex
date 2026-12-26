@@ -520,7 +520,9 @@ defmodule Smolquery.BufferService.HotManifest do
   kept, and a repeat that arrives meanwhile must still find the first one. So
   the walk ends at an entry that holds such an id.
 
-  For the `TableBuffer` of the table. It appends nothing to the log: recovery
+  For the `TableBuffer` of the table, and for no other process: the entry is
+  written back as it was read, and only that process seals and claims entries,
+  so nothing can be sealed in between. It appends nothing to the log: recovery
   compares the age of what it reads with the same limit, and `compact/2` writes
   the entries as they are held. The committer can drop an entry at the same time,
   so the ids are taken out of the entry in place, which does nothing to an entry
