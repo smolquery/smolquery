@@ -15,6 +15,7 @@ defmodule Smolquery.BufferService.NdjsonPassthroughTest do
   alias Smolquery.BufferService.Client
   alias Smolquery.BufferService.HotManifest
   alias Smolquery.BufferService.Runtime
+  alias Smolquery.Engine
   alias Smolquery.Schema
 
   @moduletag :tmp_dir
@@ -325,6 +326,51 @@ defmodule Smolquery.BufferService.NdjsonPassthroughTest do
     assert [entry] = HotManifest.entries(runtime.manifest, @table)
     assert entry.row_count == 4
     assert entry.stats["id"].null_count == 0
+  end
+
+  test "a row beside a refused one is stored with the values it has alone", %{tmp_dir: dir} do
+    engine = :"engine_#{:erlang.unique_integer([:positive])}"
+    start_supervised!({Engine, name: engine, extensions: []}, id: engine)
+
+    schema =
+      Schema.new!([
+        {"id", :int64, nullable: false},
+        {"amount", {:numeric, 38, 9}},
+        {"at", :timestamp},
+        {"precise", :timestamp_ns},
+        {"detail", :variant}
+      ])
+
+    good =
+      ~s({"id":1,"amount":12345678901234567890.123456789,"at":"2026-01-01T00:00:00+02:00",) <>
+        ~s("precise":"2026-01-01T00:00:00.123456789+02:00","detail":{"z":1,"a":1.50,"m":[1e2]}})
+
+    stored = fn name, body, rows ->
+      buffer = :"buffer_#{name}_#{:erlang.unique_integer([:positive])}"
+      opts = [name: buffer, dir: Path.join(dir, name), write_pool_size: 1]
+      start_supervised!({BufferService.Supervisor, opts}, id: buffer)
+      on_exit(fn -> Runtime.delete(buffer) end)
+
+      batch = %{schema: schema, ndjson: body, row_count: rows, byte_size: byte_size(body)}
+      reply = Client.write_batch(buffer, @table, batch)
+      [file] = Path.wildcard(Path.join([dir, name, "**", "*.parquet"]))
+
+      {:ok, %{rows: [[text]]}} =
+        Engine.query(engine, "SELECT to_json(row)::VARCHAR FROM read_parquet($1) AS row", [file])
+
+      {reply, text}
+    end
+
+    {alone, values} = stored.("alone", good <> "\n", 1)
+    {beside, values_beside} = stored.("beside", good <> "\n" <> ~s({"amount":1}\n), 2)
+
+    assert {:ok, %{row_count: 1}} = alone
+
+    assert {:ok, %{row_count: 1}, [%{index: 1, errors: [%{message: message}]}]} = beside
+    assert message == "column id must not be null"
+
+    assert values =~ "12345678901234567890.123456789"
+    assert values_beside == values
   end
 
   test "a whole-request batch the flush refuses writes none of its rows and spends no batch id, and its neighbor lands (T-474)",

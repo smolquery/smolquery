@@ -133,6 +133,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   alias Smolquery.BufferService.Replicator
   alias Smolquery.BufferService.Runtime
   alias Smolquery.BufferService.TableBuffer.CommitLog
+  alias Smolquery.Schema
   alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Id
   alias Smolquery.Segments.Segment
@@ -710,7 +711,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   # together, and a bad one is decoded through the per-row validator so its caller
   # gets the same `insertErrors` the JSON route would have given it. Rows that are
   # valid inside a bad body are re-spooled and committed too — rejecting a whole
-  # request for one row is what this path is fixing.
+  # request for one row is what this path is fixing. They are re-spooled as the
+  # lines that arrived, not as the validator read them, so a row is stored with
+  # the same values as if it had been sent alone.
   defp salvage(runtime, prefix, commit, id, engine, paths) do
     problems =
       paths
@@ -779,20 +782,11 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   end
 
   defp recover(runtime, commit, id, engine, {path, index}) do
-    {valid, errors} =
-      path
-      |> File.read!()
-      |> String.split("\n", trim: true)
-      |> Enum.map(fn line ->
-        case JSON.decode(line) do
-          {:ok, row} -> row
-          {:error, _reason} -> line
-        end
-      end)
-      |> then(&validate_rows(runtime, commit.schema, &1))
+    lines = path |> File.read!() |> String.split("\n", trim: true)
+    errors = refused_by_validator(runtime, commit.schema, lines)
 
     probe = Path.join(runtime.spool_dir, "#{id}-#{index}-probe.ndjson")
-    bisected = refused_by_duckdb(engine, commit.schema, probe, indexed_valid(valid, errors))
+    bisected = refused_by_duckdb(engine, commit.schema, probe, accepted(lines, errors))
     discard(probe)
 
     with {:ok, kept, refused} <- bisected do
@@ -824,7 +818,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   defp refused_by_duckdb(_engine, _schema, _probe, []), do: {:ok, [], []}
 
   defp refused_by_duckdb(engine, schema, probe, indexed) do
-    File.write!(probe, ndjson_iodata(Enum.map(indexed, &elem(&1, 1))), [:raw])
+    write_lines!(probe, Enum.map(indexed, &elem(&1, 1)))
 
     case {Writer.ndjson_problem(engine, probe, schema), indexed} do
       {:ok, _rows} ->
@@ -847,12 +841,27 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     end
   end
 
-  defp indexed_valid(valid, errors) do
-    rejected = MapSet.new(errors, & &1.index)
+  @spec refused_by_validator(Runtime.t(), Schema.t(), [String.t()]) :: [map()]
+  defp refused_by_validator(runtime, schema, lines) do
+    rows =
+      Enum.map(lines, fn line ->
+        case JSON.decode(line) do
+          {:ok, row} -> row
+          {:error, _reason} -> line
+        end
+      end)
 
-    0..(length(valid) + length(errors) - 1)//1
-    |> Enum.reject(&MapSet.member?(rejected, &1))
-    |> Enum.zip(valid)
+    {_coerced, errors} = validate_rows(runtime, schema, rows)
+    errors
+  end
+
+  @spec accepted([String.t()], [map()]) :: [{non_neg_integer(), String.t()}]
+  defp accepted(lines, errors) do
+    refused = MapSet.new(errors, & &1.index)
+
+    for {line, index} <- Enum.with_index(lines),
+        not MapSet.member?(refused, index),
+        do: {index, line}
   end
 
   # No validator configured means no way to attribute rows to a caller, so the
@@ -869,13 +878,16 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
   defp respool(_runtime, _id, _index, []), do: []
 
-  defp respool(runtime, id, index, rows) do
+  defp respool(runtime, id, index, lines) do
     path = Path.join(runtime.spool_dir, "#{id}-#{index}-valid.ndjson")
-
-    File.write!(path, ndjson_iodata(rows), [:raw])
+    write_lines!(path, lines)
 
     [path]
   end
+
+  @spec write_lines!(Path.t(), [String.t()]) :: :ok
+  defp write_lines!(path, lines),
+    do: File.write!(path, Enum.map(lines, &[&1, "\n"]), [:raw])
 
   defp ndjson_iodata(rows), do: Enum.map(rows, &[JSON.encode_to_iodata!(&1), "\n"])
 
