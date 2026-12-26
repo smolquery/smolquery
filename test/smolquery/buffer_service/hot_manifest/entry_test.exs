@@ -213,6 +213,12 @@ defmodule Smolquery.BufferService.HotManifest.EntryTest do
       assert entry |> Entry.packed() |> Entry.unpacked() == entry
     end
 
+    test "go away without the rest of the entry", %{entry: entry} do
+      forgotten = Entry.without_batch_ids(entry)
+
+      assert Entry.unpacked(forgotten) == %{entry | batch_ids: []}
+    end
+
     test "a record from before batch ids existed restores empty" do
       record = %{
         "op" => "add",

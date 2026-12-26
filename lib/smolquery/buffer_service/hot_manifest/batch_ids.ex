@@ -35,7 +35,7 @@ defmodule Smolquery.BufferService.HotManifest.BatchIds do
 
   defstruct packed: @empty
 
-  @opaque t :: %__MODULE__{packed: binary()}
+  @type t :: %__MODULE__{packed: binary()}
 
   @typedoc "What a node finds an id by."
   @type key :: non_neg_integer()

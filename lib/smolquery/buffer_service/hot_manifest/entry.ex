@@ -92,6 +92,12 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
   def unpacked(%__MODULE__{} = entry), do: %{entry | batch_ids: BatchIds.to_list(entry.batch_ids)}
 
   @doc """
+  The entry without its batch ids, once they are older than a node keeps them.
+  """
+  @spec without_batch_ids(t()) :: t()
+  def without_batch_ids(%__MODULE__{} = entry), do: %{entry | batch_ids: %BatchIds{}}
+
+  @doc """
   The entry describing a freshly written segment, added at `added_at`.
 
   `batch_ids` are the idempotency keys of the client batches this segment's

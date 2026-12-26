@@ -169,6 +169,26 @@ defmodule Smolquery.BufferService.Replicator.SegmentShippingTest do
     assert healed.batch_ids == ["b-5"]
   end
 
+  test "a follower with batch_id_keep_ms forgets the ids of a shipped entry by its age",
+       context do
+    follower = start_instance(context, batch_id_keep_ms: 500, maintenance_interval_ms: 20)
+
+    owner =
+      start_instance(context,
+        replicator:
+          {SegmentShipping,
+           replication_factor: 2,
+           targets: fn _name, _ref -> {:ok, [{Transport.Local, node(), follower}]} end}
+      )
+
+    {:ok, ack} = Client.write_batch(owner, @table, batch([%{"id" => 1}], "b-6"))
+    {:ok, %{manifest: manifest}} = Runtime.fetch(follower)
+
+    assert HotManifest.batch_ack(manifest, @table, "b-6") == {:ok, ack}
+    assert Eventually.until(fn -> HotManifest.batch_ack(manifest, @table, "b-6") == :error end)
+    assert [%{row_count: 1}] = entries(follower)
+  end
+
   test "claims and retires replicate, keeping the follower's manifest in step", context do
     {owner, follower} = start_pair(context)
 

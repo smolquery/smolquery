@@ -345,6 +345,21 @@ defmodule Smolquery.BufferService.RuntimeTest do
       refute log =~ "is not above"
     end
 
+    test "keeps batch ids as long as their entries unless a time is set", %{tmp_dir: dir} do
+      keep = fn opts ->
+        Runtime.new([name: unique_name(), dir: dir] ++ opts).manifest.batch_id_keep_ms
+      end
+
+      assert keep.([]) == nil
+      assert keep.(batch_id_keep_ms: 15_000) == 15_000
+
+      for refused <- [0, -1, "15000"] do
+        assert_raise ArgumentError, ~r/batch_id_keep_ms/, fn ->
+          keep.(batch_id_keep_ms: refused)
+        end
+      end
+    end
+
     test "refuses SegmentShipping below a factor of 2, in either shape", %{tmp_dir: dir} do
       assert_raise ArgumentError, ~r/replication factor of at least 2/, fn ->
         Runtime.new(

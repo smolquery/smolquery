@@ -170,6 +170,21 @@ defmodule Smolquery.RuntimeConfigTest do
     )
   end
 
+  test "SMOLQUERY_BATCH_ID_KEEP_MS limits how long the buffer remembers a batch id" do
+    read = fn ->
+      "config/runtime.exs"
+      |> Config.Reader.read!(env: :prod, target: :host)
+      |> get_in([:smolquery, Smolquery.BufferService, :batch_id_keep_ms])
+    end
+
+    assert read.() == nil
+    with_env(%{"SMOLQUERY_BATCH_ID_KEEP_MS" => "15000"}, fn -> assert read.() == 15_000 end)
+
+    with_env(%{"SMOLQUERY_BATCH_ID_KEEP_MS" => "0"}, fn ->
+      assert_raise ArgumentError, ~r/SMOLQUERY_BATCH_ID_KEEP_MS/, read
+    end)
+  end
+
   test "SMOLQUERY_JOB_MEMORY_LIMIT sizes each query job engine (T-631)" do
     read = fn ->
       "config/runtime.exs"

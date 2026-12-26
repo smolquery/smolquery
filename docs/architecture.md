@@ -465,7 +465,9 @@ What that ack means:
   commit they belong to, so the dedup index survives a restart. A retry of a
   committed batch gets the original ack before it is even admitted. An id
   lives as long as its entry, through seal and grace, and takes about 150 bytes
-  of the node's memory for that time. That span covers any retry loop. The `insertId` field of the API (application programming
+  of the node's memory for that time. That span covers any retry loop.
+  `batch_id_keep_ms` makes it shorter, and a batch that is repeated after that
+  time lands twice. The `insertId` field of the API (application programming
   interface) supplies the id.
 
 ### Inter-node transport

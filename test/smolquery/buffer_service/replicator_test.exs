@@ -44,6 +44,33 @@ defmodule Smolquery.BufferService.ReplicatorTest do
     def redundancy(_config), do: 0
   end
 
+  defmodule Held do
+    @moduledoc """
+    Holds each commit until the test lets it go, like a follower that is slow to
+    answer.
+    """
+
+    @behaviour Smolquery.BufferService.Replicator
+
+    @impl Smolquery.BufferService.Replicator
+    def new(opts), do: Map.new(opts)
+
+    @impl Smolquery.BufferService.Replicator
+    def commit(%{sink: sink}, _commit) do
+      send(sink, {:held, self()})
+
+      receive do
+        :go -> :ok
+      end
+    end
+
+    @impl Smolquery.BufferService.Replicator
+    def append(_config, _mutation), do: :ok
+
+    @impl Smolquery.BufferService.Replicator
+    def redundancy(_config), do: 0
+  end
+
   defp start_buffer_service(context, opts) do
     opts =
       Keyword.merge(
@@ -110,5 +137,28 @@ defmodule Smolquery.BufferService.ReplicatorTest do
 
     assert_receive {:replicated, retried}
     assert retried.entry.id != refused.entry.id
+  end
+
+  test "a batch repeated while the first is still replicated lands once, however short its id is kept",
+       context do
+    name =
+      start_buffer_service(context,
+        replicator: {Held, sink: self()},
+        batch_id_keep_ms: 50,
+        maintenance_interval_ms: 10
+      )
+
+    write = fn -> Client.write_batch(name, @table, batch([%{"id" => 1}], "slow")) end
+
+    first = Task.async(write)
+    assert_receive {:held, committer}, 1_000
+    Process.sleep(200)
+    second = Task.async(write)
+    Process.sleep(50)
+    send(committer, :go)
+
+    assert {:ok, ack} = Task.await(first)
+    assert Task.await(second) == {:ok, ack}
+    refute_received {:held, _committer}
   end
 end

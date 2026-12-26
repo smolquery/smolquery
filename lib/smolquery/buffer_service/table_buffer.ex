@@ -865,8 +865,17 @@ defmodule Smolquery.BufferService.TableBuffer do
   defp run_maintenance(state) do
     state
     |> reap()
+    |> expire_batches()
     |> compact_log()
     |> signal_when_ready()
+  end
+
+  @spec expire_batches(%__MODULE__{}) :: %__MODULE__{}
+  defp expire_batches(state) do
+    :ok =
+      HotManifest.expire_batches(state.runtime.manifest, state.table_ref, state.in_flight_ids)
+
+    state
   end
 
   defp compact_log(state) do

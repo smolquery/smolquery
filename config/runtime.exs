@@ -452,6 +452,11 @@ if ms = System.get_env("SMOLQUERY_SEAL_RETRY_MS") do
     seal_retry_ms: Smolquery.RuntimeConfig.positive_integer!("SMOLQUERY_SEAL_RETRY_MS", ms)
 end
 
+if ms = System.get_env("SMOLQUERY_BATCH_ID_KEEP_MS") do
+  config :smolquery, Smolquery.BufferService,
+    batch_id_keep_ms: Smolquery.RuntimeConfig.positive_integer!("SMOLQUERY_BATCH_ID_KEEP_MS", ms)
+end
+
 if factor = System.get_env("SMOLQUERY_CLAIM_VALVE_FACTOR") do
   config :smolquery, Smolquery.BufferService,
     claim_valve_factor:
