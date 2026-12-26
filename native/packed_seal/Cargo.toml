@@ -1,0 +1,24 @@
+[package]
+name = "packed_seal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[lib]
+name = "packed_seal"
+crate-type = ["cdylib"]
+
+[dependencies]
+bytes = "1"
+libc = "0.2"
+parquet = { version = "57", default-features = false, features = ["flate2-rust_backened", "snap", "zstd"] }
+rustler = "0.38"
+zstd = { version = "0.13", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "unwind"
+
+[workspace]

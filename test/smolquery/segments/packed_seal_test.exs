@@ -1,0 +1,253 @@
+defmodule Smolquery.Segments.PackedSealTest do
+  @moduledoc """
+  A file from `Smolquery.Segments.PackedSeal` holds the rows, the order, the
+  schema and the bounds that DuckDB's sorted `COPY` of the same inputs holds.
+
+  One bound differs in its bits and not in its value: a lowest value of zero is
+  `-0.0` in this file, as the Parquet format asks, and `0.0` in DuckDB's.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias Smolquery.Engine
+  alias Smolquery.Segments.PackedSeal
+  alias Smolquery.Segments.ParquetFile
+
+  @moduletag :tmp_dir
+  @engine __MODULE__.Engine
+  @names ["series", "ts", "value"]
+  @columns [{"series", :int64, 1}, {"ts", :timestamp, 2}, {"value", :float64, 3}]
+  @options %{compression: :zstd, row_group_rows: 1_048_576, page_bytes: nil}
+  @greatest 0x7FEFFFFFFFFFFFFF
+  @infinity 0x7FF0000000000000
+  @minus_infinity 0xFFF0000000000000
+  @minus_zero 0x8000000000000000
+  @nan 0x7FF8000000000000
+  @nan_with_payload 0x7FF00000DEADBEEF
+
+  setup do
+    start_supervised!({Engine, name: @engine, extensions: []})
+    :ok
+  end
+
+  for {label, segments} <- [
+        {"no rows", [[]]},
+        {"one row", [[{-5, 1, 0x3FF0000000000000}]]},
+        {"an empty segment between others", [[{2, 1, 0}], [], [{1, 1, 0}]]},
+        {"the ends of each type",
+         [
+           [{-9_223_372_036_854_775_808, -1, @greatest}, {0, 0, @minus_zero}],
+           [{9_223_372_036_854_775_807, 0, @minus_zero}, {0, -5, 0}]
+         ]},
+        {"equal times", [[{1, 7, 1}, {1, 7, 2}, {1, 8, 3}], [{1, 7, 1}, {1, 7, 4}]]},
+        {"segments out of order", [[{3, 1, 1}, {1, 9, 2}, {1, 3, 3}], [{2, 2, 4}, {1, 5, 5}]]}
+      ],
+      compression <- [:zstd, :snappy, :gzip, :uncompressed] do
+    test "#{label}, #{compression}", %{tmp_dir: dir} do
+      segments = write_segments(unquote(Macro.escape(segments)), dir)
+      options = %{@options | compression: unquote(compression)}
+
+      assert_as_duckdb(segments, seal!(segments, dir, options), dir)
+    end
+  end
+
+  test "more runs than one and more row groups than one", %{tmp_dir: dir} do
+    segments =
+      for segment <- 0..8 do
+        for row <- 0..99_999, do: {rem(row * 7, 1_000), segment * 100_000 + div(row, 1_000), row}
+      end
+
+    segments = write_segments(segments, dir)
+    sealed = seal!(segments, dir, %{@options | row_group_rows: 400_000})
+
+    assert group_rows(sealed) == [400_000, 400_000, 100_000]
+    assert_as_duckdb(segments, sealed, dir)
+  end
+
+  test "keeps every bit of a NaN and an infinity, and gives them no bounds that hide them",
+       %{tmp_dir: dir} do
+    values = [@nan, @nan_with_payload, @infinity, @minus_infinity, @minus_zero, 0]
+    rows = for {bits, row} <- Enum.with_index(values), do: {1, row, bits}
+    sealed = seal!(write_segments([rows], dir), dir, %{@options | compression: :uncompressed})
+
+    in_order = for bits <- values, into: <<>>, do: <<bits::little-64>>
+    assert :binary.match(File.read!(sealed), in_order) != :nomatch
+
+    for condition <- ["isnan(value)", "value = 'nan'::DOUBLE", "value > 1e300"] do
+      sql = "SELECT count(*) FROM read_parquet($1) WHERE #{condition}"
+      expected = if condition == "value > 1e300", do: 3, else: 2
+      assert {condition, Engine.query!(@engine, sql, [sealed]).rows} == {condition, [[expected]]}
+    end
+  end
+
+  test "reads what DuckDB wrote, by the name the file gives a column", %{tmp_dir: dir} do
+    for {codec, index} <- Enum.with_index(["ZSTD", "SNAPPY", "GZIP", "UNCOMPRESSED"]) do
+      path = Path.join(dir, "duckdb_#{index}.parquet")
+
+      Engine.query!(
+        @engine,
+        "COPY (SELECT 'x' AS extra, (random() * 50)::BIGINT AS id, " <>
+          "'2026-01-01'::TIMESTAMP + to_microseconds(i) AS ts, i / 3 AS value " <>
+          "FROM range(150000) t(i)) TO '#{path}' (FORMAT PARQUET, COMPRESSION #{codec})",
+        []
+      )
+
+      sealed = seal!([path], dir, @options, ["id", "ts", "value"])
+      assert difference("SELECT id AS series, ts, value FROM read_parquet($1)", path, sealed) == 0
+      assert out_of_order(sealed) == 0
+    end
+  end
+
+  test "a null, a missing column, another type and a broken file are errors that end the seal",
+       %{tmp_dir: dir} do
+    for {select, message} <- [
+          {"NULL::BIGINT AS series, now()::TIMESTAMP AS ts, 1.5::DOUBLE AS value",
+           "column series holds 0 values in 1 rows"},
+          {"1::BIGINT AS series, 1.5::DOUBLE AS value", "no column ts in the segment"},
+          {"1::BIGINT AS series, now()::TIMESTAMP AS ts, 1 AS value",
+           "column value has another type in the segment"}
+        ] do
+      path = Path.join(dir, "refused.parquet")
+      Engine.query!(@engine, "COPY (SELECT #{select}) TO '#{path}' (FORMAT PARQUET)", [])
+      {:ok, inputs} = open(dir)
+
+      assert {:error, error} = PackedSeal.add(inputs, File.read!(path), @names)
+      assert error =~ message
+      assert PackedSeal.add(inputs, File.read!(path), @names) == {:error, "this seal has ended"}
+    end
+
+    [whole] = write_segments([[{1, 1, 1}]], dir)
+    {:ok, inputs} = open(dir)
+
+    assert {:error, _message} =
+             PackedSeal.add(inputs, binary_part(File.read!(whole), 0, 60), @names)
+  end
+
+  test "leaves no scratch file, and takes one away that a kill left", %{tmp_dir: dir} do
+    File.write!(scratch(dir), "")
+    {:ok, _inputs} = open(dir)
+
+    refute File.exists?(scratch(dir))
+  end
+
+  test "keys that are not columns are refused", %{tmp_dir: dir} do
+    assert {:error, _message} = PackedSeal.open(@columns, [], scratch(dir))
+    assert {:error, _message} = PackedSeal.open(@columns, [3], scratch(dir))
+  end
+
+  defp scratch(dir), do: Path.join(dir, "scratch")
+  defp open(dir), do: PackedSeal.open(@columns, [0, 1], scratch(dir))
+
+  defp seal!(paths, dir, options, names \\ @names) do
+    sealed = Path.join(dir, "sealed.parquet")
+    {:ok, inputs} = open(dir)
+
+    Enum.each(paths, fn path ->
+      {:ok, _rows} = PackedSeal.add(inputs, File.read!(path), names)
+    end)
+
+    {:ok, output} = PackedSeal.create(inputs, sealed, options)
+    write_all(output)
+    sealed
+  end
+
+  defp write_all(output) do
+    case PackedSeal.write_row_group(output) do
+      {:ok, :more} -> write_all(output)
+      {:ok, :done} -> :ok
+    end
+  end
+
+  defp write_segments(segments, dir) do
+    for {rows, index} <- Enum.with_index(segments) do
+      path = Path.join(dir, "segment_#{index}.parquet")
+      File.write!(path, segment(rows))
+      path
+    end
+  end
+
+  defp segment(rows) do
+    elements = [
+      %{name: "series", type: :int64, converted: :int_64, field_id: 1},
+      %{name: "ts", type: :int64, converted: :timestamp_micros, field_id: 2},
+      %{name: "value", type: :double, converted: nil, field_id: 3}
+    ]
+
+    pages =
+      for {%{name: name, type: type}, index} <- Enum.with_index(elements) do
+        values = for row <- rows, do: <<elem(row, index)::little-64>>
+        {min, max} = Enum.min_max_by(values, &number(type, &1), fn -> {<<>>, <<>>} end)
+        %{name: name, type: type, page: Enum.join(values), min: min, max: max}
+      end
+
+    groups = if rows == [], do: [], else: [{length(rows), pages}]
+    ParquetFile.encode(elements, groups, {:zstd, 1})
+  end
+
+  defp number(:int64, <<integer::signed-little-64>>), do: integer
+  defp number(:double, <<float::float-little-64>>), do: float
+  defp number(:double, _not_finite), do: 0.0
+
+  defp assert_as_duckdb(paths, sealed, dir) do
+    reference = Path.join(dir, "reference.parquet")
+    list = Enum.map_join(paths, ", ", &"'#{&1}'")
+
+    Engine.query!(
+      @engine,
+      "COPY (SELECT * FROM read_parquet([#{list}]) ORDER BY series NULLS LAST, ts NULLS LAST) " <>
+        "TO '#{reference}' (FORMAT PARQUET, COMPRESSION ZSTD, " <>
+        "FIELD_IDS {'series': 1, 'ts': 2, 'value': 3})",
+      []
+    )
+
+    all = "SELECT * FROM read_parquet($1)"
+    assert difference(all, reference, sealed) == 0
+    assert difference(all, sealed, reference) == 0
+    assert out_of_order(sealed) == 0
+    assert described(sealed) == described(reference)
+    assert bounds(sealed) == bounds(reference)
+  end
+
+  defp difference(select, path, other) do
+    sql =
+      "SELECT count(*) FROM (SELECT * REPLACE (printf('%a', value) AS value) FROM (#{select}) " <>
+        "EXCEPT ALL SELECT * REPLACE (printf('%a', value) AS value) FROM read_parquet($2))"
+
+    [[count]] = Engine.query!(@engine, sql, [path, other]).rows
+    count
+  end
+
+  defp out_of_order(path) do
+    sql = """
+    SELECT count(*) FROM (
+      SELECT file_row_number > 0 AND (series, ts) < (lag(series) OVER rows, lag(ts) OVER rows) AS before
+      FROM read_parquet($1, file_row_number := true) WINDOW rows AS (ORDER BY file_row_number)
+    ) WHERE before
+    """
+
+    [[count]] = Engine.query!(@engine, sql, [path]).rows
+    count
+  end
+
+  defp described(path) do
+    sql = "SELECT name, type, converted_type, field_id, duckdb_type FROM parquet_schema($1)"
+    Engine.query!(@engine, sql, [path]).rows
+  end
+
+  defp bounds(path) do
+    sql =
+      "SELECT path_in_schema, min(stats_min_value::VARCHAR), max(stats_max_value::VARCHAR), " <>
+        "sum(stats_null_count) FROM parquet_metadata($1) GROUP BY 1 ORDER BY 1"
+
+    for [column, min, max, nulls] <- Engine.query!(@engine, sql, [path]).rows,
+        do: [column, zero(min), zero(max), nulls]
+  end
+
+  defp zero("-0.0"), do: "0.0"
+  defp zero(bound), do: bound
+
+  defp group_rows(path) do
+    sql = "SELECT DISTINCT row_group_id, row_group_num_rows FROM parquet_metadata($1) ORDER BY 1"
+    Enum.map(Engine.query!(@engine, sql, [path]).rows, fn [_group, rows] -> rows end)
+  end
+end
