@@ -15,7 +15,8 @@ defmodule Smolquery.BufferService.TableBuffer do
   `Smolquery.BufferService.Replicator` reports the commit durable to its own
   standard — one replication round per flush, amortized exactly the way the
   fsync is. Nothing here can reply early, because the reply is not in the code
-  path that accepts the batch.
+  path that accepts the batch. Packed columns are durable sooner, in a log on the
+  disk of this node, and are answered then (see below).
 
   A flush that fails answers every waiting caller with the error and discards the
   rows. That is the honest outcome: those rows were never acked, so the client is
@@ -88,13 +89,13 @@ defmodule Smolquery.BufferService.TableBuffer do
   callers of a busy table split into two groups that take turns, and each pays
   for the fsync of the other. The rows reach a micro-segment later, many
   commits at a time, and `{:landed, batch_ids}` from the committer says when.
-  Until then their batch ids count as in flight, so a batch sent again is still
-  known.
+  Until then this process keeps the acks of their batches, so a batch sent again
+  is answered at once, also while no segment can be written.
 
   The meter of `Smolquery.BufferService.Load` tells readers of the manifest to
-  wait for logged rows. From the moment it is published until recovery is over
-  it counts one row that `init/1` takes back, because until then the manifest
-  may lack rows that a predecessor left in the log.
+  wait for logged rows, and they wait in the committer, so it is published once
+  that runs. Until recovery is over it counts one row that `init/1` takes back,
+  because the manifest may lack rows that a predecessor left in the log.
 
   The read of the catalog's schema version is most of what such a commit would
   cost. So for packed columns that go to the log one answer counts for a
@@ -262,6 +263,7 @@ defmodule Smolquery.BufferService.TableBuffer do
     in_flight_inserts: 0,
     expected_inserts: 0,
     in_flight_ids: MapSet.new(),
+    logged_acks: %{},
     release_failures: 0,
     claim_backoff: nil,
     verified: nil
@@ -476,7 +478,8 @@ defmodule Smolquery.BufferService.TableBuffer do
   Flushes the accumulator now, without waiting for the interval.
 
   Returns what the commit returned: a caller draining before shutdown must know
-  whether the tail actually became durable.
+  whether the tail actually became durable. For packed columns that is the commit
+  log, and the manifest may not hold the rows yet.
   """
   @spec flush(GenServer.server(), timeout()) :: :ok | {:error, term()}
   def flush(buffer, timeout \\ 5_000), do: GenServer.call(buffer, :flush, timeout)
@@ -550,12 +553,14 @@ defmodule Smolquery.BufferService.TableBuffer do
   @impl GenServer
   def init({runtime, table_ref}) do
     Process.flag(:trap_exit, true)
-    load = publish_load(runtime, table_ref)
+    load = Load.new()
+    :ok = Load.logged(load, 1)
 
     with {:ok, prefix} <- Store.prefix(table_ref),
          {:ok, committer} <- start_committer(runtime, table_ref, prefix, load),
+         :ok <- publish_load(runtime, table_ref, load),
          {:ok, _report} <- recover(runtime, table_ref),
-         {:ok, logged_ids} <- Committer.open(committer) do
+         {:ok, logged_acks} <- Committer.open(committer) do
       :ok = Load.landed(load, 1)
       _subscribed = subscribe_schema()
 
@@ -566,7 +571,7 @@ defmodule Smolquery.BufferService.TableBuffer do
         committer: committer,
         load: load,
         logs?: CommitLog.usable?(runtime),
-        in_flight_ids: MapSet.new(logged_ids)
+        logged_acks: logged_acks
       }
 
       {:ok, schedule_maintenance(state)}
@@ -607,12 +612,11 @@ defmodule Smolquery.BufferService.TableBuffer do
     end
   end
 
-  defp publish_load(runtime, table_ref) do
-    load = Load.new()
-    :ok = Load.logged(load, 1)
+  @spec publish_load(Runtime.t(), Store.table_ref(), Load.t()) :: :ok
+  defp publish_load(runtime, table_ref, load) do
     Registry.update_value(Runtime.registry(runtime.name), table_ref, fn _value -> load end)
 
-    load
+    :ok
   end
 
   @spec subscribe_schema() :: :ok | {:error, term()}
@@ -736,8 +740,8 @@ defmodule Smolquery.BufferService.TableBuffer do
 
   def handle_info({:flush, _stale}, state), do: {:noreply, state}
 
-  def handle_info({:commit_done, batch_ids, inserts, :logged}, state),
-    do: {:noreply, state |> settle(batch_ids, inserts, :logged) |> handoff_to_log()}
+  def handle_info({:commit_done, batch_ids, inserts, {:logged, _ack} = result}, state),
+    do: {:noreply, state |> settle(batch_ids, inserts, result) |> handoff_to_log()}
 
   def handle_info({:commit_done, batch_ids, inserts, result}, state) do
     {:noreply,
@@ -745,7 +749,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   end
 
   def handle_info({:landed, batch_ids}, state),
-    do: {:noreply, state |> claim_settled() |> forget_in_flight(batch_ids) |> run_maintenance()}
+    do: {:noreply, state |> claim_settled() |> forget_logged(batch_ids) |> run_maintenance()}
 
   def handle_info({:lifecycle, %{kind: :schema_change, table_ref: changed}}, state) do
     if Partitions.parent(changed) == Partitions.parent(state.table_ref),
@@ -795,7 +799,12 @@ defmodule Smolquery.BufferService.TableBuffer do
   # A commit that landed reached every replica a claim would, so a claim
   # backoff grown while a follower was away is over (see `claim_failed/2`).
   defp settle(state, batch_ids, inserts, result) do
-    state = if result == :ok, do: claim_settled(state), else: state
+    state =
+      case result do
+        :ok -> claim_settled(state)
+        {:logged, ack} -> remember_logged(state, batch_ids, ack)
+        :error -> state
+      end
 
     %{
       state
@@ -814,6 +823,14 @@ defmodule Smolquery.BufferService.TableBuffer do
       state
       | in_flight_ids: Enum.reduce(batch_ids, state.in_flight_ids, &MapSet.delete(&2, &1))
     }
+
+  @spec remember_logged(%__MODULE__{}, [String.t()], ack()) :: %__MODULE__{}
+  defp remember_logged(state, batch_ids, ack),
+    do: %{state | logged_acks: Enum.into(batch_ids, state.logged_acks, &{&1, ack})}
+
+  @spec forget_logged(%__MODULE__{}, [String.t()]) :: %__MODULE__{}
+  defp forget_logged(state, batch_ids),
+    do: %{state | logged_acks: Map.drop(state.logged_acks, batch_ids)}
 
   defp shorten_window(%__MODULE__{timer: nil} = state), do: state
 
@@ -845,8 +862,8 @@ defmodule Smolquery.BufferService.TableBuffer do
       {:commit_done, batch_ids, inserts, result} ->
         state |> settle(batch_ids, inserts, result) |> await_answers()
 
-      {:EXIT, ^committer, _reason} ->
-        state
+      {:EXIT, ^committer, reason} ->
+        exit(reason)
     end
   end
 
@@ -856,7 +873,7 @@ defmodule Smolquery.BufferService.TableBuffer do
         drain_commit_done(settle(state, batch_ids, inserts, result))
 
       {:landed, batch_ids} ->
-        drain_commit_done(forget_in_flight(state, batch_ids))
+        drain_commit_done(forget_logged(state, batch_ids))
     after
       0 -> state
     end
@@ -1442,8 +1459,10 @@ defmodule Smolquery.BufferService.TableBuffer do
 
   defp committed_ack(_state, nil), do: :error
 
-  defp committed_ack(state, batch_id),
-    do: HotManifest.batch_ack(state.runtime.manifest, state.table_ref, batch_id)
+  defp committed_ack(state, batch_id) do
+    with :error <- HotManifest.batch_ack(state.runtime.manifest, state.table_ref, batch_id),
+         do: Map.fetch(state.logged_acks, batch_id)
+  end
 
   # A batch is written under the ids its schema carries, and every reader
   # projects by id (PL-62), so a schema read before a DROP and ADD of the same
@@ -1614,7 +1633,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   end
 
   defp settle_in_flight_duplicate(state, schema, rows, batch_id, bytes, from) do
-    state = await_in_flight(state)
+    state = await_answers(state)
 
     case committed_ack(state, batch_id) do
       {:ok, ack} -> {:reply, {:duplicate, ack}, state}

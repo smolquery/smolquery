@@ -278,9 +278,17 @@ defmodule Smolquery.BufferService.Endpoint do
   without such rows it is one registry lookup and one atomic read. A table
   whose buffer is gone may have left a log behind, so its directory is listed,
   and a log found there starts the buffer, which recovers it.
+
+  A buffer that dies is in the registry for a moment longer, and one can die
+  while this waits for it. The table is then looked up again, as often as a
+  write looks for its buffer. A buffer that is there and does not answer within
+  the runtime's `control_timeout_ms` is not asked twice.
   """
   @spec settle(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
-  def settle(%Runtime{} = runtime, table_ref) do
+  def settle(%Runtime{} = runtime, table_ref), do: settle(runtime, table_ref, @retries)
+
+  @spec settle(Runtime.t(), Store.table_ref(), non_neg_integer()) :: :ok | {:error, term()}
+  defp settle(runtime, table_ref, retries) do
     case load(runtime, table_ref) do
       nil ->
         if CommitLog.any?(runtime, table_ref), do: recover_logged(runtime, table_ref), else: :ok
@@ -289,13 +297,23 @@ defmodule Smolquery.BufferService.Endpoint do
         if Load.logged?(load), do: land_logged(runtime, table_ref), else: :ok
     end
   catch
-    :exit, _reason -> {:error, :buffer_unavailable}
+    :exit, {:timeout, _call} ->
+      {:error, :buffer_unavailable}
+
+    :exit, _reason when retries == 0 ->
+      {:error, :buffer_unavailable}
+
+    :exit, _reason ->
+      Process.sleep(@retry_interval_ms)
+
+      settle(runtime, table_ref, retries - 1)
   end
 
+  # The supervisor starts one child at a time, so its answer comes after the
+  # recovery of a buffer that somebody else is starting, and the committer is there.
   @spec recover_logged(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
   defp recover_logged(runtime, table_ref) do
-    with {:ok, buffer} <- buffer(runtime, table_ref),
-         do: TableBuffer.flush(buffer, runtime.control_timeout_ms)
+    with {:ok, _buffer} <- start_buffer(runtime, table_ref), do: land_logged(runtime, table_ref)
   end
 
   @spec land_logged(Runtime.t(), Store.table_ref()) :: :ok

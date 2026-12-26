@@ -15,9 +15,8 @@ defmodule Smolquery.Segments.Store.Local do
   never exists in any partial state — `link(2)` publishes the complete staged
   bytes or nothing.
 
-  The fsync covers the file's *contents*, not its directory entry — Erlang cannot
-  fsync a directory without a NIF. So an acked segment survives a process, BEAM,
-  or node crash, and a hard power cut can in principle lose the link even
+  The fsync covers the file's *contents*, not its directory entry. So an acked
+  segment survives a process, BEAM, or node crash, and a hard power cut can in principle lose the link even
   though the bytes reached the platter. That window is strictly smaller than the
   one this store already has by being single-copy — losing the disk loses the
   data outright — so it is accepted and documented rather than worked around. A

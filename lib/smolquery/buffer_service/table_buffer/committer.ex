@@ -92,14 +92,17 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   Where `Smolquery.BufferService.TableBuffer.CommitLog` is usable, a commit of
   packed columns is one record appended to it and one fsync. Then its callers
   are answered. The rows stay in this process as the *tail* until one
-  micro-segment is written for all of them: `flush_interval_ms` after the first
-  one, or as soon as the tail reaches the flush thresholds, or when `sync/2`
-  asks for it. A read of the manifest does ask (`Endpoint.settle/2`), so a row
-  is queryable once it is acked, as before.
+  micro-segment is written for all of them. That is due `flush_interval_ms`
+  after the first one, or as soon as the tail reaches the flush thresholds, or
+  when `sync/2` asks for it. A read of the manifest does ask
+  (`Endpoint.settle/2`), so a row is queryable once it is acked, as before.
 
-  A tail that is full while every encoder is busy takes no more commits. They
-  wait in the queue, and their callers with them, so memory holds at most one
-  tail more than the encoders do.
+  A tail that is due waits for a free encoder, and takes commits meanwhile until
+  it is full. Then they wait in the queue, and their callers with them. Two
+  things do not wait: a commit with another schema and an append that failed both
+  end the tail at once. While that holds one encode more than there are encoders,
+  no commit is logged. So memory holds at most two tails more than there are
+  encoders, also when no segment can be written.
 
   A tail that cannot be written is tried again every second. Its rows are on
   disk and acked, so there is no caller to refuse them to. While it waits it
@@ -108,10 +111,12 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   attempt left under the segment's key is deleted first, since no manifest
   entry names it and a store refuses to write a key twice.
 
-  An append that fails closes the log. What it left behind may be half a
-  record, and a record behind that one would never be read back. So the records
-  before it are written as a segment at once, and the next commit opens a new
-  log.
+  An append that fails closes the log. The records before it are written as a
+  segment at once, and the next commit opens a new log.
+
+  A log that cannot be deleted is tried again every second, because its segment
+  leaves the manifest some time after the seal, and a restart after that would
+  write its rows a second time.
 
   Rows that a predecessor left in a log are taken over by `open/2` as tails
   still to be written, and not written there, because at boot the write pool
@@ -183,6 +188,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
           optional(:segment_id) => String.t()
         }
 
+  @typedoc "What the callers of a commit are answered. A logged one has no segment yet."
+  @type ack :: %{segment_id: String.t() | nil, row_count: non_neg_integer()}
+
   @doc """
   Starts a committer linked to the calling `TableBuffer`.
   """
@@ -201,11 +209,10 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   committer's name — the exclusion against a predecessor still draining —
   and opening the log it will write.
 
-  Answers the batch ids of the rows that a predecessor left in the commit log.
-  They are acked, and `{:landed, batch_ids}` reports each once the manifest
-  holds it.
+  Answers the acks of the batches that a predecessor left in the commit log, by
+  batch id. `{:landed, batch_ids}` reports each once the manifest holds it.
   """
-  @spec open(GenServer.server(), timeout()) :: {:ok, [String.t()]} | {:error, term()}
+  @spec open(GenServer.server(), timeout()) :: {:ok, %{String.t() => ack()}} | {:error, term()}
   def open(committer, timeout \\ 15_000), do: GenServer.call(committer, :open, timeout)
 
   @doc """
@@ -213,8 +220,8 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   once the batch is durable, then reports `{:commit_done, batch_ids,
   insert_count, result}` to the buffer — the count is the commit's `:new` and
   `:duplicate` callers, which the buffer's adaptive wait settles against
-  its in-flight total. A commit that went to the log reports `:logged` and no
-  batch ids; `{:landed, batch_ids}` follows when the manifest holds them.
+  its in-flight total. A commit that went to the log reports `{:logged, ack}`,
+  and `{:landed, batch_ids}` follows when the manifest holds it.
   """
   @spec commit(GenServer.server(), commit()) :: :ok
   def commit(committer, commit), do: GenServer.cast(committer, {:commit, commit})
@@ -270,8 +277,8 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   def handle_call(:open, _from, state) do
     case HotManifest.open_log(state.runtime.manifest, state.table_ref) do
       {:ok, log} ->
-        {state, batch_ids} = take_over(%{state | log: log})
-        {:reply, {:ok, batch_ids}, settle_syncers(state)}
+        {state, acks} = take_over(%{state | log: log})
+        {:reply, {:ok, acks}, settle_syncers(state)}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -335,13 +342,18 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   end
 
   def handle_info({:write_tail, id}, %__MODULE__{rows_log: %CommitLog{id: id}} = state),
-    do: {:noreply, write_tail(state)}
+    do: {:noreply, write_due_tail(%{state | tail_timer: nil})}
+
+  def handle_info({:delete_log, id}, state) do
+    delete_log(state, id)
+
+    {:noreply, state}
+  end
 
   def handle_info({:retry, ref}, state) when is_map_key(state.encoding, ref) do
     {{commit, _started}, encoding} = Map.pop(state.encoding, ref)
-    discard_unnamed(state, commit.segment_id)
 
-    {:noreply, start_encode(%{state | encoding: encoding}, commit)}
+    {:noreply, retry(%{state | encoding: encoding}, commit)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -375,7 +387,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   end
 
   defp start_queued(state) do
-    state = write_full_tail(state)
+    state = write_due_tail(state)
 
     with {:value, commit} <- :queue.peek(state.queue),
          true <- room?(state, commit) do
@@ -387,7 +399,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
   @spec room?(%__MODULE__{}, commit()) :: boolean()
   defp room?(state, commit) do
-    if logged?(state, commit), do: not tail_full?(state), else: encoder_free?(state)
+    if logged?(state, commit),
+      do: not tail_full?(state) and map_size(state.encoding) <= state.runtime.encode_concurrency,
+      else: encoder_free?(state)
   end
 
   @spec encoder_free?(%__MODULE__{}) :: boolean()
@@ -400,19 +414,28 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   @spec start(%__MODULE__{}, commit()) :: %__MODULE__{}
   defp start(state, commit) do
     if logged?(state, commit),
-      do: state |> write_tail_of_other_schema(commit) |> log(commit) |> write_full_tail(),
+      do: state |> write_tail_of_other_schema(commit) |> log(commit) |> write_due_tail(),
       else: start_encode(state, commit)
   end
 
   @spec log(%__MODULE__{}, commit()) :: %__MODULE__{}
   defp log(state, commit) do
+    case with_rows_log(state) do
+      {:ok, state} -> append(state, commit)
+      {:error, reason} -> refuse_logged(state, commit, reason)
+    end
+  end
+
+  @spec append(%__MODULE__{}, commit()) :: %__MODULE__{}
+  defp append(state, commit) do
     started = System.monotonic_time(:microsecond)
 
-    with {:ok, state} <- with_rows_log(state),
-         :ok <- CommitLog.append(state.rows_log, commit) do
-      state |> into_tail(commit) |> answer_logged(commit, started)
-    else
-      {:error, reason} -> refuse_logged(state, commit, {:commit_log_failed, reason})
+    case CommitLog.append(state.rows_log, commit) do
+      {:ok, rows_log} ->
+        %{state | rows_log: rows_log} |> into_tail(commit) |> answer_logged(commit, started)
+
+      {:error, reason} ->
+        refuse_logged(state, commit, reason)
     end
   end
 
@@ -453,11 +476,15 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
       %{result: :ok}
     )
 
-    send(state.buffer, {:commit_done, [], inserts(commit.pending), :logged})
-    reply_to_pending(commit.pending, {:ok, %{segment_id: nil, row_count: commit.row_count}}, %{})
+    ack = logged_ack(commit)
+    send(state.buffer, {:commit_done, commit.batch_ids, inserts(commit.pending), {:logged, ack}})
+    reply_to_pending(commit.pending, {:ok, ack}, %{})
 
     state
   end
+
+  @spec logged_ack(CommitLog.logged()) :: ack()
+  defp logged_ack(%{row_count: count}), do: %{segment_id: nil, row_count: count}
 
   @spec refuse_logged(%__MODULE__{}, commit(), term()) :: %__MODULE__{}
   defp refuse_logged(state, commit, reason) do
@@ -469,7 +496,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
       %{result: :error}
     )
 
-    reply_to_pending(commit.pending, {:error, reason}, %{})
+    reply_to_pending(commit.pending, {:error, {:commit_log_failed, reason}}, %{})
     send(state.buffer, {:commit_done, commit.batch_ids, inserts(commit.pending), :error})
 
     write_tail(state)
@@ -482,9 +509,14 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
   defp write_tail_of_other_schema(state, _commit), do: state
 
-  @spec write_full_tail(%__MODULE__{}) :: %__MODULE__{}
-  defp write_full_tail(state),
-    do: if(tail_full?(state) and encoder_free?(state), do: write_tail(state), else: state)
+  @spec write_due_tail(%__MODULE__{}) :: %__MODULE__{}
+  defp write_due_tail(state),
+    do: if(tail_due?(state) and encoder_free?(state), do: write_tail(state), else: state)
+
+  @spec tail_due?(%__MODULE__{}) :: boolean()
+  defp tail_due?(%__MODULE__{rows_log: nil}), do: false
+  defp tail_due?(%__MODULE__{tail_timer: nil}), do: true
+  defp tail_due?(state), do: tail_full?(state) or tail_awaited?(state)
 
   @spec tail_full?(%__MODULE__{}) :: boolean()
   defp tail_full?(state) do
@@ -497,13 +529,13 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
   defp write_tail(%__MODULE__{rows_log: rows_log, tail: tail} = state) do
     CommitLog.close(rows_log)
-    Process.cancel_timer(state.tail_timer)
+    if state.tail_timer, do: Process.cancel_timer(state.tail_timer)
 
     state = %{state | rows_log: nil, tail_timer: nil, tail: [], tail_rows: 0, tail_bytes: 0}
 
     case tail do
       [] ->
-        _deleted = CommitLog.delete(state.runtime, state.table_ref, rows_log.id)
+        delete_log(state, rows_log.id)
         state
 
       commits ->
@@ -525,17 +557,58 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     }
   end
 
-  @spec take_over(%__MODULE__{}) :: {%__MODULE__{}, [String.t()]}
+  @spec take_over(%__MODULE__{}) :: {%__MODULE__{}, %{String.t() => ack()}}
   defp take_over(state) do
-    commits =
+    {done, unwritten} =
       state.runtime
-      |> CommitLog.unwritten(state.table_ref)
-      |> Enum.map(fn {segment_id, records} -> merged(records, segment_id) end)
+      |> CommitLog.leftover(state.table_ref)
+      |> Enum.split_with(fn {_id, records} -> records == [] end)
 
+    Enum.each(done, fn {id, []} -> delete_log(state, id) end)
+
+    commits = Enum.map(unwritten, fn {segment_id, records} -> merged(records, segment_id) end)
     Enum.each(commits, &Load.logged(state.load, &1.row_count))
 
-    {Enum.reduce(commits, state, &retry_in(&2, &1, @first_try_ms)),
-     Enum.flat_map(commits, & &1.batch_ids)}
+    acks =
+      for {_id, records} <- unwritten,
+          record <- records,
+          batch_id <- record.batch_ids,
+          into: %{},
+          do: {batch_id, logged_ack(record)}
+
+    {Enum.reduce(commits, state, &retry_in(&2, &1, @first_try_ms)), acks}
+  end
+
+  @spec delete_log(%__MODULE__{}, String.t()) :: :ok
+  defp delete_log(state, id) do
+    case CommitLog.delete(state.runtime, state.table_ref, id) do
+      :ok ->
+        :ok
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error(
+          "the commit log #{id} of #{inspect(state.table_ref)} is done and could not be " <>
+            "deleted: #{inspect(reason)}. Next attempt in #{@retry_ms} ms"
+        )
+
+        _timer = Process.send_after(self(), {:delete_log, id}, @retry_ms)
+        :ok
+    end
+  end
+
+  # An attempt that no replica acknowledged owes them a drop of its id. This
+  # attempt ships the same id again, so that drop would take the good copy.
+  @spec retry(%__MODULE__{}, commit()) :: %__MODULE__{}
+  defp retry(%__MODULE__{runtime: %{manifest: manifest}} = state, %{segment_id: id} = commit) do
+    discard_unnamed(state, id)
+
+    case HotManifest.settle_drop(manifest, state.table_ref, [id], state.log) do
+      :ok -> start_encode(state, commit)
+      {:error, _reason} -> retry_in(state, commit, @retry_ms)
+    end
   end
 
   @spec discard_unnamed(%__MODULE__{}, String.t()) :: :ok | {:error, term()}
@@ -904,7 +977,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
 
   @spec settle(%__MODULE__{}, commit(), term(), map(), integer()) :: %__MODULE__{}
   defp settle(state, %{segment_id: id} = commit, {:ok, _ack}, _rejected, _duration_us) do
-    :ok = CommitLog.delete(state.runtime, state.table_ref, id)
+    delete_log(state, id)
     Load.landed(state.load, commit.row_count)
     send(state.buffer, {:landed, commit.batch_ids})
 
@@ -1014,7 +1087,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   defp settle_syncers(%__MODULE__{syncers: []} = state), do: state
 
   defp settle_syncers(state) do
-    state = if tail_awaited?(state), do: write_tail(state), else: state
+    state = write_due_tail(state)
     oldest = oldest_unsettled(state)
 
     {settled, waiting} = Enum.split_with(state.syncers, fn {_from, upto} -> upto < oldest end)
@@ -1035,6 +1108,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   @spec oldest_unsettled(%__MODULE__{}) :: pos_integer()
   defp oldest_unsettled(state) do
     encoding = Enum.map(state.encoding, fn {_ref, {commit, _started}} -> commit.number end)
+    tail = state.tail |> Enum.take(-1) |> Enum.map(& &1.number)
 
     queued =
       case :queue.peek(state.queue) do
@@ -1042,7 +1116,7 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
         :empty -> []
       end
 
-    Enum.min(encoding ++ queued, fn -> state.accepted + 1 end)
+    Enum.min(encoding ++ tail ++ queued, fn -> state.accepted + 1 end)
   end
 
   # The salvage path answers some callers differently from the rest of their

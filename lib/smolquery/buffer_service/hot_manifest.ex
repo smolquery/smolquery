@@ -78,9 +78,8 @@ defmodule Smolquery.BufferService.HotManifest do
   garble a line mid-log — and refuses an unparseable line anywhere *else*, which
   would mean real corruption.
 
-  The fsync covers the log file's contents, not its directory entry — Erlang
-  cannot fsync a directory without a NIF, the same accepted window
-  `Smolquery.Segments.Store.Local` documents for segments. A table's very first
+  The fsync covers the log file's contents, not its directory entry, the same
+  accepted window `Smolquery.Segments.Store.Local` documents for segments. A table's very first
   record can in principle vanish with its file on a hard power cut; from the
   second append on, the directory entry is old metadata.
 

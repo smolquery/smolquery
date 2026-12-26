@@ -139,8 +139,7 @@ Properties worth knowing:
   names a storage medium. `Store.Local` fsyncs the file, then hard-links it
   into place, both under one root. A reader therefore sees nothing or a
   complete segment. The store fsyncs the contents, not the directory entry.
-  Erlang cannot fsync a directory without a NIF (Native Implemented
-  Function). An acked segment survives a process, BEAM, or node crash. A hard
+  An acked segment survives a process, BEAM, or node crash. A hard
   power cut can lose the link. That window is strictly smaller than this store's
   single-copy exposure to a lost disk. `Store.shared?/1` says whether a
   segment's location means anything from another node. That answer decides
@@ -364,14 +363,23 @@ What that ack means:
   commit log (`<segment id>.rows`, beside the manifest log) and one fsync, and
   then the ack. It starts as soon as the commit before it is done and the
   callers that one answered are back; it waits for them no longer than
-  `flush_idle_interval_ms`, so a quiet table commits at once. The rows stay in memory and become one
-  micro-segment `flush_interval_ms` later, or at the flush thresholds, or when
-  a read of the manifest asks for them. That read waits until the segment is
-  in the manifest, so an acked row is still queryable at once. A log is
-  deleted once the manifest holds its segment; the id they share tells a
-  restart which logs are done and which it must write. A shutdown leaves the
-  rows in the log, so a node that is to go back to a version without it has to
-  be drained first.
+  `flush_idle_interval_ms`, so a quiet table commits at once. The rows stay in
+  memory and become one micro-segment `flush_interval_ms` later, or at the flush
+  thresholds, or when a read of the manifest asks for them. That read waits
+  until the segment is in the manifest, so an acked row is still queryable at
+  once. A log is deleted once the manifest holds its segment; the id they share
+  tells a restart which logs are done and which it must write. A shutdown leaves
+  the rows in the log, so a node that is to go back to a version without it has
+  to be drained first.
+- **A commit that fails leaves nothing in the commit log.** Its callers are told
+  so and may send the batch again, so its record is cut off. The directory is
+  synced once for each log, before the first record, so the file has a name
+  after a power cut. A restart passes over a record that a crash cut short. A
+  record that is damaged in the middle of a log is reported as an error, the
+  others are read, and the file is kept with `.damaged` in its name.
+- **Rows that no segment can take do not pile up.** While the disk refuses
+  segments, acks go on until the rows in memory reach two flushes more than
+  there are encoders (`SMOLQUERY_ENCODE_CONCURRENCY`). Then writers wait.
 - **The manifest log is the authority, not the directory.** On restart, a
   table's buffer replays its log. It then reconciles against the store. A
   segment with no log record was never acked, so the buffer deletes it. To
