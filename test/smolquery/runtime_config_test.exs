@@ -231,6 +231,22 @@ defmodule Smolquery.RuntimeConfigTest do
     end)
   end
 
+  test "the bounds of what the VictoriaMetrics edge remembers of its series are positive integers" do
+    for {variable, key} <- [
+          {"SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES", :series_cache_bytes},
+          {"SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES", :described_series_entries}
+        ] do
+      read = fn ->
+        "config/runtime.exs"
+        |> Config.Reader.read!(env: :prod, target: :host)
+        |> get_in([:smolquery, SmolqueryVictoriaMetrics, key])
+      end
+
+      with_env(%{variable => "5000"}, fn -> assert read.() == 5_000 end)
+      with_env(%{variable => "0"}, fn -> assert_raise ArgumentError, ~r/#{variable}/, read end)
+    end
+  end
+
   test "SMOLQUERY_FEDERATION_LOCAL_ROOTS names the local DuckLake data roots (T-650)" do
     read = fn ->
       "config/runtime.exs"

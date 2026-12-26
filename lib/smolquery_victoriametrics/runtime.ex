@@ -106,12 +106,14 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   tables named after `table`, `points_table/1` and `series_table/1`, instead of
   one row with all labels per sample into `table`. Queries read every one of
   them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_entries`
-  and `series_cache_bytes` bound the cache of label sets it decodes with
-  (`1_000_000` and 512 MiB), and `described_series_entries` the series it knows
-  to have a durable label row (`1_000_000`, about 40 MB). A series past that
-  bound writes its labels with every body. As many rows again are remembered for
-  samples that the latest row of their series does not describe, which only a
-  sender of history fills. `label_check_interval_ms` is how often
+  and `series_cache_bytes` bound the cache of label sets it decodes with. The
+  first is `1_000_000`. The second (`SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES`)
+  derives from the memory limit of the container when it is not set
+  (`series_cache_bytes/2`). `described_series_entries` bounds the series it knows
+  to have a durable label row (`SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES`,
+  `1_000_000`, about 40 MB). A series past that bound writes its labels with every
+  body. As many rows again are remembered for samples that the latest row of their
+  series does not describe, which only a sender of history fills. `label_check_interval_ms` is how often
   a node that writes compares what it knows with the label table
   (`SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS`, `60_000`,
   `SmolqueryVictoriaMetrics.LabelCheck`).
@@ -153,7 +155,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     max_concurrent_fetches: 4,
     columnar: false,
     series_cache_entries: 1_000_000,
-    series_cache_bytes: 536_870_912,
+    series_cache_bytes: nil,
     described_series_entries: 1_000_000,
     label_check_interval_ms: 60_000,
     ip: {127, 0, 0, 1},
@@ -183,7 +185,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           max_concurrent_fetches: pos_integer(),
           columnar: boolean(),
           series_cache_entries: pos_integer(),
-          series_cache_bytes: pos_integer(),
+          series_cache_bytes: pos_integer() | nil,
           described_series_entries: pos_integer(),
           label_check_interval_ms: pos_integer(),
           ip: :inet.ip_address(),
@@ -291,6 +293,30 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   def parse_table(other), do: {:error, {:invalid_table, other}}
 
   use Smolquery.Runtime
+
+  @most_series_cache_bytes 536_870_912
+
+  @doc """
+  The most bytes the cache of label sets may hold.
+
+  An explicit `series_cache_bytes` wins. Left `nil` it is an eighth of the
+  container's cgroup memory limit, #{@most_series_cache_bytes} bytes at most and
+  without a limit. The cache fills up with the series a node writes and stays full,
+  beside the engines and the buffers that take their own shares. One that is too
+  small loses nothing: the id of a series that it does not hold is computed from its
+  labels again.
+  """
+  @spec series_cache_bytes(t(), {:ok, pos_integer()} | :none) :: pos_integer()
+  def series_cache_bytes(runtime, cgroup \\ Smolquery.CgroupMemory.limit_bytes())
+
+  def series_cache_bytes(%__MODULE__{series_cache_bytes: bytes}, _cgroup)
+      when is_integer(bytes),
+      do: bytes
+
+  def series_cache_bytes(%__MODULE__{}, {:ok, bytes}),
+    do: bytes |> div(8) |> min(@most_series_cache_bytes)
+
+  def series_cache_bytes(%__MODULE__{}, :none), do: @most_series_cache_bytes
 
   @doc """
   The table the columnar write path keeps its samples in: a series id, a

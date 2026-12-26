@@ -78,6 +78,21 @@ defmodule SmolqueryVictoriaMetrics.RuntimeTest do
              99
   end
 
+  test "the cache of label sets is an eighth of the container, 512 MiB at most" do
+    runtime = Runtime.new(password: "p")
+    gib = 1_073_741_824
+
+    for {limit, bytes} <- [
+          {{:ok, gib}, div(gib, 8)},
+          {{:ok, 4 * gib}, div(gib, 2)},
+          {{:ok, 64 * gib}, div(gib, 2)},
+          {:none, div(gib, 2)}
+        ] do
+      assert Runtime.series_cache_bytes(runtime, limit) == bytes
+      assert Runtime.series_cache_bytes(%{runtime | series_cache_bytes: 7}, limit) == 7
+    end
+  end
+
   test "takes the limits of a table's buffer from the buffer service" do
     buffer = Application.get_env(:smolquery, Smolquery.BufferService, [])
 

@@ -255,6 +255,25 @@ if victoriametrics_columnar = System.get_env("SMOLQUERY_VICTORIAMETRICS_COLUMNAR
       )
 end
 
+if series_cache_bytes = System.get_env("SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    series_cache_bytes:
+      Smolquery.RuntimeConfig.positive_integer!(
+        "SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES",
+        series_cache_bytes
+      )
+end
+
+if described_series_entries =
+     System.get_env("SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    described_series_entries:
+      Smolquery.RuntimeConfig.positive_integer!(
+        "SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES",
+        described_series_entries
+      )
+end
+
 if label_check_interval =
      System.get_env("SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS") do
   config :smolquery, SmolqueryVictoriaMetrics,

@@ -109,7 +109,7 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
     memory =
       RemoteWriteColumns.new_memory(
         max_runs: runtime.series_cache_entries,
-        max_run_bytes: runtime.series_cache_bytes,
+        max_run_bytes: Runtime.series_cache_bytes(runtime),
         max_described: runtime.described_series_entries
       )
 
