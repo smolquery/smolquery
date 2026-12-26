@@ -191,13 +191,6 @@ case group do
     bodies = read.(tsbs_folder, 20)
     ColumnsBench.measure("Elixir, snappy inflate alone", 1, bodies, inflate)
 
-    ColumnsBench.measure(
-      "Elixir, no cache (the fallback)",
-      1,
-      Enum.take(bodies, 4),
-      &RemoteWriteColumns.decode_in_elixir(&1, :snappy, limit)
-    )
-
     ColumnsBench.measure("Elixir, to NDJSON", 1, bodies, fn body ->
       RemoteWrite.reduce_body(body, :snappy, Write.lines(), &Write.lines/2, limit)
     end)
