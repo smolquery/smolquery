@@ -23,6 +23,9 @@ defmodule Smolquery.BufferService.TableBufferTest do
     def location(_config, key), do: "failing://" <> key
 
     @impl Store
+    def fetch(_config, _location, _into), do: {:error, :no_segments}
+
+    @impl Store
     def list(_config, _prefix), do: {:ok, []}
 
     @impl Store

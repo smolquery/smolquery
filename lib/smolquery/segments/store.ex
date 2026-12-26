@@ -42,6 +42,9 @@ defmodule Smolquery.Segments.Store do
   store makes that hop unnecessary and the query engine reads the location
   directly through `httpfs`.
 
+  A reader that is not DuckDB needs a file. `fetch/3` gives it one: the segment
+  itself where the store is this node's disk, a copy where it is not.
+
   ## Usage
 
       store = Smolquery.Segments.Store.Local.new(dir: "/var/lib/smolquery/buffer")
@@ -122,6 +125,8 @@ defmodule Smolquery.Segments.Store do
 
   @callback put(config :: term(), key(), encoder()) :: {:ok, put_result()} | {:error, term()}
   @callback location(config :: term(), key()) :: String.t()
+  @callback fetch(config :: term(), location :: String.t(), into :: Path.t()) ::
+              {:ok, Path.t()} | {:error, term()}
   @callback list(config :: term(), prefix :: String.t()) :: {:ok, [key()]} | {:error, term()}
   @callback delete(config :: term(), key()) :: :ok | {:error, term()}
   @callback shared?(config :: term()) :: boolean()
@@ -196,6 +201,21 @@ defmodule Smolquery.Segments.Store do
       {:error, reason} -> raise ArgumentError, "invalid store key: #{inspect(reason)}"
     end
   end
+
+  @doc """
+  A path on this node's disk that holds the segment at `location`, one that
+  `location/2` gave.
+
+  A store on local disk answers the path of the segment itself and copies
+  nothing. An object store copies the object to the file `into`, piece by piece,
+  so its size does not matter to memory, and answers `into`. So a caller deletes
+  `into` when it is done, whatever the answer was, and never the path it got.
+
+  A copy that is not whole is an error, and no error leaves a file at `into`.
+  """
+  @spec fetch(t(), String.t(), Path.t()) :: {:ok, Path.t()} | {:error, term()}
+  def fetch(%__MODULE__{} = store, location, into),
+    do: store.impl.fetch(store.config, location, into)
 
   @doc """
   Every segment key under `prefix`.

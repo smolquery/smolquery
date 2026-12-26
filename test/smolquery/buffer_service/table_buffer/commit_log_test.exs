@@ -54,6 +54,9 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
     def location({local, _refuse}, key), do: Store.location(local, key)
 
     @impl Store
+    def fetch({local, _refuse}, location, into), do: Store.fetch(local, location, into)
+
+    @impl Store
     def list({local, _refuse}, prefix), do: Store.list(local, prefix)
 
     @impl Store

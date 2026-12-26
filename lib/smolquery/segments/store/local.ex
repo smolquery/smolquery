@@ -103,6 +103,9 @@ defmodule Smolquery.Segments.Store.Local do
   def location(%__MODULE__{dir: dir}, key), do: Path.join(dir, key)
 
   @impl Store
+  def fetch(%__MODULE__{}, location, _into), do: {:ok, location}
+
+  @impl Store
   def list(%__MODULE__{dir: dir} = config, prefix) do
     keys =
       config

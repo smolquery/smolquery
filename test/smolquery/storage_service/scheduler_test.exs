@@ -1121,6 +1121,9 @@ defmodule Smolquery.StorageService.SchedulerTest do
       def location({inner, _counter}, key), do: Store.location(inner, key)
 
       @impl Store
+      def fetch({inner, _counter}, location, into), do: Store.fetch(inner, location, into)
+
+      @impl Store
       def list({inner, _counter}, prefix), do: Store.list(inner, prefix)
 
       @impl Store

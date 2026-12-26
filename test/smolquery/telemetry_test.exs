@@ -259,6 +259,16 @@ defmodule Smolquery.TelemetryTest do
     )
 
     assert value("smolquery_s3_requests_total", failed_delete) == before_failed + 1
+
+    before_copied = value("smolquery_s3_request_bytes_total", ~s({op="get"}))
+
+    :telemetry.execute(
+      [:smolquery, :s3, :request],
+      %{duration_us: 1_000, bytes: 512},
+      %{op: :get, status: 200, result: :ok}
+    )
+
+    assert value("smolquery_s3_request_bytes_total", ~s({op="get"})) == before_copied + 512
   end
 
   describe "timed/1" do

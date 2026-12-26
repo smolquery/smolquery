@@ -45,6 +45,14 @@ defmodule Smolquery.Segments.Store.S3 do
   retry from overwriting a good object, and the dispatcher-level check stops
   a bad file from being uploaded at all (T-309).
 
+  ## A copy on local disk is whole or an error
+
+  `fetch/3` streams an object to a file. Only a `200` whose body is as long as
+  its `content-length` is a copy: a connection that breaks is retried by Req up
+  to three times, from the start of the file, and then an error. A location that
+  is a path already, as in a lake that kept its files on disk before it had a
+  bucket, is answered as it is.
+
   ## Reading sealed segments back needs credentials DuckDB has, not just Elixir
 
   This module reads and writes bytes over HTTP; it says nothing about how the
@@ -88,9 +96,10 @@ defmodule Smolquery.Segments.Store.S3 do
 
   Every HTTP request this store makes emits `[:smolquery, :s3, :request]`
   with `%{duration_us, bytes}` and `%{op, status, result}` (T-379). The op is
-  `:put`, `:head`, `:list`, or `:delete`; `bytes` is the object size on a
-  put that got a response, zero otherwise. One event covers one `Req` call:
-  Req retries a list or head on a transient failure inside it, a put or
+  `:put`, `:get`, `:head`, `:list`, or `:delete`; `bytes` is the object size on
+  a put that got a response, the bytes written to disk on a get that did, zero
+  otherwise. One event covers one `Req` call:
+  Req retries a get, list or head on a transient failure inside it, a put or
   delete is one attempt, and a raise inside the call — the credential chain
   holding nothing, say — still emits with `status: nil` before it
   propagates. DuckDB's own reads through `httpfs` never pass through here
@@ -234,6 +243,66 @@ defmodule Smolquery.Segments.Store.S3 do
 
   @impl Store
   def location(%__MODULE__{bucket: bucket}, key), do: "s3://#{bucket}/#{key}"
+
+  @impl Store
+  def fetch(%__MODULE__{}, "/" <> _rest = path, _into), do: {:ok, path}
+
+  def fetch(%__MODULE__{} = config, location, into) do
+    with {:ok, file} <- :file.open(into, [:write, :raw, :binary]),
+         :ok <- download(config, location, file) do
+      {:ok, into}
+    else
+      {:error, reason} ->
+        File.rm(into)
+        {:error, {:fetch_failed, location, reason}}
+    end
+  end
+
+  @spec download(t(), String.t(), :file.fd()) :: :ok | {:error, term()}
+  defp download(config, location, file) do
+    case timed(:get, 0, fn ->
+           Req.get(request(config), url: location, into: &write_piece(file, &1, &2))
+         end) do
+      {:ok, %{status: 200} = response} -> whole(response)
+      {:ok, %{status: status, body: body}} -> {:error, {:s3_status, status, body}}
+      {:error, reason} -> {:error, reason}
+    end
+  after
+    :file.close(file)
+  end
+
+  @spec write_piece(:file.fd(), {:data, binary()}, {Req.Request.t(), Req.Response.t()}) ::
+          {:cont | :halt, {Req.Request.t(), Req.Response.t()}}
+  defp write_piece(file, {:data, piece}, {request, %{status: 200} = response}) do
+    written = written(response)
+
+    case :file.pwrite(file, written, piece) do
+      :ok ->
+        written = written + byte_size(piece)
+        {:cont, {request, Req.Response.put_private(response, :written, written)}}
+
+      {:error, reason} ->
+        {:halt, {request, Req.Response.put_private(response, :write_error, reason)}}
+    end
+  end
+
+  defp write_piece(_file, {:data, piece}, {request, response}),
+    do: {:cont, {request, %{response | body: response.body <> piece}}}
+
+  @spec whole(Req.Response.t()) :: :ok | {:error, term()}
+  defp whole(response) do
+    written = written(response)
+
+    case {Req.Response.get_private(response, :write_error),
+          content_length(response.headers, :unknown)} do
+      {nil, ^written} -> :ok
+      {nil, size} -> {:error, {:incomplete_object, size, written}}
+      {reason, _size} -> {:error, reason}
+    end
+  end
+
+  @spec written(Req.Response.t()) :: non_neg_integer()
+  defp written(response), do: Req.Response.get_private(response, :written, 0)
 
   @impl Store
   def list(%__MODULE__{} = config, prefix) do
@@ -448,12 +517,13 @@ defmodule Smolquery.Segments.Store.S3 do
   end
 
   defp describe(response, op, bytes) do
-    {%{bytes: offered(response, bytes)},
+    {%{bytes: moved(response, op, bytes)},
      %{op: op, status: status(response), result: Smolquery.Telemetry.outcome(response)}}
   end
 
-  defp offered({:ok, _response}, bytes), do: bytes
-  defp offered(_no_response, _bytes), do: 0
+  defp moved({:ok, response}, :get, _bytes), do: written(response)
+  defp moved({:ok, _response}, _op, bytes), do: bytes
+  defp moved(_no_response, _op, _bytes), do: 0
 
   defp status({:ok, %{status: status}}), do: status
   defp status(_transport_failure), do: nil

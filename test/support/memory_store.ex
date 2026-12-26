@@ -48,6 +48,17 @@ defmodule Smolquery.Test.MemoryStore do
   def location(_agent, key), do: "memory://" <> key
 
   @impl Store
+  def fetch(agent, "memory://" <> key = location, into) do
+    with {:ok, contents} <- Agent.get(agent, &Map.fetch(&1, key)),
+         :ok <- File.write(into, contents) do
+      {:ok, into}
+    else
+      :error -> {:error, {:fetch_failed, location, :enoent}}
+      {:error, reason} -> {:error, {:fetch_failed, location, reason}}
+    end
+  end
+
+  @impl Store
   def list(agent, prefix) do
     keys =
       agent

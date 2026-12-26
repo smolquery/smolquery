@@ -166,12 +166,13 @@ defmodule Smolquery.Telemetry do
       [:smolquery, :retention, :sweep]    %{dropped, expired_snapshots}
       [:smolquery, :gc, :sweep]           %{swept, staged}
       [:smolquery, :s3, :request]         %{duration_us, bytes},
-                                          meta %{op: :put | :head | :list | :delete,
+                                          meta %{op: :put | :get | :head | :list | :delete,
                                           status: integer | nil, result: :ok | :error}
                                           — one HTTP request to the sealed object store
-                                          (T-379). bytes is the object size on a PUT, zero
-                                          otherwise, and only for a put that got a response. Req
-                                          retries a list or head on a transient failure
+                                          (T-379). bytes is the object size on a PUT, the bytes
+                                          copied to disk on a GET, zero
+                                          otherwise, and only for one that got a response. Req
+                                          retries a get, list or head on a transient failure
                                           inside one request; a put or delete is one attempt
       [:smolquery, :query, :job]          %{duration_ms}, meta %{state: :done | :failed | :cancelled}
       [:smolquery, :query, :engine]       %{duration_us}, meta %{source: :warm | :cold | :failed}
@@ -535,11 +536,11 @@ defmodule Smolquery.Telemetry do
         "\"error\" is a request that got no response (T-379).",
     "smolquery_s3_request_microseconds_total" =>
       "Time spent waiting on the sealed object store, by op; divide by requests for " <>
-        "the mean. Req retries a list or head on a transient failure inside one " <>
+        "the mean. Req retries a get, list or head on a transient failure inside one " <>
         "request; a put or delete is one attempt (T-379).",
     "smolquery_s3_request_bytes_total" =>
-      "Object bytes a put offered the sealed object store and got a response for, by op; " <>
-        "a put with no response counts none (T-379).",
+      "Object bytes a put offered the sealed object store and got a response for, or a get " <>
+        "copied to disk, by op; one with no response counts none (T-379).",
     "smolquery_s3_request_microseconds_bucket" =>
       "Object-store requests by duration, by op, cumulative in le at 10 ms, 50 ms, 250 ms, " <>
         "1 s, and 5 s; counters, not a histogram (T-379).",
@@ -1481,7 +1482,7 @@ defmodule Smolquery.Telemetry do
   defp force_result(%{result: result}) when result in [:ok, :timeout, :error], do: result
   defp force_result(_meta), do: :unknown
 
-  defp s3_op(%{op: op}) when op in [:put, :head, :list, :delete], do: op
+  defp s3_op(%{op: op}) when op in [:put, :get, :head, :list, :delete], do: op
   defp s3_op(_meta), do: :unknown
 
   defp catalog_op(%{op: op}) when op in @catalog_ops, do: op
