@@ -65,6 +65,21 @@ defmodule Smolquery.Segments.PackedSealTest do
     assert_as_duckdb(segments, sealed, dir)
   end
 
+  test "a file of distinct times and values is no larger than DuckDB makes it", %{tmp_dir: dir} do
+    path = Path.join(dir, "distinct.parquet")
+    copy = "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 1048576)"
+
+    select =
+      "SELECT i // 4096 AS series, make_timestamp(i * 15000001) AS ts, " <>
+        "(hash(i) >> 12) / 1e9 AS value FROM range(1048576) t(i)"
+
+    Engine.query!(@engine, "COPY (#{select}) TO '#{path}' #{copy}", [])
+    sealed = seal!([path], dir, @options)
+
+    assert group_rows(sealed) == [1_048_576]
+    assert File.stat!(sealed).size < 1.03 * File.stat!(path).size
+  end
+
   test "keeps every bit of a NaN and an infinity, and gives them no bounds that hide them",
        %{tmp_dir: dir} do
     values = [@nan, @nan_with_payload, @infinity, @minus_infinity, @minus_zero, 0]

@@ -15,7 +15,11 @@ use std::sync::Arc;
 
 /// The level of zstd that DuckDB takes when it is not told one.
 const ZSTD_LEVEL: i32 = 3;
-const DICTIONARY_BYTES: usize = 8 << 20;
+/// A column with more distinct values than one in this many rows of a row group
+/// goes on without a dictionary. The values of a gauge and the times of many
+/// targets are nearly all distinct, and there a dictionary comes on top of them.
+/// The limit is low, since what was written until then keeps its dictionary.
+const ROWS_FOR_A_DICTIONARY_ENTRY: usize = 100;
 const PAGE_BYTES: usize = 4 << 20;
 /// The values that are handed to the encoder at once.
 const BATCH: usize = 8192;
@@ -59,7 +63,9 @@ impl Output {
             })
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_offset_index_disabled(true)
-            .set_dictionary_page_size_limit(DICTIONARY_BYTES)
+            .set_dictionary_page_size_limit(
+                options.row_group_rows / ROWS_FOR_A_DICTIONARY_ENTRY * size_of::<i64>(),
+            )
             .set_data_page_size_limit(options.page_bytes.unwrap_or(PAGE_BYTES))
             .set_data_page_row_count_limit(options.row_group_rows)
             .set_max_row_group_size(options.row_group_rows);
