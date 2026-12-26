@@ -38,6 +38,17 @@ defmodule Smolquery.StorageService.PackedMergeTest do
       refute PackedMerge.takes?(%{schema() | clustering: ["series", "value"]}, [@source])
     end
 
+    test "not a table so wide that its row groups would fill the memory" do
+      for {count, taken?} <- [{8, true}, {9, false}] do
+        fields =
+          for id <- 1..count, do: %Field{name: "c#{id}", type: :int64, nullable: false, id: id}
+
+        source = %{@source | "field_ids" => Map.new(fields, &{&1.name, &1.id})}
+
+        assert PackedMerge.takes?(%Schema{fields: fields, clustering: ["c1"]}, [source]) == taken?
+      end
+    end
+
     test "not when one input lacks a column or its ids, or is an object of a shared store" do
       for other <- [
             put_in(@source["field_ids"], Map.delete(@ids, "ts")),

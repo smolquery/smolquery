@@ -136,6 +136,30 @@ defmodule Smolquery.Segments.PackedSealTest do
              PackedSeal.add(inputs, binary_part(File.read!(whole), 0, 60), @names)
   end
 
+  test "a footer that names far more rows than there are is an error, and takes no memory for them",
+       %{tmp_dir: dir} do
+    value = <<1.5::little-float-64>>
+    id = <<1::little-64>>
+
+    elements = [
+      %{name: "value", type: :double, converted: nil, field_id: 1},
+      %{name: "id", type: :int64, converted: :int_64, field_id: 2}
+    ]
+
+    pages = [
+      %{name: "value", type: :double, page: value, min: value, max: value},
+      %{name: "id", type: :int64, page: id, min: id, max: id}
+    ]
+
+    file = elements |> ParquetFile.encode([{2 ** 45, pages}], {:zstd, 1}) |> IO.iodata_to_binary()
+
+    {:ok, inputs} =
+      PackedSeal.open([{"value", :float64, 1}, {"id", :int64, 2}], [1], scratch(dir))
+
+    assert {:error, message} = PackedSeal.add(inputs, file, ["value", "id"])
+    assert message =~ "in #{2 ** 45} rows"
+  end
+
   test "leaves no scratch file, and takes one away that a kill left", %{tmp_dir: dir} do
     File.write!(scratch(dir), "")
     {:ok, _inputs} = open(dir)

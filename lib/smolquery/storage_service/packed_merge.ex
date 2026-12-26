@@ -1,6 +1,7 @@
 defmodule Smolquery.StorageService.PackedMerge do
   @moduledoc """
-  The merge of a claim whose table holds packed columns, without DuckDB.
+  The merge of a claim whose table has only columns that can be packed, without
+  DuckDB.
 
   `Smolquery.StorageService.Merge` sorts a claim in DuckDB, and that sort is
   the largest use of memory on a node. This module writes the same rows in the
@@ -10,21 +11,24 @@ defmodule Smolquery.StorageService.PackedMerge do
   ## Which claims it takes
 
   `takes?/2` decides from the table's schema and the claim's manifest entries,
-  before any work. Both are the same at every attempt, so a claim does not
-  change its way after an error, and any other error here is an error.
+  before any work. How the rows arrived does not matter: a table that only ever
+  took JSON goes here too when its columns fit. Schema and entries are the same at
+  every attempt, so a claim does not change its way after an error.
 
   | the claim goes to DuckDB when | why |
   |---|---|
   | a column has a type other than `:int64`, `:timestamp`, `:float64` | not packed |
   | a column is nullable, as every added column is | packed columns hold no nulls |
   | a column is materialized | DuckDB computes it |
+  | the table has more than 8 columns | a row group is held in memory, 8 MiB for each column, and nothing here spills it |
   | the clustering key is empty or holds a float | nothing to sort by, or no integer order |
   | an entry has no field ids, or lacks the id of a column | DuckDB finds columns by name and fills in nulls |
   | the hot tier is a shared store | the entry names an object, not a URL of a buffer node |
 
   The codec of a segment is not in its entry, so `write/5` finds out: it answers
   `:unsupported_codec` for a segment that the buffer compressed with `:lz4raw`,
-  and `Smolquery.StorageService.Merge` hands that claim to DuckDB.
+  and `Smolquery.StorageService.Merge` hands that claim to DuckDB. Any other
+  error here is an error of the seal.
 
   A dropped column needs no rule. Columns are found by field id, so what an
   older segment holds under another id is not read. A changed clustering key
@@ -39,13 +43,15 @@ defmodule Smolquery.StorageService.PackedMerge do
   alias Smolquery.Segments.Writer
   alias Smolquery.StorageService.Runtime
 
+  @max_columns 8
+
   @typedoc "One input: the URL of a segment, and its columns' ids by name."
   @type source :: %{String.t() => term()}
 
   @doc "Whether this module merges a claim of `sources` for a table of `schema`."
   @spec takes?(Schema.t(), [source()]) :: boolean()
   def takes?(%Schema{fields: fields} = schema, sources) do
-    Enum.all?(fields, &packed?/1) and integer_keys?(schema) and
+    length(fields) <= @max_columns and Enum.all?(fields, &packed?/1) and integer_keys?(schema) and
       Enum.all?(sources, &holds?(&1, fields))
   end
 

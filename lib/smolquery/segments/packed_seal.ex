@@ -10,12 +10,12 @@ defmodule Smolquery.Segments.PackedSeal do
 
   ## Memory
 
-  First 16 MiB of rows and one segment more, then one row group (24 MiB for
-  three columns of 1,048,576 rows) and one block of 8,192 rows for each run.
-  So neither the number of segments nor their size sets the peak. A block is
-  196 KiB for three columns, so 100 million rows, in 143 runs, add 28 MiB. A
-  seal of 5.3 million rows adds 41 MB to the footprint of a node. The crate gives
-  its large buffers back to the system at once, so the seal leaves none behind.
+  First 16 MiB of rows and one segment more, then one row group, which is 8 MiB
+  for each column at 1,048,576 rows, and 192 KiB for each run. The runs are the
+  only part that grows with the claim, by little: 100 million rows of three
+  columns are 143 runs and add 27 MiB. A seal of 5.3 million rows adds 41 MB to
+  the footprint of a node. The crate gives its large buffers back to the system
+  at once, so the seal leaves none behind.
 
   ## Inputs
 
@@ -25,8 +25,10 @@ defmodule Smolquery.Segments.PackedSeal do
 
   ## Failures
 
-  Every function runs on a dirty scheduler, for the time of one run or one row
-  group. One that fails answers `{:error, message}`, and one that panics
+  Every function runs on a dirty I/O scheduler, for the time of one run or one
+  row group. A node has as many dirty CPU schedulers as CPUs, and remote write
+  decodes on them: with two CPUs, two seals there made a decode wait up to 240 ms.
+  One that fails answers `{:error, message}`, and one that panics
   raises. Either ends the seal: its files are closed and a later call answers an
   error. The scratch file loses its name when it is opened, so nothing is left
   of it, also when the node is killed.

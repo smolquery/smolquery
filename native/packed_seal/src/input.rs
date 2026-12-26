@@ -52,6 +52,8 @@ pub fn append(file: Bytes, columns: &[Column], names: &[String], rows: &mut Rows
     Ok(appended)
 }
 
+/// `count` comes from the footer, and a damaged one can name any number. So it is
+/// compared with what the pages hold, and no memory is taken for it before.
 fn append_chunk(
     reader: ColumnReader,
     column: &Column,
@@ -66,7 +68,7 @@ fn append_chunk(
                 .1
         }
         (ColumnReader::DoubleColumnReader(mut reader), Kind::Float64) => {
-            let mut floats: Vec<f64> = Vec::with_capacity(count);
+            let mut floats: Vec<f64> = Vec::new();
             let read = reader.read_records(count, Some(&mut levels), None, &mut floats)?;
             values.extend(floats.iter().map(|float| float.to_bits() as i64));
             read.1

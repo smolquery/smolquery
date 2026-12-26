@@ -134,7 +134,7 @@ fn open(
     }))
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif(schedule = "DirtyIo")]
 fn add(inputs: ResourceArc<Inputs>, file: Binary, names: Vec<String>) -> Result<usize, AddError> {
     let mut state = inputs.take()?;
     let before = state.waiting[0].len();
@@ -174,7 +174,7 @@ impl Gathering {
     }
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif(schedule = "DirtyIo")]
 fn create(
     inputs: ResourceArc<Inputs>,
     path: String,
@@ -206,7 +206,7 @@ fn create(
     }))
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif(schedule = "DirtyIo")]
 fn write_row_group(sealed: ResourceArc<Sealed>) -> Result<Progress, String> {
     let mut state = sealed.take()?;
     state.group.iter_mut().for_each(Vec::clear);

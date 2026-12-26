@@ -9,8 +9,9 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The rows of a run that a merge holds decoded.
-const BLOCK_ROWS: usize = 8192;
+/// The bytes of a run that a merge holds decoded, whatever a row weighs. A run
+/// is 16 MiB, so the blocks of all runs are about one part in 85 of the rows.
+const BLOCK_BYTES: usize = 192 << 10;
 const COMPRESSION_LEVEL: i32 = 1;
 
 struct Block {
@@ -39,10 +40,11 @@ impl Runs {
     /// Writes `rows` as one more run, sorted by the keys.
     pub fn write(&mut self, rows: &Rows) -> Result<()> {
         let order = sorted_order(rows, &self.keys);
-        let mut raw = Vec::with_capacity(BLOCK_ROWS * rows.len() * size_of::<i64>());
+        let block_rows = block_rows(rows.len());
+        let mut raw = Vec::with_capacity(BLOCK_BYTES);
         let mut compressor = zstd::bulk::Compressor::new(COMPRESSION_LEVEL)?;
-        let mut blocks = Vec::with_capacity(order.len().div_ceil(BLOCK_ROWS));
-        for part in order.chunks(BLOCK_ROWS) {
+        let mut blocks = Vec::with_capacity(order.len().div_ceil(block_rows));
+        for part in order.chunks(block_rows) {
             raw.clear();
             for column in rows {
                 for &(_, row) in part {
@@ -84,6 +86,10 @@ impl Runs {
         }
         Ok(merge)
     }
+}
+
+fn block_rows(column_count: usize) -> usize {
+    (BLOCK_BYTES / (column_count * size_of::<i64>())).max(1)
 }
 
 /// A new file at `path` that has lost its name already, so the system frees it
