@@ -419,6 +419,8 @@ defmodule Smolquery.BufferService.Runtime do
   commit's serial cost lives in its other legs, not the codec — and cheaper
   encode was the only reason to prefer lz4 for segments the sealer re-encodes
   within seconds anyway.
+  A commit of packed columns is always written with zstd at level 1, whatever
+  this says: `Smolquery.Segments.ColumnarWriter` has no other codec.
 
   Raises for the same reason on a `write_pool_size` that is not a usable pool
   size. `struct!/2` raises only on an *unknown* key, so a known key holding
