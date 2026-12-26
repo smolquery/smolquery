@@ -63,7 +63,10 @@ defmodule Smolquery.StorageService.MergeTest do
 
     start_supervised!(
       {BufferService.Supervisor,
-       name: buffer, dir: Path.join(context.tmp_dir, "buffer"), flush_interval_ms: 25},
+       name: buffer,
+       dir: Path.join(context.tmp_dir, "buffer"),
+       flush_interval_ms: 25,
+       compression: Map.get(context, :hot_codec, :zstd)},
       id: buffer
     )
 
@@ -371,6 +374,23 @@ defmodule Smolquery.StorageService.MergeTest do
     for segment <- [packed, wider] do
       assert columns_in(runtime, segment, "id, value") == [[1, 1.5], [2, 2.5], [3, 0.5]]
     end
+  end
+
+  @tag hot_codec: :lz4raw
+  @tag declares:
+         Schema.new!([{"id", :int64, nullable: false}, {"value", :float64, nullable: false}])
+  test "a claim of packed columns that the buffer compressed with LZ4 is sealed by DuckDB", %{
+    buffer: buffer,
+    runtime: runtime
+  } do
+    :ok = Catalog.put_clustering(runtime.catalog, @table, ["id"])
+    {:ok, schema} = Catalog.table_schema(runtime.catalog, @table)
+    rows = [%{"id" => 2, "value" => 0.5}, %{"id" => 1, "value" => 1.5}]
+    {:ok, ack} = Client.write_batch(buffer, @table, %{schema: schema, rows: rows})
+
+    assert {:ok, sealed} = merge(runtime, @table, claim([ack.segment_id]))
+    assert writer_of(runtime, sealed) =~ "DuckDB"
+    assert columns_in(runtime, sealed, "id, value") == [[1, 1.5], [2, 0.5]]
   end
 
   test "stamps the sealed segment with the catalog's column ids, whatever the inputs carried (PL-62)",

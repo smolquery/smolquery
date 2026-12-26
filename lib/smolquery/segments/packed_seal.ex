@@ -20,7 +20,8 @@ defmodule Smolquery.Segments.PackedSeal do
   ## Inputs
 
   A segment may be written by `Smolquery.Segments.ColumnarWriter` or by DuckDB,
-  in any order of rows, with any codec but LZ4. Its columns must hold no null.
+  in any order of rows. Its columns must hold no null. A segment that is
+  compressed with LZ4 is refused as `:unsupported_codec`.
 
   ## Failures
 
@@ -61,7 +62,8 @@ defmodule Smolquery.Segments.PackedSeal do
   Adds the rows of the Parquet file `segment` and answers their number. `names`
   are the names of the columns in this file, in the order given to `open/3`.
   """
-  @spec add(inputs(), binary(), [String.t()]) :: {:ok, non_neg_integer()} | {:error, String.t()}
+  @spec add(inputs(), binary(), [String.t()]) ::
+          {:ok, non_neg_integer()} | {:error, String.t() | :unsupported_codec}
   def add(_inputs, _segment, _names), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "Ends the inputs and creates the output at `path`."

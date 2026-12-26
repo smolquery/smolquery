@@ -14,7 +14,7 @@ use bytes::Bytes;
 use column::{Column, Kind, Rows};
 use output::{Options, Output};
 use runs::{Merge, Runs};
-use rustler::{Binary, NifUnitEnum, ResourceArc};
+use rustler::{Binary, NifUnitEnum, NifUntaggedEnum, ResourceArc};
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -58,6 +58,24 @@ impl rustler::Resource for Sealed {}
 enum Progress {
     More,
     Done,
+}
+
+#[derive(NifUnitEnum)]
+enum Refusal {
+    UnsupportedCodec,
+}
+
+/// Why a segment was not added.
+#[derive(NifUntaggedEnum)]
+enum AddError {
+    Refused(Refusal),
+    Failed(String),
+}
+
+impl From<String> for AddError {
+    fn from(message: String) -> AddError {
+        AddError::Failed(message)
+    }
 }
 
 impl<T> Slot<T> {
@@ -117,10 +135,13 @@ fn open(
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn add(inputs: ResourceArc<Inputs>, file: Binary, names: Vec<String>) -> Result<usize, String> {
+fn add(inputs: ResourceArc<Inputs>, file: Binary, names: Vec<String>) -> Result<usize, AddError> {
     let mut state = inputs.take()?;
     let before = state.waiting[0].len();
     let file = Bytes::copy_from_slice(&file);
+    if !input::is_readable(&file).map_err(text)? {
+        return Err(AddError::Refused(Refusal::UnsupportedCodec));
+    }
     let added = input::append(file, &state.columns, &names, &mut state.waiting).map_err(text)?;
     state.rows += added;
     state.look_for_nan(before);

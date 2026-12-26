@@ -11,7 +11,7 @@ defmodule Smolquery.StorageService.PackedMerge do
 
   `takes?/2` decides from the table's schema and the claim's manifest entries,
   before any work. Both are the same at every attempt, so a claim does not
-  change its way after an error, and an error here is an error.
+  change its way after an error, and any other error here is an error.
 
   | the claim goes to DuckDB when | why |
   |---|---|
@@ -21,6 +21,10 @@ defmodule Smolquery.StorageService.PackedMerge do
   | the clustering key is empty or holds a float | nothing to sort by, or no integer order |
   | an entry has no field ids, or lacks the id of a column | DuckDB finds columns by name and fills in nulls |
   | the hot tier is a shared store | the entry names an object, not a URL of a buffer node |
+
+  The codec of a segment is not in its entry, so `write/5` finds out: it answers
+  `:unsupported_codec` for a segment that the buffer compressed with `:lz4raw`,
+  and `Smolquery.StorageService.Merge` hands that claim to DuckDB.
 
   A dropped column needs no rule. Columns are found by field id, so what an
   older segment holds under another id is not read. A changed clustering key
@@ -71,8 +75,8 @@ defmodule Smolquery.StorageService.PackedMerge do
   @doc """
   Writes the rows of `sources`, `row_count` in all, to the file `staged`.
 
-  Fails when the inputs hold another number of rows than the manifest says, or
-  when DuckDB does not read the footer of the file, before the store takes it.
+  Answers `{:error, :unsupported_codec}` when it cannot read a source. Fails when
+  the inputs hold another number of rows than the manifest says, or when DuckDB does not read the footer of the file, before the store takes it.
   """
   @spec write(Runtime.t(), Schema.t(), [source()], non_neg_integer(), Path.t()) ::
           :ok | {:error, term()}
@@ -153,9 +157,10 @@ defmodule Smolquery.StorageService.PackedMerge do
     end
   end
 
-  @spec native({:ok, result} | {:error, String.t()}) ::
-          {:ok, result} | {:error, {:packed_seal_failed, String.t()}}
+  @spec native({:ok, result} | {:error, String.t() | :unsupported_codec}) ::
+          {:ok, result} | {:error, {:packed_seal_failed, String.t()} | :unsupported_codec}
         when result: term()
   defp native({:ok, result}), do: {:ok, result}
+  defp native({:error, :unsupported_codec}), do: {:error, :unsupported_codec}
   defp native({:error, message}), do: {:error, {:packed_seal_failed, message}}
 end

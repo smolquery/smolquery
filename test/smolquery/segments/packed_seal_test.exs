@@ -98,6 +98,19 @@ defmodule Smolquery.Segments.PackedSealTest do
     end
   end
 
+  test "a segment with a codec it does not have is refused as such", %{tmp_dir: dir} do
+    select = "1::BIGINT AS series, now()::TIMESTAMP AS ts, 1.5::DOUBLE AS value"
+
+    for codec <- ["LZ4_RAW", "BROTLI"] do
+      path = Path.join(dir, "refused.parquet")
+      options = "FORMAT PARQUET, COMPRESSION #{codec}"
+      Engine.query!(@engine, "COPY (SELECT #{select}) TO '#{path}' (#{options})", [])
+      {:ok, inputs} = open(dir)
+
+      assert PackedSeal.add(inputs, File.read!(path), @names) == {:error, :unsupported_codec}
+    end
+  end
+
   test "a null, a missing column, another type and a broken file are errors that end the seal",
        %{tmp_dir: dir} do
     for {select, message} <- [

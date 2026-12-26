@@ -13,7 +13,8 @@ defmodule Smolquery.StorageService.Merge do
 
   A claim of a table that holds packed columns is the exception.
   `Smolquery.StorageService.PackedMerge` writes it without DuckDB, and says
-  which claims it takes. All that follows is about the others.
+  which claims it takes. A claim with a segment whose codec it cannot read comes
+  back here. All that follows is about the others.
 
   `union_by_name` is what makes additive schema evolution work at the file level:
   micro-segments written before and after a column was added merge into one segment
@@ -324,7 +325,8 @@ defmodule Smolquery.StorageService.Merge do
          {:ok, inputs} <- inputs(entries, claim),
          {:ok, schema} <- declared_schema(runtime, table_ref) do
       if PackedMerge.takes?(schema, inputs.sources),
-        do: merge_packed(runtime, key, schema, inputs),
+        do:
+          runtime |> merge_packed(key, schema, inputs) |> or_merged(runtime, key, schema, inputs),
         else: merge(runtime, key, schema, inputs)
     end
   end
@@ -337,6 +339,18 @@ defmodule Smolquery.StorageService.Merge do
     with {:ok, put} <- Store.put(runtime.store, key, write),
          do: {:ok, segment(key, put, inputs.row_count)}
   end
+
+  @spec or_merged(
+          {:ok, Segment.t()} | {:error, term()},
+          Runtime.t(),
+          Store.key(),
+          Schema.t(),
+          map()
+        ) :: {:ok, Segment.t()} | {:error, term()}
+  defp or_merged({:error, {:put_failed, _key, :unsupported_codec}}, runtime, key, schema, inputs),
+    do: merge(runtime, key, schema, inputs)
+
+  defp or_merged(merged, _runtime, _key, _schema, _inputs), do: merged
 
   @spec declared_schema(Runtime.t(), Store.table_ref()) :: {:ok, Schema.t()} | {:error, term()}
   defp declared_schema(runtime, table_ref),

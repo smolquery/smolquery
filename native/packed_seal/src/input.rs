@@ -3,9 +3,28 @@
 
 use crate::column::{Column, Kind, Rows};
 use bytes::Bytes;
+use parquet::basic::Compression;
 use parquet::column::reader::ColumnReader;
 use parquet::errors::{ParquetError, Result};
 use parquet::file::reader::{FileReader, SerializedFileReader};
+
+/// Whether this crate has the codec of every column of the segment `file`.
+pub fn is_readable(file: &Bytes) -> Result<bool> {
+    let reader = SerializedFileReader::new(file.clone())?;
+    let groups = reader.metadata().row_groups();
+    Ok(groups
+        .iter()
+        .flat_map(|group| group.columns())
+        .all(|chunk| {
+            matches!(
+                chunk.compression(),
+                Compression::UNCOMPRESSED
+                    | Compression::SNAPPY
+                    | Compression::GZIP(_)
+                    | Compression::ZSTD(_)
+            )
+        }))
+}
 
 /// Appends the rows of the segment `file` to `rows` and returns their number.
 /// `names` are the names that `columns` have in this file.
