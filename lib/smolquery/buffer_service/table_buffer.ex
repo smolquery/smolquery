@@ -70,16 +70,19 @@ defmodule Smolquery.BufferService.TableBuffer do
   commits settle with the count still above it, and the interval and byte
   caps rule unchanged.
 
-  Neither interval is waited out when everyone is already here. A writer that
-  waits for its answer comes back after the commit that carried it, so when a
-  commit settles, the callers to expect are the ones it answered and the ones
-  that arrived meanwhile. Once that many are pending and nothing is in flight,
-  the window closes at once: nobody is left to wait for. This needs no setting
-  for the number of writers. A writer that leaves costs one idle window, after
-  which one caller fewer is expected. `commit_siblings: 0` turns this off with
-  the rest of the adaptive wait.
-
   ## Packed columns wait only for callers just answered
+
+  For packed columns (`Smolquery.Segments.ColumnarWriter`) neither interval is
+  waited out when everyone is already here. A writer that waits for its answer
+  comes back after the commit that carried it, so when a commit settles, the
+  callers to expect are the ones it answered and the ones that arrived meanwhile.
+  Once that many are pending and nothing is in flight, the window closes at once:
+  nobody is left to wait for. This needs no setting for the number of writers. A
+  writer that leaves costs one idle window, after which one caller fewer is
+  expected. `commit_siblings: 0` turns this off with the rest of the adaptive
+  wait. Text keeps its window: among writers that pause between two inserts, as
+  many callers can be here as were answered and yet be others, and closing for
+  them made more and smaller commits.
 
   Where a commit log applies (`Smolquery.BufferService.TableBuffer.CommitLog`),
   a commit of packed columns is one write and one fsync. It starts as soon as
@@ -1743,9 +1746,13 @@ defmodule Smolquery.BufferService.TableBuffer do
   defp to_log?(_state), do: false
 
   @spec everyone_returned?(%__MODULE__{}) :: boolean()
-  defp everyone_returned?(%__MODULE__{in_flight: 0, expected_inserts: expected} = state)
-       when expected > 0,
-       do: state.runtime.commit_siblings > 0 and inserts(state.pending) >= expected
+  defp everyone_returned?(
+         %__MODULE__{in_flight: 0, expected_inserts: expected, chunks: [chunk | _rest]} = state
+       )
+       when expected > 0 do
+    packed?(chunk) and state.runtime.commit_siblings > 0 and
+      inserts(state.pending) >= expected
+  end
 
   defp everyone_returned?(_state), do: false
 

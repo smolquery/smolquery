@@ -648,7 +648,8 @@ defmodule Smolquery.BufferService.TableBufferTest do
       assert {:ok, %{row_count: 1}} = Client.write_batch(name, @table, batch(1..1))
     end
 
-    test "a window closes at once when every caller to expect is waiting", context do
+    test "text waits out its window also when as many callers are back as were answered",
+         context do
       %{name: name} =
         start_buffer_service(context,
           flush_interval_ms: 60_000,
@@ -662,12 +663,10 @@ defmodule Smolquery.BufferService.TableBufferTest do
 
       assert [{:ok, _ack}, {:ok, _other}] = Task.await_many([write_from.(1), write_from.(2)])
 
-      first = write_from.(3)
-      assert Eventually.until(fn -> accumulated_rows(name) == 1 end)
-      assert Task.yield(first, 100) == nil
-
-      second = write_from.(4)
-      assert [{:ok, _ack}, {:ok, _other}] = Task.await_many([first, second], 500)
+      again = [write_from.(3), write_from.(4)]
+      assert Eventually.until(fn -> accumulated_rows(name) == 2 end)
+      assert Task.yield_many(again, 300) == Enum.map(again, &{&1, nil})
+      assert [{:ok, _ack}, {:ok, _other}] = Task.await_many(again)
     end
 
     test "commit_siblings: 0 keeps the full interval", context do
