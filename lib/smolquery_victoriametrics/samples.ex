@@ -54,7 +54,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   so up to `max_concurrent_fetches` x `max_samples` samples of frames,
   about 320 MB at the defaults, can be in flight before one is refused.
 
-  `series_query/3` stays for `/api/v1/series`, which reads names and labels
+  `series_query/4` stays for `/api/v1/series`, which reads names and labels
   only.
 
   ## The predicate, and why it prunes
@@ -290,7 +290,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   """
   @spec series_query(Runtime.t(), MetricExpr.t(), {integer(), integer()}, [Tables.source()]) ::
           {:ok, String.t(), [term()]} | {:error, reason()}
-  def series_query(runtime, expr, range, sources \\ [:samples])
+  def series_query(runtime, expr, range, sources)
 
   def series_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}, [:samples]) do
     with {:ok, predicate, params} <- where(expr, from_ms, to_ms) do
@@ -336,7 +336,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   """
   @spec select_query(Runtime.t(), MetricExpr.t(), {integer(), integer()}, [Tables.source()]) ::
           {:ok, String.t(), [term()]} | {:error, reason()}
-  def select_query(runtime, expr, range, sources \\ [:samples])
+  def select_query(runtime, expr, range, sources)
 
   def select_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}, [:samples]) do
     with {:ok, predicate, params} <- where(expr, from_ms, to_ms) do
@@ -419,7 +419,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
 
   @doc """
   The series `expr` matches in `[from_ms, to_ms]` with their samples, in
-  fingerprint order, from one grouped query (`select_query/3`).
+  fingerprint order, from one grouped query (`select_query/4`).
 
   `{:error, {:too_many_series, max}}` past the runtime's `max_series`, and
   `{:error, {:too_many_samples, max}}` past `max_samples`: the runtime's,

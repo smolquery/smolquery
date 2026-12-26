@@ -82,7 +82,7 @@ defmodule SmolqueryVictoriaMetrics.Labels do
   """
   @spec where(MetricExpr.t() | nil, range(), Tables.source(), [term()]) ::
           {:ok, String.t(), [term()]} | {:error, Samples.reason()}
-  def where(selector, {from_ms, to_ms} = range, source \\ :samples, params \\ []) do
+  def where(selector, {from_ms, to_ms} = range, source, params \\ []) do
     bounds =
       case source do
         :samples -> Samples.between("ts", from_ms, to_ms)
@@ -97,7 +97,7 @@ defmodule SmolqueryVictoriaMetrics.Labels do
   """
   @spec names_query(Runtime.t(), MetricExpr.t() | nil, range(), pos_integer(), [Tables.source()]) ::
           {:ok, String.t(), [term()]} | {:error, Samples.reason()}
-  def names_query(%Runtime{} = runtime, selector, range, limit, sources \\ [:samples]),
+  def names_query(%Runtime{} = runtime, selector, range, limit, sources),
     do: distinct(runtime, :names, selector, range, limit, sources)
 
   @doc """
@@ -112,7 +112,7 @@ defmodule SmolqueryVictoriaMetrics.Labels do
           pos_integer(),
           [Tables.source()]
         ) :: {:ok, String.t(), [term()]} | {:error, Samples.reason()}
-  def values_query(%Runtime{} = runtime, name, selector, range, limit, sources \\ [:samples]),
+  def values_query(%Runtime{} = runtime, name, selector, range, limit, sources),
     do: distinct(runtime, {:values, name}, selector, range, limit, sources)
 
   defp distinct(runtime, wanted, selector, range, limit, sources) do

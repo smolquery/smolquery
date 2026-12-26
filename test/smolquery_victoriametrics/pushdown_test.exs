@@ -194,12 +194,12 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
     end
   end
 
-  describe "sql/2" do
+  describe "sql/3" do
     test "binds the labels, then the grid and the window, after the predicate's parameters" do
       runtime = Runtime.new(name: :pushdown_sql_test, password: "pw")
       plan = plan!(~s|sum by (job, __name__) (m{a="1"})|)
 
-      assert {:ok, sql, params} = Pushdown.sql(plan, runtime)
+      assert {:ok, sql, params} = Pushdown.sql(plan, runtime, [:samples])
 
       assert ["m", %NaiveDateTime{}, %NaiveDateTime{}, "a", "1", "job", 0, 30_000, 300_000, 3] =
                params
@@ -230,7 +230,7 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
 
     test "the stored infinity is a cast from text, which DuckDB 2.0's parser keeps as JSON (T-653)" do
       runtime = Runtime.new(name: :pushdown_sql_inf_test, password: "pw")
-      assert {:ok, sql, _params} = Pushdown.sql(plan!("sum(m)"), runtime)
+      assert {:ok, sql, _params} = Pushdown.sql(plan!("sum(m)"), runtime, [:samples])
 
       assert sql =~
                "CASE WHEN value >= CAST('1.7976931348623157e308' AS DOUBLE) THEN 'infinity'::DOUBLE " <>
@@ -241,7 +241,9 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
 
     test "a rollup other than the last sample is unnested to its window alone" do
       runtime = Runtime.new(name: :pushdown_sql_window_test, password: "pw")
-      assert {:ok, sql, _params} = Pushdown.sql(plan!("avg(avg_over_time(m[1m]))"), runtime)
+
+      assert {:ok, sql, _params} =
+               Pushdown.sql(plan!("avg(avg_over_time(m[1m]))"), runtime, [:samples])
 
       assert sql =~
                "least($7 - 1, CAST(floor((ts_ms + $6 - 1 - $4) / $5) AS BIGINT)))) AS k FROM s)"
@@ -253,7 +255,7 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
       runtime = Runtime.new(name: :pushdown_sql_stages_test, password: "pw")
 
       one = fn query ->
-        {:ok, sql, _params} = Pushdown.sql(plan!(query), runtime)
+        {:ok, sql, _params} = Pushdown.sql(plan!(query), runtime, [:samples])
         refute sql =~ "r AS", query
         sql
       end
@@ -270,7 +272,7 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
                "nullif(count(value) FILTER (WHERE NOT isnan(value)), 0)::DOUBLE AS value"
 
       two = fn query ->
-        {:ok, sql, _params} = Pushdown.sql(plan!(query), runtime)
+        {:ok, sql, _params} = Pushdown.sql(plan!(query), runtime, [:samples])
         sql
       end
 

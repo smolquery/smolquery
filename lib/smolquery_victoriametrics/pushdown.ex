@@ -387,7 +387,7 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
   """
   @spec sql(t(), Runtime.t(), [Tables.source()]) ::
           {:ok, String.t(), [term()]} | {:error, term()}
-  def sql(%__MODULE__{} = plan, %Runtime{} = runtime, sources \\ [:samples]) do
+  def sql(%__MODULE__{} = plan, %Runtime{} = runtime, sources) do
     with {:ok, read, params} <- read(sources, plan, runtime) do
       grid = length(params)
       scalars = Enum.reject([plan.phi, plan.scalar], &is_nil/1)
