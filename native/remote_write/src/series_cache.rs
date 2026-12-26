@@ -13,15 +13,29 @@
 //! Every entry also names the entry that followed it last time. Senders keep
 //! the order of a scrape, so the next run is nearly always that one, and one
 //! comparison of bytes replaces a hash and three reads of cold memory.
+//!
+//! The hash only finds an entry, and the whole run is compared before its id is
+//! used. Its seed comes from the operating system and is another one for each
+//! cache. With a seed that is known anybody can send runs that share one hash,
+//! and each of them would then be compared with all before it.
 
-use foldhash::fast::FixedState;
+use foldhash::SharedSeed;
+use foldhash::fast::SeedableRandomState;
 use hashbrown::HashTable;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const CHUNK_BYTES: usize = 1 << 20;
 const SLOT_BYTES: usize = 9;
+
+/// The part of the seeds that `foldhash` wants to live as long as the node.
+static SHARED_SEED: LazyLock<SharedSeed> = LazyLock::new(|| SharedSeed::from_u64(random()));
+
+/// 64 bits from the keys that the operating system gave the standard library.
+fn random() -> u64 {
+    RandomState::new().hash_one(0)
+}
 
 struct Entry {
     series: i64,
@@ -143,6 +157,7 @@ impl Generations {
 }
 
 pub struct SeriesCache {
+    hasher: SeedableRandomState,
     generations: RwLock<Generations>,
     generation_entries: usize,
     generation_bytes: usize,
@@ -156,14 +171,15 @@ pub struct Stats {
 impl SeriesCache {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         SeriesCache {
+            hasher: SeedableRandomState::with_seed(random(), &SHARED_SEED),
             generations: RwLock::default(),
             generation_entries: (max_entries / 2).clamp(1, u32::MAX as usize - 1),
             generation_bytes: max_bytes / 2,
         }
     }
 
-    pub fn hash(run: &[u8]) -> u64 {
-        FixedState::default().hash_one(run)
+    pub fn hash(&self, run: &[u8]) -> u64 {
+        self.hasher.hash_one(run)
     }
 
     /// A panic while the lock was held for writing may have left a generation

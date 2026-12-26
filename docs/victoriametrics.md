@@ -117,12 +117,12 @@ fix is answered 400 or 415:
 | status | when | vmagent | Prometheus, the collector |
 |---|---|---|---|
 | 204 | written | next block | next block |
-| 400 | the body does not decode, it inflates past `SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES`, a series has no `__name__` or repeats a label name, or a timestamp is out of range | a zstd block is re-sent as snappy and vmagent switches to remote write 1.0 for good; a snappy block is dropped | dropped |
+| 400 | the body does not decode, it inflates past `SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES`, a series has no `__name__` or repeats a label name, a timestamp is out of range, or with [labels once a series](#labels-once-a-series) the body holds more samples than one for each 8 bytes it may inflate to | a zstd block is re-sent as snappy and vmagent switches to remote write 1.0 for good; a snappy block is dropped | dropped |
 | 401 | no or wrong password | retried with backoff | dropped |
 | 413 | the body as sent is past `SMOLQUERY_INSERT_MAX_NDJSON_BYTES`; a compressed vmagent block never is | **retried with backoff, forever** | dropped |
 | 415 | a content type, `proto`, encoding or remote write 2.0 the edge does not read | as 400 | dropped |
 | 429 | the edge's in-flight bytes are taken, or the buffer is full, overloaded or at its backlog ceiling; `retry-after` | retried after `retry-after` | retried |
-| 500 | the table refused a row; nothing was written | retried | retried |
+| 500 | the table refused a row, or the decoder failed; nothing was written | retried | retried |
 | 503 | the ingest or buffer service is unreachable, ownership is moving, or the catalog did not answer; `retry-after` | retried after `retry-after` | retried |
 
 ## The table
@@ -188,6 +188,7 @@ A prototype, off by default. With `SMOLQUERY_VICTORIAMETRICS_COLUMNAR=true` the 
 - **A dropped table.** The next write that needs the table creates it, the node forgets what it knew, and the body runs again with its labels. Until a body needs a label row, no write notices that `metrics.samples_series` is gone or has lost rows. The check does.
 - **The check.** Once a minute (`SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS`, `60000`) a node that has written since the last check reads which series have a label row for the present, and remembers those instead of what it knew. The next body of a series that is missing there writes its labels again, under the same id, so the samples stored in between are found too, up to 48 hours back. A series that stops sending before that keeps samples without labels. A series that stopped a day ago is forgotten. When the check fails, the node keeps what it knew, logs a warning and tries again a minute later.
 - **What to watch.** `smolquery_victoriametrics_label_check_age_seconds`, the time since the last check that succeeded: past a few minutes on a node that writes, the check fails. `smolquery_victoriametrics_label_rows_total`, the rows written: about one a day for each series, more after a restart. A steady high rate is a sender of samples older than 48 hours, or more than a million series. `smolquery_victoriametrics_described_series`, the series known to have a row, and `smolquery_victoriametrics_label_cache_runs` and `_label_cache_bytes`, the label sets whose id the node remembers. The gauges are read every ten seconds.
+- **Bodies nobody sends by accident.** A sample can be an empty message of two bytes, and takes 24 bytes in the columns. So a body may hold one sample for each 8 bytes of `SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES`, 4,194,304 by default, and one with more is a 400. No real body gets there: with a present time a sample takes 9 bytes or more. A damaged body is a 400 as without this setting, and finding the reason costs about what decoding a good body costs. A 500 that says `the decoder failed` is a bug of the edge, and the log has the reason.
 - **Which table a query reads.** Every table that exists. `metrics.samples` is never rewritten, so while both are there a query reads both, and a series with samples in both is one series.
 
 ## The reads

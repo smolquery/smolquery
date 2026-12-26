@@ -2,7 +2,8 @@
 
 use crate::described_series::{self, Described, DescribedSeries};
 use crate::labels::{self, LABEL_KEY, Series};
-use crate::protobuf::{Reader, Refused, Value};
+use crate::protobuf::{Fault, Reader, Value};
+use crate::refusal::Refused;
 use crate::series_cache::{Found, Generations, Position, SeriesCache};
 use hashbrown::HashTable;
 use std::borrow::Cow;
@@ -13,7 +14,27 @@ const EXPONENT_MASK: u64 = 0x7FF0_0000_0000_0000;
 const MANTISSA_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
 
 /// The milliseconds `DateTime.from_unix/2` takes, years -9999 to 9999.
-const TIMESTAMP_MS: std::ops::RangeInclusive<i64> = -377_705_116_800_000..=253_402_300_799_999;
+pub const TIMESTAMP_MS: std::ops::RangeInclusive<i64> = -377_705_116_800_000..=253_402_300_799_999;
+
+/// The time in milliseconds and the bits of the value of a sample.
+#[inline(always)]
+pub fn sample(message: &[u8]) -> Result<(i64, u64), Fault> {
+    let (mut timestamp_ms, mut bits) = (0i64, 0u64);
+    let mut reader = Reader::new(message);
+    while let Some(field) = reader.field()? {
+        match (field.number, field.value) {
+            (1, Value::Fixed64(bytes)) => bits = u64::from_le_bytes(bytes),
+            (2, Value::Varint(value)) => timestamp_ms = value as i64,
+            _ => {}
+        }
+    }
+    Ok((timestamp_ms, bits))
+}
+
+#[inline(always)]
+pub fn is_nan(bits: u64) -> bool {
+    bits & EXPONENT_MASK == EXPONENT_MASK && bits & MANTISSA_MASK != 0
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Dropped {
@@ -23,15 +44,25 @@ pub struct Dropped {
     pub metadata: u64,
 }
 
-#[derive(Default)]
 pub struct Columns {
     pub series: Vec<[u8; 8]>,
     pub ts_us: Vec<[u8; 8]>,
     pub value: Vec<[u8; 8]>,
     pub dropped: Dropped,
+    max_samples: usize,
 }
 
 impl Columns {
+    fn new(max_samples: usize) -> Self {
+        Columns {
+            series: Vec::new(),
+            ts_us: Vec::new(),
+            value: Vec::new(),
+            dropped: Dropped::default(),
+            max_samples,
+        }
+    }
+
     fn count(&self) -> usize {
         self.ts_us.len()
     }
@@ -49,25 +80,16 @@ impl Columns {
 
     #[inline(always)]
     fn sample(&mut self, message: &[u8]) -> Result<(), Refused> {
-        let (mut timestamp_ms, mut bits) = (0i64, 0u64);
-        let mut reader = Reader::new(message);
-        while let Some(field) = reader.field()? {
-            match (field.number, field.value) {
-                (1, Value::Fixed64(bytes)) => bits = u64::from_le_bytes(bytes),
-                (2, Value::Varint(value)) => timestamp_ms = value as i64,
-                _ => {}
-            }
+        let (timestamp_ms, mut bits) = sample(message)?;
+        if is_nan(bits) {
+            self.dropped.nan += 1;
+            return Ok(());
         }
-
         if bits & EXPONENT_MASK == EXPONENT_MASK {
-            if bits & MANTISSA_MASK != 0 {
-                self.dropped.nan += 1;
-                return Ok(());
-            }
             bits -= 1;
         }
 
-        if !TIMESTAMP_MS.contains(&timestamp_ms) {
+        if self.count() == self.max_samples || !TIMESTAMP_MS.contains(&timestamp_ms) {
             return Err(Refused);
         }
         self.ts_us.push((timestamp_ms * 1_000).to_le_bytes());
@@ -122,7 +144,9 @@ pub struct LabelRow<'a> {
 impl<'a> Undecoded<'a> {
     fn add(&mut self, hash: u64, run: Cow<'a, [u8]>, samples: Range<usize>) {
         let run = self.slot(hash, run);
-        self.samples.push(UndecodedSamples { samples, run });
+        if !samples.is_empty() {
+            self.samples.push(UndecodedSamples { samples, run });
+        }
     }
 
     fn slot(&mut self, hash: u64, run: Cow<'a, [u8]>) -> usize {
@@ -201,7 +225,6 @@ pub struct Walked<'a> {
     pub epoch: u64,
 }
 
-#[derive(Default)]
 struct Walk<'a> {
     columns: Columns,
     position: Position,
@@ -211,6 +234,7 @@ struct Walk<'a> {
 
 /// What the node knew when the walk began.
 struct Known<'k> {
+    cache: &'k SeriesCache,
     runs: &'k Generations,
     described: &'k Described,
 }
@@ -218,15 +242,25 @@ struct Known<'k> {
 /// Walks `body` with the cache and the set held for reading. Nothing slow
 /// happens under the locks: a run whose labels are needed is only noted, for
 /// `Undecoded::resolve` to decode.
+///
+/// A body with more than `max_samples` is refused at the first one too many. A
+/// sample can be two bytes and always becomes three columns of eight.
 pub fn walk<'a>(
     body: &'a [u8],
+    max_samples: usize,
     cache: &SeriesCache,
     described: &DescribedSeries,
 ) -> Result<Walked<'a>, Refused> {
-    let mut walk = Walk::default();
+    let mut walk = Walk {
+        columns: Columns::new(max_samples),
+        position: Position::default(),
+        undecoded: Undecoded::default(),
+        aging: Vec::new(),
+    };
     let runs = cache.read();
     let described = described.read();
     let known = Known {
+        cache,
         runs: &runs,
         described: &described,
     };
@@ -286,7 +320,7 @@ impl<'a> Walk<'a> {
         let run = &message[..length];
         match expected {
             Some((series, _)) if self.is_described(series, first, known) => {}
-            Some(_) => self.leave_undecoded(SeriesCache::hash(run), Cow::Borrowed(run), first),
+            Some(_) => self.leave_undecoded(known.cache.hash(run), Cow::Borrowed(run), first),
             None => self.lookup(Cow::Borrowed(run), first, known),
         }
         Ok(())
@@ -329,7 +363,7 @@ impl<'a> Walk<'a> {
 
     #[inline]
     fn lookup(&mut self, run: Cow<'a, [u8]>, first: usize, known: &Known) {
-        let hash = SeriesCache::hash(&run);
+        let hash = known.cache.hash(&run);
         match known.runs.find(&mut self.position, hash, &run) {
             Found::Current(series) if self.is_described(series, first, known) => {}
             Found::Previous(series) if self.is_described(series, first, known) => {

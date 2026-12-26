@@ -7,12 +7,15 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
   use ExUnit.Case, async: true
 
+  import Bitwise
+  import ExUnit.CaptureLog
   import Smolquery.RemoteWriteBodies
 
+  alias Smolquery.RemoteWriteColumnsInElixir
   alias Smolquery.Snappy
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns
-  alias SmolqueryVictoriaMetrics.RemoteWriteColumns.Native
   alias SmolqueryVictoriaMetrics.SeriesId
+  alias SmolqueryVictoriaMetrics.Write
 
   @fixtures Path.expand("../support/fixtures/victoriametrics", __DIR__)
   @limit [max_bytes: 33_554_432]
@@ -64,18 +67,17 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     do: for({until_ms, _series, _name, _labels} <- label_rows, do: until_ms)
 
   defp assert_same(memory, body) do
-    expected = RemoteWriteColumns.decode_in_elixir(body, :identity, @limit)
+    expected = RemoteWriteColumnsInElixir.decode(body, :identity, @limit)
 
-    case Native.decode(memory, body, :identity, @limit[:max_bytes]) do
+    case decode(memory, body) do
       {:ok, decoded} ->
         assert columns({:ok, decoded}) == columns(expected)
         {:ok, %{label_rows: every_row}} = expected
         assert decoded.label_rows -- every_row == []
         decoded
 
-      :refused ->
-        assert {:error, _reason} = expected
-        assert decode(memory, body) == expected
+      refused ->
+        assert refused == expected
         nil
     end
   end
@@ -229,8 +231,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
         id = SeriesId.new(name, others)
 
-        assert {:ok, natively} = Native.decode(memory, body, :identity, @limit[:max_bytes])
-        assert {:ok, in_elixir} = RemoteWriteColumns.decode_in_elixir(body, :identity, @limit)
+        assert {:ok, natively} = decode(memory, body)
+        assert {:ok, in_elixir} = RemoteWriteColumnsInElixir.decode(body, :identity, @limit)
         assert integers(natively.series) == [id]
         assert natively.label_rows == [{SeriesId.until(id, 1), id, name, Enum.sort(others)}]
         assert natively.label_rows == in_elixir.label_rows
@@ -256,6 +258,147 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       end)
       |> Enum.each(fn result -> assert {:ok, _decoded} = result end)
     end
+  end
+
+  describe "a refused body" do
+    defp without_snappy_text({:error, {:invalid_snappy, text}}) when is_binary(text),
+      do: {:error, :invalid_snappy}
+
+    defp without_snappy_text(decoded), do: columns(decoded)
+
+    defp assert_same_block(memory, block) do
+      expected =
+        block |> RemoteWriteColumnsInElixir.decode(:snappy, @limit) |> without_snappy_text()
+
+      assert without_snappy_text(decode(memory, block, :snappy)) == expected
+      expected
+    end
+
+    defp random_element do
+      case :rand.uniform(4) do
+        1 -> <<4 <<< 2, :rand.bytes(5)::binary>>
+        2 -> <<60 <<< 2, 2, :rand.bytes(3)::binary>>
+        3 -> <<Enum.random(0..255), :rand.bytes(:rand.uniform(4))::binary>>
+        4 -> <<3 <<< 2 ||| 2, :rand.uniform(6) - 1, 0>>
+      end
+    end
+
+    test "that is a damaged snappy block is one for Smolquery.Snappy too" do
+      :rand.seed(:exsss, 5)
+      memory = memory()
+      whole = File.read!(Path.join(@fixtures, "write_snappy.bin"))
+
+      damaged = for _ <- 1..300, do: assert_same_block(memory, damage(whole))
+
+      for _block <- 1..5_000 do
+        elements = for _ <- 1..:rand.uniform(5), into: "", do: random_element()
+        assert_same_block(memory, varint(:rand.uniform(20)) <> elements)
+      end
+
+      for block <- ["", <<0x80>>, <<0>>, <<0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0>>],
+          do: assert_same_block(memory, block)
+
+      assert {:error, :invalid_snappy} in damaged
+
+      assert decode(memory, <<9, 0, "a">>, :snappy) ==
+               {:error,
+                {:invalid_snappy,
+                 "snappy: corrupt input (header mismatch; expected 9 decompressed bytes but got 1)"}}
+    end
+
+    test "names a repeated label with the first 100 of its series" do
+      labels = for index <- 1..150, do: {"l#{index}", "v"}
+      body = one("m", labels ++ [{"l1", "again"}])
+
+      assert {:error, {:duplicate_label, series, "l1"}} = decode(memory(), body)
+      assert String.starts_with?(series, ~s(m{l1="v",l2="v",))
+      assert String.ends_with?(series, ~s(,l100="v"}))
+    end
+
+    test "leaves the memory as it was" do
+      memory = memory()
+      before = RemoteWriteColumns.memory_stats(memory)
+      assert {:error, _reason} = decode(memory, one("m") <> <<0x0A, 9>>)
+      assert RemoteWriteColumns.memory_stats(memory) == before
+    end
+  end
+
+  describe "the samples of a body" do
+    @present_ms 1_798_290_000_000
+
+    test "are at most one for each 8 bytes it may be" do
+      name = label("__name__", "m")
+      body = fn count -> series([name, :binary.copy(bytes(2, ""), count)]) end
+
+      assert {:ok, %{count: 1_000}} =
+               RemoteWriteColumns.decode(memory(), body.(1_000), :identity, max_bytes: 8_007)
+
+      for encoded <- [body.(1_001), body.(1_001) <> <<0x0A, 9>>, one("n") <> body.(1_000)],
+          do:
+            assert(
+              RemoteWriteColumns.decode(memory(), encoded, :identity, max_bytes: 8_007) ==
+                {:error, {:too_many_samples, 1_000}}
+            )
+    end
+
+    test "do not count when they are NaN" do
+      nan = sample(@now_ms, 0x7FF8_0000_0000_0001)
+      body = series([label("__name__", "m"), :binary.copy(nan, 50), sample(@now_ms, 1.0)])
+
+      assert {:ok, %{count: 1, dropped: %{nan: 50}}} =
+               RemoteWriteColumns.decode(memory(), body, :identity, max_bytes: 2_000)
+    end
+
+    test "fit when the body is full of the shortest ones with a present time" do
+      shortest = bytes(2, integer(2, @present_ms))
+      assert byte_size(shortest) == 9
+      body = series([label("__name__", "m"), :binary.copy(shortest, 10_000)])
+
+      assert {:ok, %{count: 10_000}} =
+               RemoteWriteColumns.decode(memory(), body, :identity, max_bytes: byte_size(body))
+    end
+  end
+
+  describe "a cache" do
+    @seed_of_a_known_hash 0xC0AC_29B7_C97C_50DD
+
+    defp crafted_runs(seed) do
+      for index <- 1..8_000, into: "" do
+        value = <<index::64, 0::size(40)-unit(8), seed::little-64, 0::size(228)-unit(8)>>
+        series([label("__name__", value)])
+      end
+    end
+
+    defp microseconds(body) do
+      times =
+        for _round <- 1..3 do
+          memory = memory()
+          {us, {:error, _not_text}} = :timer.tc(fn -> decode(memory, body) end)
+          us
+        end
+
+      Enum.min(times)
+    end
+
+    test "is not slowed down by runs that share a hash under a known seed" do
+      crafted = microseconds(crafted_runs(@seed_of_a_known_hash))
+      assert crafted < 10 * microseconds(crafted_runs(@seed_of_a_known_hash + 1)) + 1_000
+    end
+  end
+
+  test "a native call that fails is logged and answered, and not tried again in Elixir" do
+    log =
+      capture_log(fn ->
+        assert {:error, {:decoder_failed, message}} = decode(make_ref(), one("m"))
+        assert message =~ "argument"
+
+        assert {500, "internal", text, nil} =
+                 Write.failure({:error, {:decoder_failed, message}}, nil)
+
+        assert text =~ "the decoder failed"
+      end)
+
+    assert log =~ "the native remote write decoder failed"
   end
 
   describe "the label rows of a body" do
@@ -658,23 +801,6 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       end
 
       assert RemoteWriteColumns.memory_stats(memory).described == 1
-    end
-  end
-
-  describe "decode_in_elixir/3" do
-    test "answers the columns and every label row, and describes nothing" do
-      assert {:ok, %{count: 1, epoch: nil} = decoded} =
-               RemoteWriteColumns.decode_in_elixir(snappy(one("m")), :snappy, @limit)
-
-      assert [{until, id, "m", [{"job", "api"}]}] = decoded.label_rows
-      assert until == SeriesId.until(id, @now_ms)
-      memory = memory()
-      assert RemoteWriteColumns.describe(memory, decoded) == :ok
-      assert RemoteWriteColumns.memory_stats(memory).described == 0
-
-      assert integers(decoded.series) == [id]
-      assert integers(decoded.ts_us) == [@now_ms * 1_000]
-      assert floats(decoded.value) == [1.5]
     end
   end
 end

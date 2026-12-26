@@ -5,28 +5,31 @@ mod columns;
 mod described_series;
 mod labels;
 mod protobuf;
+mod refusal;
 mod series_cache;
+mod snappy;
 
 use columns::{Dropped, LabelRow, Walked};
 use described_series::DescribedSeries;
-use protobuf::Refused;
+use refusal::{Refusal, Refused};
 use rustler::{
     Atom, Binary, Encoder, Env, Error, NewBinary, NifMap, NifResult, NifUnitEnum, ResourceArc, Term,
 };
 use series_cache::SeriesCache;
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod atoms {
-    rustler::atoms! { ok, refused }
+    rustler::atoms! { ok }
 }
 
-/// The most inflated bytes a scheduler thread keeps for the next body.
-const KEPT_BYTES: usize = 8 << 20;
-
-thread_local! {
-    static INFLATED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
+/// The bytes of a body for each sample it may hold.
+///
+/// A sample takes nine bytes at least when its time is a present one: two for
+/// the key and the length of its message, one for the key of the time and six
+/// for the time. A value of zero is left out. With eight, a sample of January
+/// 1970 fits too. So no body with real samples is refused, and the columns of
+/// any body are at most three times what it may inflate to.
+const BYTES_A_SAMPLE: usize = 8;
 
 /// What a node remembers of the series it writes: which id a run has, and
 /// which series have a durable label row.
@@ -115,25 +118,26 @@ fn decode<'a>(
     encoding: Encoding,
     max_bytes: usize,
 ) -> Term<'a> {
-    let decoded = match encoding {
-        Encoding::Identity if body.len() <= max_bytes => columns_term(env, &memory, &body),
-        Encoding::Identity => Err(Refused),
-        Encoding::Snappy => INFLATED.with_borrow_mut(|inflated| {
-            let decoded = inflate(&body, max_bytes, inflated)
-                .and_then(|body| columns_term(env, &memory, body));
-            if inflated.capacity() > KEPT_BYTES {
-                *inflated = Vec::new();
-            }
-            decoded
+    let answer = |body: &[u8]| answer(env, &memory, body, max_bytes / BYTES_A_SAMPLE);
+    let answered = match encoding {
+        Encoding::Identity if body.len() > max_bytes => Err(Refusal::TooLarge {
+            bytes: body.len(),
+            max_bytes,
         }),
+        Encoding::Identity => Ok(answer(&body)),
+        Encoding::Snappy => snappy::with_inflated(&body, max_bytes, answer),
     };
+    answered.unwrap_or_else(|refusal| refusal.encode(env))
+}
 
-    match decoded {
+/// `{:ok, columns}`, or `{:error, reason}` as `refusal` finds it.
+fn answer<'a>(env: Env<'a>, memory: &SeriesMemory, body: &[u8], max_samples: usize) -> Term<'a> {
+    match columns_term(env, memory, body, max_samples) {
         Ok(columns) => {
             memory.bodies.fetch_add(1, Ordering::Relaxed);
             (atoms::ok(), columns).encode(env)
         }
-        Err(Refused) => atoms::refused().encode(env),
+        Err(Refused) => refusal::of_request(body, max_samples).encode(env),
     }
 }
 
@@ -186,32 +190,17 @@ fn forget_described(memory: ResourceArc<SeriesMemory>) -> Atom {
     atoms::ok()
 }
 
-/// Inflates a snappy block. What it declares is checked before the buffer is
-/// grown, so a hostile length cannot make this allocate past `max_bytes`.
-fn inflate<'a>(
+fn columns_term<'a>(
+    env: Env<'a>,
+    memory: &SeriesMemory,
     body: &[u8],
-    max_bytes: usize,
-    inflated: &'a mut Vec<u8>,
-) -> Result<&'a [u8], Refused> {
-    let declared = snap::raw::decompress_len(body).map_err(|_| Refused)?;
-    if declared > max_bytes {
-        return Err(Refused);
-    }
-    if inflated.len() < declared {
-        inflated.resize(declared, 0);
-    }
-    let written = snap::raw::Decoder::new()
-        .decompress(body, &mut inflated[..declared])
-        .map_err(|_| Refused)?;
-    Ok(&inflated[..written])
-}
-
-fn columns_term<'a>(env: Env<'a>, memory: &SeriesMemory, body: &[u8]) -> Result<Term<'a>, Refused> {
+    max_samples: usize,
+) -> Result<Term<'a>, Refused> {
     let Walked {
         columns,
         undecoded,
         epoch,
-    } = columns::walk(body, &memory.cache, &memory.described)?;
+    } = columns::walk(body, max_samples, &memory.cache, &memory.described)?;
     let (columns, resolved) = undecoded.resolve(columns)?;
     if !resolved.is_empty() {
         let runs = undecoded.runs.iter().zip(&resolved);

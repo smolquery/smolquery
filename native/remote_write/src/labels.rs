@@ -1,11 +1,12 @@
 //! A series' labels: the raw run of label fields in a `TimeSeries` message,
 //! and the name, sorted labels and series id decoded from one.
 
-use crate::protobuf::{Reader, Refused, Value};
+use crate::protobuf::{Fault, Reader, Value};
+use crate::refusal::{Refusal, Refused};
 use sha2::{Digest, Sha256};
 
 pub const LABEL_KEY: u8 = 0x0A;
-const NAME_LABEL: &str = "__name__";
+pub const NAME_LABEL: &str = "__name__";
 
 pub struct Series<'a> {
     pub id: i64,
@@ -32,7 +33,7 @@ pub fn run_length(message: &[u8]) -> usize {
 
 /// The label fields of a message whose labels are not all at its start, joined
 /// into the run they would have made.
-pub fn joined_run(message: &[u8]) -> Result<Vec<u8>, Refused> {
+pub fn joined_run(message: &[u8]) -> Result<Vec<u8>, Fault> {
     let mut run = Vec::new();
     let mut reader = Reader::new(message);
     loop {
@@ -62,17 +63,7 @@ pub fn decode<'a>(run: &'a [u8], frames: &mut Vec<u8>) -> Result<Series<'a>, Ref
         }
     }
 
-    labels.sort_unstable();
-    if labels.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(Refused);
-    }
-
-    let name_at = labels
-        .iter()
-        .position(|(name, _)| *name == NAME_LABEL)
-        .ok_or(Refused)?;
-    let (_, name) = labels.remove(name_at);
-
+    let name = take_name(&mut labels).map_err(|_| Refused)?;
     Ok(Series {
         id: series_id(name, &labels, frames),
         name,
@@ -80,7 +71,29 @@ pub fn decode<'a>(run: &'a [u8], frames: &mut Vec<u8>) -> Result<Series<'a>, Ref
     })
 }
 
-fn label(message: &[u8]) -> Result<(&str, &str), Refused> {
+/// Why the labels of a series cannot be stored.
+pub enum Unusable<'a> {
+    Repeated(&'a str),
+    Unnamed,
+}
+
+/// Sorts `labels`, none of which has an empty value, and takes the name of the
+/// series out of them.
+pub fn take_name<'a>(labels: &mut Vec<(&'a str, &'a str)>) -> Result<&'a str, Unusable<'a>> {
+    labels.sort_unstable();
+    if let Some(pair) = labels.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(Unusable::Repeated(pair[0].0));
+    }
+
+    let name_at = labels
+        .iter()
+        .position(|(name, _)| *name == NAME_LABEL)
+        .ok_or(Unusable::Unnamed)?;
+    Ok(labels.remove(name_at).1)
+}
+
+/// The name and the value of a label field.
+pub fn label(message: &[u8]) -> Result<(&str, &str), Refusal<'_>> {
     let (mut name, mut value) = (&[][..], &[][..]);
     let mut reader = Reader::new(message);
     while let Some(field) = reader.field()? {
@@ -90,10 +103,12 @@ fn label(message: &[u8]) -> Result<(&str, &str), Refused> {
             _ => {}
         }
     }
-    Ok((
-        std::str::from_utf8(name).map_err(|_| Refused)?,
-        std::str::from_utf8(value).map_err(|_| Refused)?,
-    ))
+    let name = std::str::from_utf8(name)
+        .map_err(|_| Refusal::InvalidWriteRequest("a label name is not valid UTF-8".into()))?;
+    let value = std::str::from_utf8(value).map_err(|_| {
+        Refusal::InvalidWriteRequest(format!("the value of label {name} is not valid UTF-8"))
+    })?;
+    Ok((name, value))
 }
 
 /// `SmolqueryVictoriaMetrics.SeriesId.new/2`: the first byte of the hash of the

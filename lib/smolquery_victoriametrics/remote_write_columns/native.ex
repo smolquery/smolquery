@@ -26,10 +26,14 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   def memory_stats(_memory), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  Decodes one body on a dirty CPU scheduler. `:refused` carries no reason.
+  Decodes one body on a dirty CPU scheduler. A repeated label comes with the name
+  of its series and the first labels of it, for `RemoteWriteColumns` to word.
   """
   @spec decode(reference(), binary(), :snappy | :identity, non_neg_integer()) ::
-          {:ok, SmolqueryVictoriaMetrics.RemoteWriteColumns.t()} | :refused
+          {:ok, SmolqueryVictoriaMetrics.RemoteWriteColumns.t()}
+          | {:error,
+             SmolqueryVictoriaMetrics.RemoteWriteColumns.error()
+             | {:duplicate_label, String.t(), [{String.t(), String.t()}], String.t()}}
   def decode(_memory, _body, _encoding, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """

@@ -54,8 +54,9 @@ defmodule SmolqueryVictoriaMetrics.Write do
     * 400 — the body does not decompress or decode; it inflates, or
       declares it inflates, past `max_decoded_bytes`, as VictoriaMetrics
       answers its `-maxInsertRequestSize`; a series has no `__name__`, or
-      repeats a label name; or a timestamp is past what a `TIMESTAMP`
-      holds;
+      repeats a label name; a timestamp is past what a `TIMESTAMP` holds; or
+      the columnar path finds more samples than a body of that size can
+      hold (`SmolqueryVictoriaMetrics.RemoteWriteColumns`);
     * 413 — the body as sent is past `max_ndjson_bytes`. vmagent's
       compressed blocks are far below it, and every other client drops the
       block;
@@ -68,7 +69,8 @@ defmodule SmolqueryVictoriaMetrics.Write do
     * 503 with `retry-after` — the ingest or buffer service is not reachable,
       the table's ownership is moving, or the catalog could not answer;
     * 500 — the table refused a row, which with an all-or-nothing write means
-      nothing was written; the client must not drop the block silently.
+      nothing was written, or the native decoder failed; the client must not
+      drop the block silently.
 
   Every answer is `SmolqueryVictoriaMetrics.Errors`' JSON form.
 
@@ -306,7 +308,16 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
-  defp describe_series(%{name: name, labels: labels}) do
+  @doc """
+  A series as the sentence about its repeated label shows it, with its labels in
+  the order sent.
+  """
+  @spec describe_series(%{
+          :name => String.t() | nil,
+          :labels => [{String.t(), String.t()}],
+          optional(atom()) => term()
+        }) :: String.t()
+  def describe_series(%{name: name, labels: labels}) do
     pairs = Enum.map_join(labels, ",", fn {label, value} -> "#{label}=#{inspect(value)}" end)
     "#{name}{#{pairs}}"
   end
@@ -465,6 +476,16 @@ defmodule SmolqueryVictoriaMetrics.Write do
       {400, "bad_data",
        "the block inflates past #{max} bytes, the edge's max_decoded_bytes " <>
          "(SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES); it is dropped, send smaller blocks", nil}
+
+  defp describe({:too_many_samples, max}, runtime),
+    do:
+      {400, "bad_data",
+       "the block holds more than #{max} samples, one for each 8 of the " <>
+         "#{runtime.max_decoded_bytes} bytes it may inflate to; it is dropped, send smaller blocks",
+       nil}
+
+  defp describe({:decoder_failed, _message}, _runtime),
+    do: {500, "internal", "the block was not written: the decoder failed", nil}
 
   defp describe({invalid, message}, _runtime)
        when invalid in [:invalid_snappy, :invalid_zstd, :invalid_write_request],

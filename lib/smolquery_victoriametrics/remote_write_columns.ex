@@ -36,16 +36,30 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   sample more than 48 hours older than the latest one. A reader of the label
   table has to take a row it already has.
 
-  ## Refusals
-
-  The native decoder refuses a body without a reason. The body is then decoded
-  by `SmolqueryVictoriaMetrics.RemoteWrite`, which words the error, so a refusal
-  reads as it always did.
-
   ## Encodings
 
   Snappy is inflated natively. Zstd is inflated by `Smolquery.Zstd`, which is
   native code of the runtime already, and handed over as `:identity`.
+
+  ## Refusals
+
+  A body is refused for the same reasons and in the same words as by
+  `SmolqueryVictoriaMetrics.RemoteWrite` and `SmolqueryVictoriaMetrics.Write`, and
+  native code finds them too, so a damaged body costs about what a good one costs.
+  Two sentences differ. What is wrong with a damaged snappy block is said by the
+  `snap` crate, and a repeated label in a series with more than 100 labels names
+  the first 100.
+
+  One reason is this module's own. A sample can be two bytes, an empty message,
+  and becomes 24 bytes of columns, so 32 MiB of them would become 384. A body may
+  hold one sample for each 8 bytes of `:max_bytes`, which makes 96 of them. No
+  real body reaches that. A sample takes 9 bytes or more: 2 for the key and the
+  length of its message, 1 for the key of its time and 6 for a present time in
+  milliseconds. Only its value can be left out, when it is zero.
+
+  When the native call fails, which is a bug and not the body's fault, the answer
+  is `{:decoder_failed, message}`. It is logged, and nothing decodes the body
+  again.
   """
 
   require Logger
@@ -53,7 +67,6 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   alias Smolquery.Zstd
   alias SmolqueryVictoriaMetrics.RemoteWrite
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns.Native
-  alias SmolqueryVictoriaMetrics.SeriesId
   alias SmolqueryVictoriaMetrics.Write
 
   @typedoc """
@@ -73,8 +86,14 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
           value: binary(),
           dropped: RemoteWrite.dropped(),
           label_rows: [label_row()],
-          epoch: non_neg_integer() | nil
+          epoch: non_neg_integer()
         }
+
+  @type error ::
+          RemoteWrite.error()
+          | Write.series_error()
+          | {:too_many_samples, non_neg_integer()}
+          | {:decoder_failed, String.t()}
 
   @type memory :: reference()
 
@@ -122,19 +141,29 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   ## Options
 
-    * `:max_bytes`: required; the most bytes the uncompressed protobuf may be.
+    * `:max_bytes`: required; the most bytes the uncompressed protobuf may be. An
+      eighth of it is the most samples.
   """
   @spec decode(memory(), binary(), RemoteWrite.encoding(), max_bytes: non_neg_integer()) ::
-          {:ok, t()} | {:error, RemoteWrite.error() | Write.series_error()}
+          {:ok, t()} | {:error, error()}
   def decode(memory, body, :zstd, opts) do
     with {:ok, protobuf} <- Zstd.decode(body, opts), do: decode(memory, protobuf, :identity, opts)
   end
 
   def decode(memory, body, encoding, opts) do
-    case native(memory, body, encoding, Keyword.fetch!(opts, :max_bytes)) do
-      {:ok, columns} -> {:ok, columns}
-      :refused -> decode_in_elixir(body, encoding, opts)
+    case Native.decode(memory, body, encoding, Keyword.fetch!(opts, :max_bytes)) do
+      {:error, {:duplicate_label, name, labels, repeated}} ->
+        series = Write.describe_series(%{name: name, labels: labels})
+        {:error, {:duplicate_label, series, repeated}}
+
+      answer ->
+        answer
     end
+  rescue
+    error in [ArgumentError, ErlangError] ->
+      message = Exception.message(error)
+      Logger.error("the native remote write decoder failed: #{message}")
+      {:error, {:decoder_failed, message}}
   end
 
   @doc """
@@ -146,7 +175,6 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   """
   @spec describe(memory(), t()) :: :ok
   def describe(_memory, %{label_rows: []}), do: :ok
-  def describe(_memory, %{epoch: nil}), do: :ok
 
   def describe(memory, %{label_rows: label_rows, epoch: epoch}) do
     rows = for {until_ms, series, _name, _labels} <- label_rows, do: {series, until_ms}
@@ -184,66 +212,4 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   @spec finish_check(memory(), non_neg_integer(), binary(), binary()) :: boolean()
   def finish_check(memory, epoch, series, until_ms),
     do: Native.finish_check(memory, epoch, series, until_ms)
-
-  @spec native(memory(), binary(), :snappy | :identity, non_neg_integer()) ::
-          {:ok, t()} | :refused
-  defp native(memory, body, encoding, max_bytes) do
-    Native.decode(memory, body, encoding, max_bytes)
-  rescue
-    error in ErlangError ->
-      Logger.error("the native remote write decoder failed: #{Exception.message(error)}")
-      :refused
-  end
-
-  @doc """
-  What `decode/4` answers for a snappy or uncompressed body, without native code
-  and without a memory: no series of the body is described yet.
-  """
-  @spec decode_in_elixir(binary(), :snappy | :identity, max_bytes: non_neg_integer()) ::
-          {:ok, t()} | {:error, RemoteWrite.error() | Write.series_error()}
-  def decode_in_elixir(body, encoding, opts) do
-    empty = %{count: 0, series: <<>>, ts_us: <<>>, value: <<>>, label_rows: %{}}
-
-    with {:ok, columns, dropped} <-
-           RemoteWrite.reduce_body(body, encoding, empty, &append_series/2, opts) do
-      label_rows =
-        for {{series, until_ms}, {name, labels}} <- columns.label_rows,
-            do: {until_ms, series, name, labels}
-
-      {:ok, Map.merge(columns, %{label_rows: label_rows, dropped: dropped, epoch: nil})}
-    end
-  end
-
-  @spec append_series(RemoteWrite.series(), map()) ::
-          {:ok, map()} | {:error, Write.series_error()}
-  defp append_series(series, columns) do
-    with {:ok, name, labels} <- Write.name_and_labels(series),
-         do: append_samples(series.samples, {SeriesId.new(name, labels), name, labels}, columns)
-  end
-
-  @spec append_samples(
-          [{integer(), float()}],
-          {integer(), String.t(), [{String.t(), String.t()}]},
-          map()
-        ) :: {:ok, map()} | {:error, Write.series_error()}
-  defp append_samples([], _series, columns), do: {:ok, columns}
-
-  defp append_samples([{timestamp_ms, value} | samples], {id, name, labels} = series, columns) do
-    case Write.timestamp(timestamp_ms) do
-      {:ok, _timestamp} ->
-        row = {id, SeriesId.until(id, timestamp_ms)}
-
-        append_samples(samples, series, %{
-          columns
-          | count: columns.count + 1,
-            series: <<columns.series::binary, id::little-signed-64>>,
-            ts_us: <<columns.ts_us::binary, timestamp_ms * 1_000::little-signed-64>>,
-            value: <<columns.value::binary, value::little-float-64>>,
-            label_rows: Map.put_new(columns.label_rows, row, {name, labels})
-        })
-
-      :error ->
-        {:error, {:invalid_timestamp, timestamp_ms}}
-    end
-  end
 end

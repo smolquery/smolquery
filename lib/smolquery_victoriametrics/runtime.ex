@@ -90,8 +90,9 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   `max_decoded_bytes` is the most a remote write block may inflate to
   (`SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES`, `33_554_432`, 32 MiB): four
   times vmagent v1.152.0's largest block, `-remoteWrite.maxBlockSize` 8 MiB of
-  uncompressed protobuf, so its default blocks are always read. A block past
-  it is a 400, which vmagent drops rather than retries
+  uncompressed protobuf, so its default blocks are always read. With `columnar`
+  an eighth of it is also the most samples a block may hold. A block past
+  either is a 400, which vmagent drops rather than retries
   (`SmolqueryVictoriaMetrics.Write`).
 
   `columnar` sends every write through `SmolqueryVictoriaMetrics.WriteColumns`

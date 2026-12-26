@@ -139,6 +139,69 @@ defmodule SmolqueryVictoriaMetrics.WriteColumnsTest do
     defp empty?(%{"result" => result}), do: result == []
     defp empty?(list), do: list == []
 
+    test "a body that is refused gets the answer of the old path", context do
+      stack = VictoriaMetricsStack.start(context, layout: :points)
+      {old, new} = {edge(stack, false), edge(stack, true)}
+      good = RemoteWriteBodies.series([RemoteWriteBodies.label("__name__", "m")])
+      unnamed = RemoteWriteBodies.series([RemoteWriteBodies.label("job", "a")])
+      not_text = RemoteWriteBodies.series([RemoteWriteBodies.label("job", <<0xFF>>)])
+
+      repeated =
+        RemoteWriteBodies.series([
+          RemoteWriteBodies.label("job", "b"),
+          RemoteWriteBodies.label("__name__", "m"),
+          RemoteWriteBodies.label("job", "a \"1\" ü")
+        ])
+
+      late =
+        RemoteWriteBodies.series([
+          RemoteWriteBodies.label("__name__", "m"),
+          RemoteWriteBodies.sample(9_223_372_036_854_775_807, 1.0)
+        ])
+
+      refused = [unnamed, not_text, repeated, late, <<0x0A, 9>>, <<0x0B>>, <<0x02, 0>>, <<0x80>>]
+
+      blocks =
+        Enum.map(refused, &RemoteWriteBodies.snappy(good <> &1)) ++
+          [RemoteWriteBodies.snappy(unnamed <> late <> <<0x0A, 9>>), <<0x80>>]
+
+      for block <- blocks do
+        expected = post(old, block)
+        answered = post(new, block)
+        assert expected.status == 400
+        assert {answered.status, answered.body} == {400, expected.body}
+      end
+
+      for damaged <- [<<9, 0, "a">>, <<9, 1, 1>>] do
+        answered = post(new, damaged)
+        assert {post(old, damaged).status, answered.status} == {400, 400}
+
+        assert %{"errorType" => "bad_data", "error" => "snappy: corrupt input" <> _} =
+                 answered.body
+      end
+    end
+
+    test "a body with more samples than its size can hold is a 400", context do
+      stack = VictoriaMetricsStack.start(context, layout: :points, max_decoded_bytes: 800)
+      empty = RemoteWriteBodies.bytes(2, "")
+
+      body = fn count ->
+        RemoteWriteBodies.series([
+          RemoteWriteBodies.label("__name__", "m"),
+          :binary.copy(empty, count)
+        ])
+      end
+
+      assert VictoriaMetricsStack.remote_write(stack, body.(100)).status == 204
+      refused = VictoriaMetricsStack.remote_write(stack, body.(101))
+      assert refused.status == 400
+
+      assert %{"errorType" => "bad_data", "error" => "the block holds more than 100 samples" <> _} =
+               JSON.decode!(refused.resp_body)
+
+      assert count(stack, "samples_points") == 100
+    end
+
     test "a body reads back as it does from the old table", context do
       old = context |> VictoriaMetricsStack.start(layout: :samples) |> edge(false)
       new = context |> VictoriaMetricsStack.start(layout: :points) |> edge(true)
