@@ -96,6 +96,23 @@ defmodule Smolquery.Segments.IdTest do
     end
   end
 
+  describe "to_integer/1 and from_integer/1" do
+    test "are each other's inverse" do
+      id = Id.generate()
+      {:ok, value} = Id.to_integer(id)
+
+      assert Id.from_integer(value) == id
+      assert Id.from_integer(0) == String.duplicate("0", 26)
+      assert Id.to_integer("7" <> String.duplicate("Z", 25)) == {:ok, (1 <<< 128) - 1}
+    end
+
+    test "refuse what is not a ULID" do
+      assert Id.to_integer("nope") == :error
+      assert Id.to_integer(nil) == :error
+      assert_raise FunctionClauseError, fn -> Id.from_integer(1 <<< 128) end
+    end
+  end
+
   describe "valid?/1" do
     test "accepts generated ids" do
       assert Id.valid?(Id.generate())
