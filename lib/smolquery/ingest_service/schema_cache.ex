@@ -13,6 +13,16 @@ defmodule Smolquery.IngestService.SchemaCache do
   (PL-61 L3). The TTL bounds staleness for whatever no broadcast reaches: a
   node partitioned from the PubSub, an out-of-band catalog change.
 
+  An entry past half of its life is read again by one caller, which claims the
+  read by moving the entry's `refresh_at`; every other caller keeps the schema
+  it has, still inside the TTL. Without that, the end of an entry sent every
+  request in flight to the catalog at once: 204 reads that answered one after
+  another and held 20,000 requests a second for 2 s, once a minute. A read
+  that fails leaves the entry alone and is tried again a tenth of the TTL
+  later, so staleness stays bounded by the TTL. The answer replaces the entry
+  only while the claim still stands, so a read that began before a schema
+  change cannot put the old schema back after the change dropped it.
+
   A miss reads through `Smolquery.Catalog.table_schema/2` and caches only
   success — an unknown table stays a per-request catalog answer rather than a
   cached rejection that would outlive the table's creation.
@@ -34,6 +44,9 @@ defmodule Smolquery.IngestService.SchemaCache do
   alias Smolquery.Schema
   alias Smolquery.Segments.Store
 
+  @typep entry ::
+           {Store.table_ref(), Schema.t(), refresh_at :: integer(), expires_at :: integer()}
+
   @spec start_link(Runtime.t()) :: GenServer.on_start()
   def start_link(%Runtime{} = runtime) do
     GenServer.start_link(__MODULE__, runtime, name: Runtime.cache(runtime.name))
@@ -49,8 +62,8 @@ defmodule Smolquery.IngestService.SchemaCache do
     table = Runtime.cache(runtime.name)
 
     case on_table(fn -> :ets.lookup(table, table_ref) end) do
-      [{^table_ref, schema, expires_at}] ->
-        if now() < expires_at, do: {:ok, schema}, else: read_through(runtime, table, table_ref)
+      [{^table_ref, _schema, _refresh_at, _expires_at} = entry] ->
+        from_entry(runtime, table, entry, now())
 
       [] ->
         read_through(runtime, table, table_ref)
@@ -104,15 +117,64 @@ defmodule Smolquery.IngestService.SchemaCache do
     :exit, reason -> {:error, {:exit, reason}}
   end
 
+  @spec from_entry(Runtime.t(), atom(), entry(), integer()) ::
+          {:ok, Schema.t()} | {:error, term()}
+  defp from_entry(_runtime, _table, {_ref, schema, refresh_at, _expires_at}, now)
+       when now < refresh_at,
+       do: {:ok, schema}
+
+  defp from_entry(runtime, table, {_ref, schema, _refresh_at, expires_at} = entry, now)
+       when now < expires_at do
+    claimed_until = now + div(runtime.schema_cache_ttl_ms, 10) + 1
+
+    if replace(table, entry, :"$1", claimed_until, expires_at),
+      do: refresh(runtime, table, put_elem(entry, 2, claimed_until)),
+      else: {:ok, schema}
+  end
+
+  defp from_entry(runtime, table, {table_ref, _schema, _refresh_at, _expires_at}, _now),
+    do: read_through(runtime, table, table_ref)
+
+  @spec refresh(Runtime.t(), atom(), entry()) :: {:ok, Schema.t()}
+  defp refresh(runtime, table, {table_ref, schema, _claimed_until, _expires_at} = claimed) do
+    case Catalog.table_schema(runtime.catalog, table_ref) do
+      {:ok, fresh} ->
+        {refresh_at, expires_at} = lifetime(runtime)
+        _replaced = replace(table, claimed, {:const, fresh}, refresh_at, expires_at)
+
+        {:ok, fresh}
+
+      {:error, _reason} ->
+        {:ok, schema}
+    end
+  end
+
+  @spec replace(atom(), entry(), term(), integer(), integer()) :: boolean()
+  defp replace(table, {table_ref, _schema, refresh_at, expires_at}, schema, new_refresh, new_end) do
+    head = {table_ref, :"$1", refresh_at, expires_at}
+    body = {{{:const, table_ref}, schema, new_refresh, new_end}}
+
+    on_table(fn -> :ets.select_replace(table, [{head, [], [body]}]) end) == 1
+  end
+
+  @spec read_through(Runtime.t(), atom(), Store.table_ref()) ::
+          {:ok, Schema.t()} | {:error, term()}
   defp read_through(runtime, table, table_ref) do
     with {:ok, schema} <- Catalog.table_schema(runtime.catalog, table_ref) do
+      {refresh_at, expires_at} = lifetime(runtime)
+
       _inserted =
-        on_table(fn ->
-          :ets.insert(table, {table_ref, schema, now() + runtime.schema_cache_ttl_ms})
-        end)
+        on_table(fn -> :ets.insert(table, {table_ref, schema, refresh_at, expires_at}) end)
 
       {:ok, schema}
     end
+  end
+
+  @spec lifetime(Runtime.t()) :: {integer(), integer()}
+  defp lifetime(%Runtime{schema_cache_ttl_ms: ttl_ms}) do
+    now = now()
+
+    {now + div(ttl_ms, 2), now + ttl_ms}
   end
 
   defp on_table(call) do
