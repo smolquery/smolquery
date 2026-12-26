@@ -823,15 +823,16 @@ same for both.
   is found when the segment is opened, and sends the inputs to DuckDB, at every
   attempt. None of our writers makes a column of another type.
 - **An error teaches the compactor nothing about memory.** This merge has no
-  memory limit to run into and does not spill, so no row cap, span cap or row
-  width follows from it. The table backs off. Only an input whose bytes are wrong
-  counts toward the quarantine, under the input's URL.
+  memory limit to run into and does not spill, so no row cap or row width follows
+  from it. The table backs off. Only an input whose bytes are wrong counts toward
+  the quarantine, under the input's URL.
 - **One budget covers the whole merge.** It is `merge_copy_timeout_ms`, from the
   start to the last row group, for a seal and for a compaction. It is looked at
   between two inputs, two runs and two row groups. The copy of an input ends when
   it does, also when the store is silent, sends in drops or is asked again. The
-  merge then fails with the step it was at, and its table backs off. No engine is
-  recycled, since none is busy.
+  merge then fails with the step it was at. A compaction over a longer span takes
+  half as many bytes the next time, and backs off once it cannot take fewer. Any
+  other compaction backs off at once. No engine is recycled, since none is busy.
 - **Columns are found by field id.** So a dropped column is not read. The
   inputs may be in any order, so a changed clustering key needs no rule.
 - **The scratch file has no name.** It is unlinked when it is opened, and the

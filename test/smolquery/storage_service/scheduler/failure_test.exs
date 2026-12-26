@@ -32,14 +32,13 @@ defmodule Smolquery.StorageService.Scheduler.FailureTest do
   end
 
   describe "a failure of a merge without DuckDB" do
-    test "teaches no memory, no width and no cap, whatever it says" do
+    test "teaches no memory and no width, whatever it says" do
       message = "Out of Memory Error: failed to offload data block (22.3 GiB/22.3 GiB used)"
 
       for reason <- [
             {:packed_input_damaged, "s3://sealed/a.parquet", message},
             {:packed_seal_failed, message},
             {:fetch_failed, "s3://sealed/a.parquet", :enospc},
-            {:merge_timed_out, :copy_input, 300_000},
             {:row_count_mismatch, 2, 1}
           ],
           reason <- [reason, {:put_failed, "analytics/events/x.parquet", reason}] do
@@ -47,6 +46,18 @@ defmodule Smolquery.StorageService.Scheduler.FailureTest do
         refute Failure.engine_call_exited?(reason)
         refute Failure.stops_sweep?(reason)
         refute Failure.span_shrinks?(reason)
+        assert Failure.temp_cap_bytes(reason) == :error
+      end
+    end
+
+    test "asks for a smaller span when it ran out of time, and for nothing else" do
+      timed_out = {:merge_timed_out, :copy_input, 300_000}
+
+      for reason <- [timed_out, {:put_failed, "analytics/events/x.parquet", timed_out}] do
+        assert Failure.span_shrinks?(reason)
+        refute Failure.merge_oom?(reason)
+        refute Failure.engine_call_exited?(reason)
+        refute Failure.stops_sweep?(reason)
         assert Failure.temp_cap_bytes(reason) == :error
       end
     end

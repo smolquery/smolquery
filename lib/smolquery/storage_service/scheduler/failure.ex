@@ -104,9 +104,17 @@ defmodule Smolquery.StorageService.Scheduler.Failure do
 
   @doc """
   Whether a span-level failure is one a smaller group would avoid: an OOM,
-  or a call that exited for want of time.
+  a call that exited for want of time, or a merge of
+  `Smolquery.StorageService.PackedMerge` that ran out of its budget.
   """
   @spec span_shrinks?(term()) :: boolean()
-  def span_shrinks?(reason),
-    do: merge_oom?(reason) or stops_sweep?(reason) or engine_call_exited?(reason)
+  def span_shrinks?(reason) do
+    merge_oom?(reason) or stops_sweep?(reason) or engine_call_exited?(reason) or
+      merge_timed_out?(reason)
+  end
+
+  @spec merge_timed_out?(term()) :: boolean()
+  defp merge_timed_out?({:put_failed, _key, reason}), do: merge_timed_out?(reason)
+  defp merge_timed_out?({:merge_timed_out, _step, _ms}), do: true
+  defp merge_timed_out?(_reason), do: false
 end

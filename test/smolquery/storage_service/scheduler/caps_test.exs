@@ -29,7 +29,8 @@ defmodule Smolquery.StorageService.Scheduler.CapsTest do
       for reason <- [
             {:merge_failed, %Adbc.Error{message: "Out of Memory Error: failed to pin block"}},
             CallExited.new(:timeout),
-            {:call_exited, CallExited.new(:timeout)}
+            {:call_exited, CallExited.new(:timeout)},
+            {:put_failed, "k", {:merge_timed_out, :copy_input, 300_000}}
           ] do
         log =
           capture_log(fn ->

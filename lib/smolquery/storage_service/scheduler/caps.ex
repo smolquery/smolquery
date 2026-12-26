@@ -168,8 +168,8 @@ defmodule Smolquery.StorageService.Scheduler.Caps do
   A span-level group is sized by bytes up to `compact_target_bytes` and by no
   row count, so the lever `adjusted_row_caps/3` gives the hour level does not
   reach it. A span merge that fails for want of memory, spill or time, which
-  is an OOM, an engine call exit or a swap that timed out, halves that table's
-  span cap, never below `compact_max_bytes`, so the next sweep plans a smaller
+  is an OOM, an engine call exit, a merge without DuckDB that ran out of its
+  budget or a swap that timed out, halves that table's span cap, never below `compact_max_bytes`, so the next sweep plans a smaller
   group instead of the same one. Other failures leave the cap alone. Like the
   row caps, these live in the scheduler's state: a restart forgets them and
   the table starts again at the target.
