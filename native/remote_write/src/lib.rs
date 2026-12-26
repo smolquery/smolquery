@@ -109,7 +109,8 @@ fn new_memory(
     })
 }
 
-#[rustler::nif]
+/// It can wait for a lock while a set of many series is replaced.
+#[rustler::nif(schedule = "DirtyCpu")]
 fn memory_stats(memory: ResourceArc<SeriesMemory>) -> MemoryStats {
     let cached = memory.cache.stats();
     let (described, described_past) = memory.described.len();
