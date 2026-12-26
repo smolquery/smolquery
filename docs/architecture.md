@@ -828,10 +828,14 @@ same for both.
   and the number of rows must be the one the claim or the plan names. A
   compaction also asks DuckDB for the footers of its inputs, as every compaction
   does.
-- **The disk it needs** is the runs, one copied object, and the new file. All of
-  it is freed when the merge ends, and the next compaction or start of the node
-  removes a copy that a killed one left. The spill floor of the span level
-  (`compact_spill_floor_bytes`) is checked before a sweep, for this merge too.
+- **The disk it needs** is the runs, one copied object, and the new file. The
+  runs are larger than the inputs and take about 8 bytes a value at most. A merge
+  of 0.9 GB of values that hardly compress had 1.1 GB of runs, and 1.9 GB on disk
+  with the new file. All of it is freed when the merge ends, and the next
+  compaction or start of the node removes a copy that a killed one left. The
+  spill floor of the span level (`compact_spill_floor_bytes`, 2 GiB) is checked
+  before a sweep, for this merge too. A merge that fills the disk after that
+  fails and backs off.
 
 ### The handoff
 

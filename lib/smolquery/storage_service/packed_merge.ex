@@ -43,8 +43,13 @@ defmodule Smolquery.StorageService.PackedMerge do
   A sealed file is up to 1 GiB large, so it is read by its path and in pieces,
   see `Smolquery.Segments.PackedSeal`. A file in an object store is copied to
   local disk first (`Smolquery.Segments.Store.fetch/3`), added to the runs and
-  deleted before the next one is copied. So on disk are the runs, which are about
-  as large as all inputs, one input when they are objects, and the output.
+  deleted before the next one is copied.
+
+  On disk are the runs, one input when they are objects, and the output. The runs
+  are packed fast and not small, so they are larger than the inputs: 1.1 GB for
+  0.9 GB of values that hardly compress, 117 MB for 29 MB of values that repeat.
+  They take about 8 bytes a value at most, which is the rows as they are in
+  memory.
 
   ## Errors
 
