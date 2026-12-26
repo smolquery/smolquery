@@ -8,12 +8,14 @@ mod column;
 mod input;
 mod large_buffers;
 mod output;
+mod panics;
 mod runs;
 
 use bytes::Bytes;
 use column::{Column, Kind, Rows};
 use input::{ReadError, Segment};
 use output::{Options, Output};
+use panics::guarded;
 use parquet::file::reader::ChunkReader;
 use runs::{Merge, Runs};
 use rustler::{Atom, Binary, NifUnitEnum, NifUntaggedEnum, ResourceArc};
@@ -223,7 +225,7 @@ impl Gathering {
     }
 
     fn write_run(&mut self) -> Result<(), String> {
-        self.runs.write(&self.waiting).map_err(text)?;
+        guarded(|| self.runs.write(&self.waiting).map_err(text))?;
         self.waiting.iter_mut().for_each(Vec::clear);
         Ok(())
     }
@@ -235,51 +237,144 @@ fn create(
     path: String,
     options: Options,
 ) -> Result<ResourceArc<Sealed>, String> {
-    let mut state = inputs.take()?;
-    state.expect_no_open_file()?;
-    state.write_run()?;
-    let Gathering {
-        columns,
-        has_nan,
-        waiting,
-        runs,
-        rows,
-        ..
-    } = state;
-    drop(waiting);
-    let merge = runs.merge(columns.len()).map_err(text)?;
-    let group_rows = options.row_group_rows;
-    let group = columns
-        .iter()
-        .map(|_| Vec::with_capacity(rows.min(group_rows)))
-        .collect();
-    let output = Output::create(&path, columns, &has_nan, &options).map_err(text)?;
-    Ok(Slot::new(Writing {
-        merge,
-        group,
-        group_rows,
-        output,
-    }))
+    inputs.write_to(&path, &options).map(Slot::new)
+}
+
+impl Slot<Gathering> {
+    /// Ends the inputs. What comes out writes their rows to the file at `path`.
+    fn write_to(&self, path: &str, options: &Options) -> Result<Writing, String> {
+        guarded(|| {
+            let mut state = self.take()?;
+            state.expect_no_open_file()?;
+            state.write_run()?;
+            let Gathering {
+                columns,
+                has_nan,
+                waiting,
+                runs,
+                rows,
+                ..
+            } = state;
+            drop(waiting);
+            let merge = runs.merge(columns.len()).map_err(text)?;
+            let group_rows = options.row_group_rows;
+            let group = columns
+                .iter()
+                .map(|_| Vec::with_capacity(rows.min(group_rows)))
+                .collect();
+            let output = Output::create(path, columns, &has_nan, options).map_err(text)?;
+            Ok(Writing {
+                merge,
+                group,
+                group_rows,
+                output,
+            })
+        })
+    }
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn write_row_group(sealed: ResourceArc<Sealed>) -> Result<Progress, String> {
-    let mut state = sealed.take()?;
-    state.group.iter_mut().for_each(Vec::clear);
-    state
-        .merge
-        .fill(&mut state.group, state.group_rows)
-        .map_err(text)?;
-    if !state.group[0].is_empty() {
-        state.output.write_group(&state.group).map_err(text)?;
-    }
-    if state.merge.is_done() {
-        state.output.close().map_err(text)?;
-        Ok(Progress::Done)
-    } else {
-        sealed.put_back(state);
-        Ok(Progress::More)
+    sealed.write_next()
+}
+
+impl Slot<Writing> {
+    /// Writes the next row group, and the footer after the last one.
+    fn write_next(&self) -> Result<Progress, String> {
+        guarded(|| {
+            let mut state = self.take()?;
+            state.group.iter_mut().for_each(Vec::clear);
+            state
+                .merge
+                .fill(&mut state.group, state.group_rows)
+                .map_err(text)?;
+            if !state.group[0].is_empty() {
+                state.output.write_group(&state.group).map_err(text)?;
+            }
+            if state.merge.is_done() {
+                state.output.close().map_err(text)?;
+                Ok(Progress::Done)
+            } else {
+                self.put_back(state);
+                Ok(Progress::More)
+            }
+        })
     }
 }
 
 rustler::init!("Elixir.Smolquery.Segments.PackedSeal");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use output::Codec;
+
+    const OPTIONS: Options = Options {
+        compression: Codec::Zstd,
+        row_group_rows: 2,
+        page_bytes: None,
+    };
+
+    /// Three rows of one column, and the path of the output.
+    fn three_rows(name: &str) -> (Slot<Gathering>, String) {
+        let path = std::env::temp_dir().join(format!("packed_{name}_{}", std::process::id()));
+        let gathering = Gathering {
+            columns: vec![Column {
+                name: "id".into(),
+                kind: Kind::Int64,
+                field_id: Some(1),
+            }],
+            has_nan: vec![false],
+            waiting: vec![vec![3, 1, 2]],
+            run_rows: 100,
+            runs: Runs::create(&path.with_extension("runs"), vec![0]).unwrap(),
+            rows: 3,
+            file: None,
+        };
+        let path = path.to_str().unwrap().to_string();
+        (Slot(Mutex::new(Some(gathering))), path)
+    }
+
+    fn slot<T>(state: T) -> Slot<T> {
+        Slot(Mutex::new(Some(state)))
+    }
+
+    fn assert_panicked<T, U>(slot: &Slot<T>, answer: Result<U, String>) {
+        let message = answer.err().expect("an error");
+        assert!(message.starts_with("the seal panicked: "), "{message}");
+        assert_eq!(slot.take().err().unwrap(), "this seal has ended");
+    }
+
+    #[test]
+    fn the_rows_come_out_a_row_group_at_a_time() {
+        let (inputs, path) = three_rows("groups");
+        let output = slot(inputs.write_to(&path, &OPTIONS).unwrap());
+        assert!(output.write_next() == Ok(Progress::More));
+        assert!(output.write_next() == Ok(Progress::Done));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_panic_is_an_error_and_ends_the_seal() {
+        let (without_rows, path) = three_rows("panic_run");
+        let mut gathering = without_rows.take().unwrap();
+        gathering.waiting = Vec::new();
+        assert!(gathering.write_run().is_err());
+        without_rows.put_back(gathering);
+        assert_panicked(&without_rows, without_rows.write_to(&path, &OPTIONS));
+
+        let (inputs, path) = three_rows("panic_output");
+        let no_group = Options {
+            row_group_rows: 0,
+            ..OPTIONS
+        };
+        assert_panicked(&inputs, inputs.write_to(&path, &no_group));
+
+        let (inputs, path) = three_rows("panic_group");
+        let mut writing = inputs.write_to(&path, &OPTIONS).unwrap();
+        writing.group = Vec::new();
+        let output = slot(writing);
+        assert_panicked(&output, output.write_next());
+        std::fs::remove_file(path).unwrap();
+    }
+}

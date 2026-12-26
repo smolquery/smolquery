@@ -42,10 +42,10 @@ defmodule Smolquery.Segments.PackedSeal do
   Every function runs on a dirty I/O scheduler, for the time of one run or one
   row group. A node has as many dirty CPU schedulers as CPUs, and remote write
   decodes on them: with two CPUs, two seals there made a decode wait up to 240 ms.
-  One that fails answers `{:error, reason}`, and one that panics
-  raises. Either ends the seal: its files are closed and a later call answers an
-  error. The scratch file loses its name when it is opened, so nothing is left
-  of it, also when the node is killed.
+  One that fails answers `{:error, reason}`, also when the Rust code panics, since
+  a raise would take the process that merges with it. Either ends the seal: its
+  files are closed and a later call answers an error. The scratch file loses its
+  name when it is opened, so nothing is left of it, also when the node is killed.
 
   A segment whose bytes are wrong is `{:damaged, message}`, also when the reader
   of the pages panics on them. An error of the system, such as a full disk, is a

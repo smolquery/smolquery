@@ -364,6 +364,19 @@ defmodule Smolquery.Segments.PackedSealTest do
     refute File.exists?(scratch(dir))
   end
 
+  test "a panic is an error, closes the files and does not raise", %{tmp_dir: dir} do
+    [path] = write_segments([[{1, 1, 1}]], dir)
+    {:ok, inputs} = open(dir)
+    {:ok, 1} = PackedSeal.add(inputs, File.read!(path), @names)
+    no_rows = %{@options | row_group_rows: 0}
+
+    assert {:error, "the seal panicked: " <> _reason} =
+             PackedSeal.create(inputs, Path.join(dir, "sealed.parquet"), no_rows)
+
+    assert OpenFiles.containing(dir) == []
+    assert PackedSeal.read_run(inputs) == {:error, "this seal has ended"}
+  end
+
   test "keys that are not columns are refused", %{tmp_dir: dir} do
     assert {:error, _message} = PackedSeal.open(@columns, [], scratch(dir))
     assert {:error, _message} = PackedSeal.open(@columns, [3], scratch(dir))

@@ -34,9 +34,9 @@ pub enum Codec {
 
 #[derive(NifMap)]
 pub struct Options {
-    compression: Codec,
+    pub compression: Codec,
     pub row_group_rows: usize,
-    page_bytes: Option<usize>,
+    pub page_bytes: Option<usize>,
 }
 
 pub struct Output {

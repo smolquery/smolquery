@@ -2,15 +2,14 @@
 //! and PLAIN, DuckDB writes `OPTIONAL` columns with dictionaries.
 
 use crate::column::{Column, Rows};
+use crate::panics::unwound;
 use parquet::basic::Compression;
 use parquet::column::reader::ColumnReader;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::reader::{ChunkReader, FileReader, SerializedFileReader};
 use rustler::{NifTaggedEnum, NifUntaggedEnum};
-use std::any::Any;
 use std::error::Error;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// The values of a `FLOAT64` column that are turned into bits at once.
 const BATCH: usize = 8192;
@@ -62,18 +61,7 @@ fn damaged(message: String) -> ReadError {
 
 /// The reader of the pages panics on some damaged ones.
 fn caught<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|panic| Err(damaged(said(&*panic))))
-}
-
-fn said(panic: &(dyn Any + Send)) -> String {
-    let text = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied());
-    format!(
-        "a page that cannot be read: {}",
-        text.unwrap_or("no reason")
-    )
+    unwound(read).unwrap_or_else(|said| Err(damaged(format!("a page that cannot be read: {said}"))))
 }
 
 /// A Parquet file and how far it has been read. It holds one page of each
