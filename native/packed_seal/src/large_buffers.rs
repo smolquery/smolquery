@@ -5,6 +5,12 @@
 //! allocator of macOS keeps such a buffer when it is freed, and does not use it
 //! for the next one: a seal of 5.3 million rows left 180 MB behind that nothing
 //! held, and the next seal another 120 MB.
+//!
+//! A buffer is reserved, not promised: `MAP_NORESERVE`. The reader of a footer
+//! reserves room for as many entries as the footer names, and a damaged one can
+//! name two billion. Linux refuses to promise more memory than there is, and Rust
+//! ends the whole node when it gets none. With this flag the reader goes on, finds
+//! that the entries are not there, and answers an error.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr::{copy_nonoverlapping, null_mut};
@@ -28,7 +34,7 @@ unsafe impl GlobalAlloc for Allocator {
             return unsafe { System.alloc(layout) };
         }
         let protection = libc::PROT_READ | libc::PROT_WRITE;
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let kind = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
         let mapped = unsafe { libc::mmap(null_mut(), layout.size(), protection, kind, -1, 0) };
         if mapped == libc::MAP_FAILED {
             null_mut()

@@ -238,6 +238,17 @@ defmodule Smolquery.Segments.PackedSealTest do
     assert message =~ "in #{2 ** 45} rows"
   end
 
+  test "a footer that names two billion columns is an error, and does not end the node",
+       %{tmp_dir: dir} do
+    version = <<0x15, 0x04>>
+    two_billion_structs = <<0x19, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 0x07>>
+    footer = version <> two_billion_structs
+    file = "PAR1" <> footer <> <<byte_size(footer)::little-32>> <> "PAR1"
+
+    {:ok, inputs} = PackedSeal.open([{"id", :int64, 1}], [0], scratch(dir))
+    assert {:error, {:damaged, _message}} = PackedSeal.add(inputs, file, ["id"])
+  end
+
   test "a footer that names fewer rows than there are is an error", %{tmp_dir: dir} do
     ids = <<1::little-64, 2::little-64>>
     elements = [%{name: "id", type: :int64, converted: :int_64, field_id: 1}]
