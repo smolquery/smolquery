@@ -6,6 +6,8 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
 
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias Explorer.DataFrame
   alias Smolquery.BufferService
   alias Smolquery.Catalog
@@ -276,6 +278,21 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
 
     await(fn -> described(memory) == 0 end, 500)
     assert Process.alive?(owner)
+  end
+
+  test "a table with more than ten times the set fails the check, and the log says what to do",
+       %{stack: stack, now_ms: now_ms} do
+    write(stack, for(index <- 1..11, do: "job-#{index}"), now_ms)
+    small = %{stack.writer | name: :"#{stack.columnar}_tiny", described_series_entries: 1}
+    start_supervised!({DescribedSeries, small}, id: :tiny)
+
+    logged =
+      capture_log(fn ->
+        assert {:error, {:job, {:result_too_large, 10}}} = DescribedSeries.check(small.name)
+      end)
+
+    assert logged =~ "describes more than 10 series"
+    assert logged =~ "SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES"
   end
 
   test "a check that fails leaves the age of the last good one", %{stack: stack, now_ms: now_ms} do

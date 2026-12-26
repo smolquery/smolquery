@@ -200,12 +200,21 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
 
   defp checked({:error, reason}, state) do
     Logger.warning(
-      "the described series were not checked against the label table: #{inspect(reason)}. " <>
+      "the described series were not checked against the label table: #{because(reason)}. " <>
         "They stay as they are, next attempt in #{state.runtime.label_check_interval_ms} ms"
     )
 
     {{:error, reason}, state}
   end
+
+  @spec because(term()) :: String.t()
+  defp because({:job, {:result_too_large, most}}) do
+    "it describes more than #{most} series, ten times described_series_entries, so no check " <>
+      "can end well and labels that were lost are not written again; raise " <>
+      "SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES on every node that writes"
+  end
+
+  defp because(reason), do: inspect(reason)
 
   @spec create_missing(state()) :: {:ok | {:error, term()}, state()}
   defp create_missing(state) do
