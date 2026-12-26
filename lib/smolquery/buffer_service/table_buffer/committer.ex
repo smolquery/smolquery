@@ -104,7 +104,9 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
   no commit is logged. So memory holds at most two tails more than there are
   encoders, also when no segment can be written.
 
-  A tail that cannot be written is tried again every second. Its rows are on
+  A tail that cannot be written is tried again every second, under the same id. A
+  drop of that id that the failed attempt owes the replicas is settled first, or
+  it would take the good copy. Its rows are on
   disk and acked, so there is no caller to refuse them to. While it waits it
   holds an encoder, so `sync/2` waits for it too: until it lands, a read of the
   table fails rather than answer without its rows. A file that an earlier
@@ -600,8 +602,6 @@ defmodule Smolquery.BufferService.TableBuffer.Committer do
     end
   end
 
-  # An attempt that no replica acknowledged owes them a drop of its id. This
-  # attempt ships the same id again, so that drop would take the good copy.
   @spec retry(%__MODULE__{}, commit()) :: %__MODULE__{}
   defp retry(%__MODULE__{runtime: %{manifest: manifest}} = state, %{segment_id: id} = commit) do
     discard_unnamed(state, id)

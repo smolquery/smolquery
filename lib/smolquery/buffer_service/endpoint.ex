@@ -277,7 +277,8 @@ defmodule Smolquery.BufferService.Endpoint do
   named segments does not need it: a read of the whole named them. For a table
   without such rows it is one registry lookup and one atomic read. A table
   whose buffer is gone may have left a log behind, so its directory is listed,
-  and a log found there starts the buffer, which recovers it.
+  and a log found there starts the buffer, which recovers it before the supervisor
+  answers, also when somebody else is starting it.
 
   A buffer that dies is in the registry for a moment longer, and one can die
   while this waits for it. The table is then looked up again, as often as a
@@ -309,8 +310,6 @@ defmodule Smolquery.BufferService.Endpoint do
       settle(runtime, table_ref, retries - 1)
   end
 
-  # The supervisor starts one child at a time, so its answer comes after the
-  # recovery of a buffer that somebody else is starting, and the committer is there.
   @spec recover_logged(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
   defp recover_logged(runtime, table_ref) do
     with {:ok, _buffer} <- start_buffer(runtime, table_ref), do: land_logged(runtime, table_ref)
