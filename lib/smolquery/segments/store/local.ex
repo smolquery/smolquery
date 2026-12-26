@@ -16,11 +16,11 @@ defmodule Smolquery.Segments.Store.Local do
   bytes or nothing.
 
   The fsync covers the file's *contents*, not its directory entry. So an acked
-  segment survives a process, BEAM, or node crash, and a hard power cut can in principle lose the link even
-  though the bytes reached the platter. That window is strictly smaller than the
-  one this store already has by being single-copy — losing the disk loses the
-  data outright — so it is accepted and documented rather than worked around. A
-  shared store has neither failure mode.
+  segment survives a process, BEAM, or node crash, and a hard power cut can in
+  principle lose the link even though the bytes reached the platter. That window
+  is strictly smaller than the one this store already has by being single-copy —
+  losing the disk loses the data outright — so it is accepted and documented
+  rather than worked around. A shared store has neither failure mode.
 
   ## A committed key can never be blind-overwritten
 
