@@ -369,8 +369,10 @@ What that ack means:
   until the segment is in the manifest, so an acked row is still queryable at
   once. A log is deleted once the manifest holds its segment; the id they share
   tells a restart which logs are done and which it must write. A shutdown leaves
-  the rows in the log, so a node that is to go back to a version without it has
-  to be drained first.
+  the rows in the log. Any start of a release that knows the log writes them, and
+  an earlier release does not see them until then, so going back has an order
+  ([deployment.md](deployment.md#upgrade-notes)). A record names the version of
+  its format, and a log of a later version is left alone.
 - **A commit that fails leaves nothing in the commit log.** Its callers are
   told so and may send the batch again, so its record is cut off. A disk that
   refuses the cut too is reported as an error: after a crash those rows can be
@@ -1440,10 +1442,11 @@ Commit **size** and **frequency** are first-class, not derived (T-333). Tuning
 the group commit needs both, and a mean answers neither on its own.
 
 - `smolquery_buffer_flush_trigger_total{reason}` says *why* a window closed:
-  `rows`, `bytes`, `interval`, `idle`, `returned` (every caller to expect is
-  waiting), `ready` (packed columns, and no commit or caller to wait for), `schema`, `flush`, `drain`, or `shutdown`. This is the single fact
-  that names the knob in control. Raising `flush_max_bytes` from 2 MB to 48 MB
-  once changed nothing at 2-8 virtual users, because the 1 s interval was
+  `rows`, `bytes`, `interval`, `idle`, `schema`, `flush`, `drain`, or
+  `shutdown`, and for packed columns also `returned` (every caller to expect is
+  waiting) and `ready` (no commit and no caller to wait for). This is the single
+  fact that names the knob in control. Raising `flush_max_bytes` from 2 MB to
+  48 MB once changed nothing at 2-8 virtual users, because the 1 s interval was
   closing every window. That took a before-and-after latency comparison to
   establish. This counter says it outright.
 - `smolquery_buffer_log_commits_total` and its `microseconds` total count the

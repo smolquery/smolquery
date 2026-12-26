@@ -163,7 +163,7 @@ Every sample is one row of `metrics.samples` (`SMOLQUERY_VICTORIAMETRICS_TABLE=d
 
 ### Labels once a series
 
-A prototype, off by default. With `SMOLQUERY_VICTORIAMETRICS_COLUMNAR=true` the edge writes two other tables, named after the first, which hold the labels once a day for each series instead of beside every sample:
+Off by default. With `SMOLQUERY_VICTORIAMETRICS_COLUMNAR=true` the edge writes two other tables, named after the first, which hold the labels once a day for each series instead of beside every sample:
 
 | table | columns | clustering |
 |---|---|---|
@@ -172,6 +172,7 @@ A prototype, off by default. With `SMOLQUERY_VICTORIAMETRICS_COLUMNAR=true` the 
 
 - **Turning it on.** In two steps: first this release on every node that writes or queries, with the setting off, and then the setting. An earlier release reads `metrics.samples` alone. When the release and the setting arrive in one rolling update, a node that is not replaced yet answers 200 without the new samples. `metrics.samples` stays as it is, and queries read all three tables.
 - **Turning it off.** The setting first, on every node, and only then an earlier release, if you need one. With the setting off, new samples go to `metrics.samples` again and queries go on reading what is in the new tables. An earlier release does not: everything written while the setting was on is missing in its answers, without an error, until this release is back.
+- **Replicas.** A buffer without replicas and without a shared hot store appends the samples of a block to a log on its disk, syncs it and answers. With `SMOLQUERY_BUFFER_REPLICATION` of 2 or more, or with a shared store, a commit is a micro-segment as for every other table, and its writers wait for that. The labels are stored once a day in both cases, and the rest of this section holds.
 - **At either switch** a block can be stored twice. A node stores it and is restarted before it answers, the sender repeats it, and a node with the other setting writes it to the other tables, where nobody has seen it. Functions that count or add up samples, `count_over_time` and `sum_over_time`, then see its samples twice. It can happen to the blocks in flight at the restart, and to no others.
 - **Retention.** The two tables are created without one, also when `metrics.samples` has one. Set it on both, once the first write has created them. Thirty days, with the variables from [above](#the-table):
 
