@@ -803,7 +803,9 @@ same for both.
   one run is full, so of the file only one page of each column is in memory. A
   file in an object store is copied to local disk first
   (`Smolquery.Segments.Store.fetch/3`), one at a time, and deleted once its rows
-  are in the runs. A copy that is not as long as the object is an error.
+  are in the runs. A copy that is not as long as the object is an error, and so is
+  an answer without `content-length`: a store that never sends it, unlike S3, can
+  hold these tables but not compact them.
 - **It runs on dirty I/O schedulers**, away from the dirty CPU schedulers on which
   remote write decodes. On a node with two CPUs, two seals would hold both.
 - **The schema and the inputs decide, before any work.** There are 8
