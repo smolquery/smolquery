@@ -90,26 +90,17 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
   alias Plug.Conn.Utils
   alias Smolquery.BufferService.Backlog
-  alias Smolquery.Catalog
   alias Smolquery.IngestService
-  alias Smolquery.Schema
   alias SmolqueryApi.Admission
   alias SmolqueryApi.Body
   alias SmolqueryVictoriaMetrics.Errors
   alias SmolqueryVictoriaMetrics.RemoteWrite
   alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.Tables
   alias SmolqueryVictoriaMetrics.WriteColumns
 
   @remote_write_v1 "prometheus.WriteRequest"
   @remote_write_v2 "io.prometheus.write.v2.Request"
-  @clustering ["name", "ts"]
-  @schema Schema.new!([
-            {"name", :string, nullable: false},
-            {"series", :int64, nullable: false},
-            {"labels", {:map, :string, :string}},
-            {"ts", :timestamp, nullable: false},
-            {"value", :float64, nullable: false}
-          ])
 
   @typedoc """
   The NDJSON a request writes so far, its line count, its first row as
@@ -191,7 +182,8 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
-  defp answer(conn, {:rows_refused, refused, _errors} = reason, runtime) do
+  defp answer(conn, {what, refused, _errors} = reason, runtime)
+       when what in [:rows_refused, :labels_refused] do
     emit("refused", refused)
     Errors.send_error(conn, failure({:error, reason}, runtime))
   end
@@ -415,14 +407,9 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
-  defp create(%Runtime{catalog: catalog, table: {dataset, _table} = ref} = runtime) do
-    with :ok <- Catalog.create_dataset(catalog, dataset),
-         :ok <- Catalog.create_table(catalog, ref, @schema),
-         :ok <- Catalog.put_clustering(catalog, ref, @clustering) do
-      IngestService.Client.invalidate(runtime.ingest_name, ref)
-    else
-      {:error, reason} -> {:error, {:create_failed, reason}}
-    end
+  defp create(runtime) do
+    with {:error, reason} <- Tables.create(runtime, :samples),
+         do: {:error, {:create_failed, reason}}
   end
 
   defp samples(dropped, written) do
@@ -509,6 +496,11 @@ defmodule SmolqueryVictoriaMetrics.Write do
   defp describe({:rows_refused, _refused, [%{index: index, errors: [first | _rest]} | _more]}, _),
     do:
       {500, "internal", "the block was not written: sample #{index} refused: #{first.message}",
+       nil}
+
+  defp describe({:labels_refused, _refused, [%{errors: [first | _rest]} | _more]}, _),
+    do:
+      {500, "internal", "the block was not written: its labels were refused: #{first.message}",
        nil}
 
   defp describe({:create_failed, reason}, runtime),

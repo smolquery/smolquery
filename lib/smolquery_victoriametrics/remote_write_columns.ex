@@ -1,29 +1,39 @@
 defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   @moduledoc """
-  A Prometheus remote write body as packed columns.
-
-  Every sample repeats its labels on the wire. `decode/4` reads the labels of a
-  series once: a cache in native memory maps the raw bytes of its label fields
-  to the `series` id, and a sample of a series it holds costs one comparison of
-  bytes. The cache is one resource shared by every process of the node, off
-  every process heap.
+  A Prometheus remote write body as packed columns, and the label rows it needs.
 
   The rows are the ones `SmolqueryVictoriaMetrics.RemoteWrite` and
   `SmolqueryVictoriaMetrics.Write.lines/2` make from the same body, in the order
   sent: NaN is dropped and counted, the infinities become the largest finite
-  doubles, `series` is `SmolqueryVictoriaMetrics.Write.fingerprint/2`.
+  doubles. `series` is `SmolqueryVictoriaMetrics.SeriesId.new/2`.
 
-  ## New series
+  ## What a node remembers
 
-  `new_series` lists the series of the body that the cache does not hold, once
-  each, labels sorted, with the ones whose every sample was NaN among them.
-  Decoding does not put them into the cache. The caller writes them, and then
-  calls `remember/2`: until it does, every body that names them lists them
-  again, so a write that failed loses no labels.
+  Every sample repeats its labels on the wire. A `t:memory/0` keeps `decode/4`
+  from reading them each time. It is native memory, one for all processes of the
+  node, off every process heap, and holds two separate things:
 
-  A series can be listed again later: after a restart, after it left the cache,
-  or when a sender starts to send its labels in another order. Whoever stores
-  the labels has to take a series it already has.
+    * the *cache* maps the raw bytes of the label fields of a series to its id,
+      so a sample of a known series costs one comparison of bytes. The id is
+      computed from the labels, so an entry is never wrong. One that is gone
+      costs a hash.
+    * the *described set* maps an id to the latest `until`
+      (`SmolqueryVictoriaMetrics.SeriesId.until/2`) for which this node knows a
+      durable label row. That is a claim about a table, and it becomes false when
+      the table is dropped. `forget_described/1` empties the set.
+
+  ## Label rows
+
+  `label_rows` lists the rows of the label table that the body needs: one for
+  each sample that no known `until` describes, which is one that has not
+  `until - 48 h <= ts < until`. Rows of one series and one `until` are listed
+  once. A series with no sample left after NaN is dropped has none.
+
+  The caller writes them and then calls `describe/2`. Until it does, every body
+  that needs them lists them again, so a write that failed loses no labels. A
+  row can be listed again later: after a restart, when the set is full, or for a
+  sample more than 48 hours older than the latest one. A reader of the label
+  table has to take a row it already has.
 
   ## Refusals
 
@@ -42,16 +52,18 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   alias Smolquery.Zstd
   alias SmolqueryVictoriaMetrics.RemoteWrite
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns.Native
+  alias SmolqueryVictoriaMetrics.SeriesId
   alias SmolqueryVictoriaMetrics.Write
 
   @typedoc """
-  One series: its id, its name, and its other labels sorted by name.
+  One row of the label table: its `until` in milliseconds, the id of the series,
+  its name, and its other labels sorted by name.
   """
-  @type new_series :: {integer(), String.t(), [{String.t(), String.t()}]}
+  @type label_row :: {integer(), integer(), String.t(), [{String.t(), String.t()}]}
 
   @typedoc """
   The columns of a body: `count` little-endian 64-bit values each, integers in
-  `series` and `ts_us`, floats in `value`. `unsaved` is for `remember/2`.
+  `series` and `ts_us`, floats in `value`. `epoch` is for `describe/2`.
   """
   @type t :: %{
           count: non_neg_integer(),
@@ -59,32 +71,48 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
           ts_us: binary(),
           value: binary(),
           dropped: RemoteWrite.dropped(),
-          new_series: [new_series()],
-          unsaved: reference() | nil
+          label_rows: [label_row()],
+          epoch: non_neg_integer() | nil
         }
 
-  @type cache :: reference()
+  @type memory :: reference()
 
   @doc """
-  An empty cache.
+  An empty memory.
 
   ## Options
 
-    * `:max_entries`: required; the most label runs it holds.
-    * `:max_bytes`: required; the most bytes of runs and their index it holds.
+    * `:max_runs`: required; the most label runs the cache holds.
+    * `:max_run_bytes`: required; the most bytes of runs and their index it holds.
+    * `:max_described`: required; the most series the described set holds, about
+      40 bytes each. A full set takes no more.
 
-  Half of either limit starts a new generation and frees the one before the
-  last, so it holds between half and all of a limit once it has filled up.
+  Half of either limit of the cache starts a new generation and frees the one
+  before the last, so it holds between half and all of a limit once it has filled
+  up.
   """
-  @spec new_cache(max_entries: pos_integer(), max_bytes: pos_integer()) :: cache()
-  def new_cache(opts),
-    do: Native.new_cache(Keyword.fetch!(opts, :max_entries), Keyword.fetch!(opts, :max_bytes))
+  @spec new_memory(
+          max_runs: pos_integer(),
+          max_run_bytes: pos_integer(),
+          max_described: pos_integer()
+        ) :: memory()
+  def new_memory(opts) do
+    Native.new_memory(
+      Keyword.fetch!(opts, :max_runs),
+      Keyword.fetch!(opts, :max_run_bytes),
+      Keyword.fetch!(opts, :max_described)
+    )
+  end
 
   @doc """
-  The entries and bytes a cache holds.
+  The label runs and their bytes, and the described series, that a memory holds.
   """
-  @spec cache_stats(cache()) :: %{entries: non_neg_integer(), bytes: non_neg_integer()}
-  def cache_stats(cache), do: Native.cache_stats(cache)
+  @spec memory_stats(memory()) :: %{
+          runs: non_neg_integer(),
+          run_bytes: non_neg_integer(),
+          described: non_neg_integer()
+        }
+  def memory_stats(memory), do: Native.memory_stats(memory)
 
   @doc """
   Inflates and decodes a body.
@@ -93,29 +121,45 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
     * `:max_bytes`: required; the most bytes the uncompressed protobuf may be.
   """
-  @spec decode(cache(), binary(), RemoteWrite.encoding(), max_bytes: non_neg_integer()) ::
+  @spec decode(memory(), binary(), RemoteWrite.encoding(), max_bytes: non_neg_integer()) ::
           {:ok, t()} | {:error, RemoteWrite.error() | Write.series_error()}
-  def decode(cache, body, :zstd, opts) do
-    with {:ok, protobuf} <- Zstd.decode(body, opts), do: decode(cache, protobuf, :identity, opts)
+  def decode(memory, body, :zstd, opts) do
+    with {:ok, protobuf} <- Zstd.decode(body, opts), do: decode(memory, protobuf, :identity, opts)
   end
 
-  def decode(cache, body, encoding, opts) do
-    case native(cache, body, encoding, Keyword.fetch!(opts, :max_bytes)) do
+  def decode(memory, body, encoding, opts) do
+    case native(memory, body, encoding, Keyword.fetch!(opts, :max_bytes)) do
       {:ok, columns} -> {:ok, columns}
       :refused -> decode_in_elixir(body, encoding, opts)
     end
   end
 
   @doc """
-  Puts the new series of a body into the cache, once they are written.
-  """
-  @spec remember(cache(), t()) :: :ok
-  def remember(_cache, %{unsaved: nil}), do: :ok
-  def remember(cache, %{unsaved: unsaved}), do: Native.remember(cache, unsaved)
+  Puts the label rows of a body into the described set, once they are durable.
 
-  @spec native(cache(), binary(), :snappy | :identity, non_neg_integer()) :: {:ok, t()} | :refused
-  defp native(cache, body, encoding, max_bytes) do
-    Native.decode(cache, body, encoding, max_bytes)
+  Does nothing when the set was emptied after the body was decoded, because the
+  rows may have gone to the table that is no longer there. A later body then
+  lists them again.
+  """
+  @spec describe(memory(), t()) :: :ok
+  def describe(_memory, %{label_rows: []}), do: :ok
+  def describe(_memory, %{epoch: nil}), do: :ok
+
+  def describe(memory, %{label_rows: label_rows, epoch: epoch}) do
+    rows = for {until_ms, series, _name, _labels} <- label_rows, do: {series, until_ms}
+    Native.describe(memory, epoch, rows)
+  end
+
+  @doc """
+  Empties the described set: no label row is known to be durable any more.
+  """
+  @spec forget_described(memory()) :: :ok
+  def forget_described(memory), do: Native.forget_described(memory)
+
+  @spec native(memory(), binary(), :snappy | :identity, non_neg_integer()) ::
+          {:ok, t()} | :refused
+  defp native(memory, body, encoding, max_bytes) do
+    Native.decode(memory, body, encoding, max_bytes)
   rescue
     error in ErlangError ->
       Logger.error("the native remote write decoder failed: #{Exception.message(error)}")
@@ -124,45 +168,49 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   @doc """
   What `decode/4` answers for a snappy or uncompressed body, without native code
-  and without a cache: every series of the body is new.
+  and without a memory: no series of the body is described yet.
   """
   @spec decode_in_elixir(binary(), :snappy | :identity, max_bytes: non_neg_integer()) ::
           {:ok, t()} | {:error, RemoteWrite.error() | Write.series_error()}
   def decode_in_elixir(body, encoding, opts) do
-    empty = %{count: 0, series: <<>>, ts_us: <<>>, value: <<>>, new_series: %{}}
+    empty = %{count: 0, series: <<>>, ts_us: <<>>, value: <<>>, label_rows: %{}}
 
     with {:ok, columns, dropped} <-
            RemoteWrite.reduce_body(body, encoding, empty, &append_series/2, opts) do
-      new_series =
-        for {series, {name, labels}} <- columns.new_series, do: {series, name, labels}
+      label_rows =
+        for {{series, until_ms}, {name, labels}} <- columns.label_rows,
+            do: {until_ms, series, name, labels}
 
-      {:ok, Map.merge(columns, %{new_series: new_series, dropped: dropped, unsaved: nil})}
+      {:ok, Map.merge(columns, %{label_rows: label_rows, dropped: dropped, epoch: nil})}
     end
   end
 
   @spec append_series(RemoteWrite.series(), map()) ::
           {:ok, map()} | {:error, Write.series_error()}
   defp append_series(series, columns) do
-    with {:ok, name, labels} <- Write.name_and_labels(series) do
-      id = Write.fingerprint(name, labels)
-      new_series = Map.put_new(columns.new_series, id, {name, labels})
-      append_samples(series.samples, id, %{columns | new_series: new_series})
-    end
+    with {:ok, name, labels} <- Write.name_and_labels(series),
+         do: append_samples(series.samples, {SeriesId.new(name, labels), name, labels}, columns)
   end
 
-  @spec append_samples([{integer(), float()}], integer(), map()) ::
-          {:ok, map()} | {:error, Write.series_error()}
-  defp append_samples([], _id, columns), do: {:ok, columns}
+  @spec append_samples(
+          [{integer(), float()}],
+          {integer(), String.t(), [{String.t(), String.t()}]},
+          map()
+        ) :: {:ok, map()} | {:error, Write.series_error()}
+  defp append_samples([], _series, columns), do: {:ok, columns}
 
-  defp append_samples([{timestamp_ms, value} | samples], id, columns) do
+  defp append_samples([{timestamp_ms, value} | samples], {id, name, labels} = series, columns) do
     case Write.timestamp(timestamp_ms) do
       {:ok, _timestamp} ->
-        append_samples(samples, id, %{
+        row = {id, SeriesId.until(id, timestamp_ms)}
+
+        append_samples(samples, series, %{
           columns
           | count: columns.count + 1,
             series: <<columns.series::binary, id::little-signed-64>>,
             ts_us: <<columns.ts_us::binary, timestamp_ms * 1_000::little-signed-64>>,
-            value: <<columns.value::binary, value::little-float-64>>
+            value: <<columns.value::binary, value::little-float-64>>,
+            label_rows: Map.put_new(columns.label_rows, row, {name, labels})
         })
 
       :error ->

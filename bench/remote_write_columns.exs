@@ -92,23 +92,31 @@ zstd = fn body ->
   body |> inflate.() |> :zstd.compress(%{compressionLevel: 3}) |> IO.iodata_to_binary()
 end
 
-roomy = fn -> RemoteWriteColumns.new_cache(max_entries: 4_000_000, max_bytes: 4_000_000_000) end
+with_runs = fn max_runs ->
+  RemoteWriteColumns.new_memory(
+    max_runs: max_runs,
+    max_run_bytes: 4_000_000_000,
+    max_described: 4_000_000
+  )
+end
 
-write = fn cache, body, encoding ->
-  {:ok, columns} = RemoteWriteColumns.decode(cache, body, encoding, limit)
-  :ok = RemoteWriteColumns.remember(cache, columns)
+roomy = fn -> with_runs.(4_000_000) end
+
+write = fn memory, body, encoding ->
+  {:ok, columns} = RemoteWriteColumns.decode(memory, body, encoding, limit)
+  :ok = RemoteWriteColumns.describe(memory, columns)
   columns
 end
 
 warm = fn bodies, encoding ->
-  cache = roomy.()
-  Enum.each(bodies, &write.(cache, &1, encoding))
-  cache
+  memory = roomy.()
+  Enum.each(bodies, &write.(memory, &1, encoding))
+  memory
 end
 
 seen = fn name, processes, bodies, encoding ->
-  cache = warm.(bodies, encoding)
-  ColumnsBench.measure(name, processes, bodies, &write.(cache, &1, encoding))
+  memory = warm.(bodies, encoding)
+  ColumnsBench.measure(name, processes, bodies, &write.(memory, &1, encoding))
 end
 
 case group do
@@ -151,11 +159,11 @@ case group do
     end
 
     before = resident.()
-    cache = roomy.()
-    {first_us, _} = :timer.tc(fn -> Enum.each(bodies, &write.(cache, &1, :snappy)) end)
+    memory = roomy.()
+    {first_us, _} = :timer.tc(fn -> Enum.each(bodies, &write.(memory, &1, :snappy)) end)
 
     IO.inspect(
-      {RemoteWriteColumns.cache_stats(cache),
+      {RemoteWriteColumns.memory_stats(memory),
        rss_grew_mb: (resident.() - before) / 1024, first_pass_ms_a_body: first_us / 100_000}
     )
 
@@ -165,10 +173,10 @@ case group do
             "1M series, snappy, seen",
             processes,
             bodies,
-            &write.(cache, &1, :snappy)
+            &write.(memory, &1, :snappy)
           )
 
-    small = RemoteWriteColumns.new_cache(max_entries: 500_000, max_bytes: 4_000_000_000)
+    small = with_runs.(500_000)
 
     ColumnsBench.measure(
       "1M series, cache of 500,000, thrashing",
@@ -177,7 +185,7 @@ case group do
       &write.(small, &1, :snappy)
     )
 
-    IO.inspect(RemoteWriteColumns.cache_stats(small))
+    IO.inspect(RemoteWriteColumns.memory_stats(small))
 
   "elixir" ->
     bodies = read.(tsbs_folder, 20)

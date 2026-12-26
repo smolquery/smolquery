@@ -98,8 +98,11 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   (`SMOLQUERY_VICTORIAMETRICS_COLUMNAR`, `false`): packed columns into two
   tables named after `table`, `points_table/1` and `series_table/1`, instead of
   one row with all labels per sample into `table`. Queries read every one of
-  them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_entries` and `series_cache_bytes` bound the cache of
-  label sets it decodes with (`1_000_000` and 512 MiB).
+  them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_entries`
+  and `series_cache_bytes` bound the cache of label sets it decodes with
+  (`1_000_000` and 512 MiB), and `described_series_entries` the series it knows
+  to have a durable label row (`1_000_000`, about 40 MB). A series past that
+  bound writes its labels with every body.
 
   `catalog` is what the edge creates its table through: a `Smolquery.Catalog`
   given outright, or the options of a lake the edge reads through its own
@@ -137,6 +140,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     columnar: false,
     series_cache_entries: 1_000_000,
     series_cache_bytes: 536_870_912,
+    described_series_entries: 1_000_000,
     ip: {127, 0, 0, 1},
     port: 8428
   ]
@@ -163,6 +167,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           columnar: boolean(),
           series_cache_entries: pos_integer(),
           series_cache_bytes: pos_integer(),
+          described_series_entries: pos_integer(),
           ip: :inet.ip_address(),
           port: :inet.port_number()
         }
@@ -222,6 +227,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
         :columnar,
         :series_cache_entries,
         :series_cache_bytes,
+        :described_series_entries,
         :ip,
         :port | @api_defaults
       ])
@@ -280,16 +286,11 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   def series_table(%__MODULE__{table: {dataset, table}}), do: {dataset, table <> "_series"}
 
   @doc """
-  The process that owns an instance's series cache.
+  The process that owns what an instance remembers of the series it writes, and
+  creates its columnar tables.
   """
-  @spec series_cache(atom()) :: atom()
-  def series_cache(name), do: Module.concat(name, "SeriesCache")
-
-  @doc """
-  The process that creates an instance's columnar tables.
-  """
-  @spec column_tables(atom()) :: atom()
-  def column_tables(name), do: Module.concat(name, "ColumnTables")
+  @spec described_series(atom()) :: atom()
+  def described_series(name), do: Module.concat(name, "DescribedSeries")
 
   @doc """
   The top-level supervisor for an instance, as `Supervisor.start_link/1` names it.

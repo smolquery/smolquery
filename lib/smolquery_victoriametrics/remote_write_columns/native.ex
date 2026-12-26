@@ -7,27 +7,40 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   use Rustler, otp_app: :smolquery, crate: "remote_write", mode: :release
 
   @doc """
-  An empty series cache, bounded by entries and by bytes.
+  An empty memory: a cache bounded by runs and by bytes, and a described set
+  bounded by series.
   """
-  @spec new_cache(pos_integer(), pos_integer()) :: reference()
-  def new_cache(_max_entries, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
+  @spec new_memory(pos_integer(), pos_integer(), pos_integer()) :: reference()
+  def new_memory(_max_runs, _max_run_bytes, _max_described),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  The entries and bytes a cache holds.
+  What a memory holds.
   """
-  @spec cache_stats(reference()) :: %{entries: non_neg_integer(), bytes: non_neg_integer()}
-  def cache_stats(_cache), do: :erlang.nif_error(:nif_not_loaded)
+  @spec memory_stats(reference()) :: %{
+          runs: non_neg_integer(),
+          run_bytes: non_neg_integer(),
+          described: non_neg_integer()
+        }
+  def memory_stats(_memory), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Decodes one body on a dirty CPU scheduler. `:refused` carries no reason.
   """
   @spec decode(reference(), binary(), :snappy | :identity, non_neg_integer()) ::
           {:ok, SmolqueryVictoriaMetrics.RemoteWriteColumns.t()} | :refused
-  def decode(_cache, _body, _encoding, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
+  def decode(_memory, _body, _encoding, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  Puts the runs of a decoded body into the cache.
+  Puts label rows, each a series and its `until` in milliseconds, into the
+  described set, unless it was emptied since `epoch`.
   """
-  @spec remember(reference(), reference()) :: :ok
-  def remember(_cache, _unsaved), do: :erlang.nif_error(:nif_not_loaded)
+  @spec describe(reference(), non_neg_integer(), [{integer(), integer()}]) :: :ok
+  def describe(_memory, _epoch, _rows), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Empties the described set.
+  """
+  @spec forget_described(reference()) :: :ok
+  def forget_described(_memory), do: :erlang.nif_error(:nif_not_loaded)
 end

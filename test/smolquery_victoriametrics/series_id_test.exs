@@ -74,6 +74,12 @@ defmodule SmolqueryVictoriaMetrics.SeriesIdTest do
       assert SeriesId.until(7, boundary - 1) == boundary
       assert SeriesId.until(7, boundary) == boundary + @day
     end
+
+    test "in the last day of a TIMESTAMP is its last millisecond" do
+      last = 253_402_300_799_999
+      assert SeriesId.until(0, last - @day) == last + 1 - @day
+      for id <- 0..23, do: assert(SeriesId.until(id, last) == last)
+    end
   end
 
   test "described/2 and listed/2 hold the row of every sample in the range" do

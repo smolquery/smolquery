@@ -7,6 +7,7 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
 
   use ExUnit.Case, async: false
 
+  alias Smolquery.Catalog
   alias Smolquery.QueryService.Client
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Labels
@@ -59,6 +60,27 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
 
       assert {:error, {:catalog_unavailable, _reason}} =
                Samples.select(%{stack.runtime | catalog: silent}, selector("up"), {0, 1})
+    end
+  end
+
+  describe "create/2" do
+    test "creates what is missing, as the definitions say, and leaves the rest", context do
+      stack = VictoriaMetricsStack.start(context, layout: :none)
+      [series, points] = Tables.definitions(stack.runtime, :points)
+      :ok = VictoriaMetricsStack.create_table(stack.catalog, series)
+
+      assert Tables.create(stack.runtime, :points) == :ok
+      assert Tables.create(stack.runtime, :points) == :ok
+
+      for {table, expected, clustering} <- [series, points] do
+        assert {:ok, schema} = Catalog.table_schema(stack.catalog, table)
+        assert schema.clustering == clustering
+        assert Enum.map(schema.fields, & &1.name) == Enum.map(expected.fields, & &1.name)
+        assert Enum.map(schema.fields, & &1.type) == Enum.map(expected.fields, & &1.type)
+      end
+
+      assert {:error, _missing} = Catalog.table_schema(stack.catalog, stack.runtime.table)
+      assert Tables.readable(stack.runtime) == {:ok, [:points]}
     end
   end
 

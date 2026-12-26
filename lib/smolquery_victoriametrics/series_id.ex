@@ -79,7 +79,8 @@ defmodule SmolqueryVictoriaMetrics.SeriesId do
 
   @doc """
   The `until` of the label row that a sample of series `id` at `ts_ms` needs,
-  in milliseconds: later than the sample, by a day at most.
+  in milliseconds: later than the sample, by a day at most. In the last day
+  that a `TIMESTAMP` holds it is the last millisecond.
 
       iex> SmolqueryVictoriaMetrics.SeriesId.until(25, 0)
       3_600_000
@@ -89,7 +90,7 @@ defmodule SmolqueryVictoriaMetrics.SeriesId do
   @spec until(integer(), integer()) :: integer()
   def until(id, ts_ms) do
     offset = Integer.mod(id, 24) * @hour_ms
-    ts_ms + @day_ms - Integer.mod(ts_ms - offset, @day_ms)
+    min(ts_ms + @day_ms - Integer.mod(ts_ms - offset, @day_ms), @last_ms)
   end
 
   @doc """

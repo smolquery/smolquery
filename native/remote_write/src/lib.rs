@@ -2,17 +2,17 @@
 //! `SmolqueryVictoriaMetrics.RemoteWriteColumns`.
 
 mod columns;
+mod described_series;
 mod labels;
 mod protobuf;
 mod series_cache;
 
-use columns::{Dropped, UnknownRun, Walked};
-use labels::Series;
+use columns::{Dropped, LabelRow, Walked};
+use described_series::DescribedSeries;
 use protobuf::Refused;
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, NifMap, NifUnitEnum, ResourceArc, Term};
 use series_cache::SeriesCache;
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 mod atoms {
     rustler::atoms! { ok, refused }
@@ -25,25 +25,15 @@ thread_local! {
     static INFLATED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-#[rustler::resource_impl]
-impl rustler::Resource for SeriesCache {}
-
-/// Runs a body brought that the cache does not hold yet. They go in when the
-/// caller says their series are written, not before: a body whose write failed
-/// must bring its series again.
-struct UnsavedRuns {
-    bytes: Vec<u8>,
-    runs: Vec<UnsavedRun>,
-}
-
-struct UnsavedRun {
-    hash: u64,
-    length: usize,
-    series: i64,
+/// What a node remembers of the series it writes: which id a run has, and
+/// which series have a durable label row.
+struct SeriesMemory {
+    cache: SeriesCache,
+    described: DescribedSeries,
 }
 
 #[rustler::resource_impl]
-impl rustler::Resource for UnsavedRuns {}
+impl rustler::Resource for SeriesMemory {}
 
 #[derive(NifUnitEnum)]
 enum Encoding {
@@ -77,44 +67,53 @@ struct DecodedColumns<'a> {
     ts_us: Binary<'a>,
     value: Binary<'a>,
     dropped: DroppedCounts,
-    new_series: Vec<Term<'a>>,
-    unsaved: Option<ResourceArc<UnsavedRuns>>,
+    label_rows: Vec<Term<'a>>,
+    epoch: u64,
 }
 
 #[derive(NifMap)]
-struct CacheStats {
-    entries: usize,
-    bytes: usize,
+struct MemoryStats {
+    runs: usize,
+    run_bytes: usize,
+    described: usize,
 }
 
 #[rustler::nif]
-fn new_cache(max_entries: usize, max_bytes: usize) -> ResourceArc<SeriesCache> {
-    ResourceArc::new(SeriesCache::new(max_entries, max_bytes))
+fn new_memory(
+    max_runs: usize,
+    max_run_bytes: usize,
+    max_described: usize,
+) -> ResourceArc<SeriesMemory> {
+    ResourceArc::new(SeriesMemory {
+        cache: SeriesCache::new(max_runs, max_run_bytes),
+        described: DescribedSeries::new(max_described),
+    })
 }
 
 #[rustler::nif]
-fn cache_stats(cache: ResourceArc<SeriesCache>) -> CacheStats {
-    let stats = cache.stats();
-    CacheStats {
-        entries: stats.entries,
-        bytes: stats.bytes,
+fn memory_stats(memory: ResourceArc<SeriesMemory>) -> MemoryStats {
+    let cached = memory.cache.stats();
+    MemoryStats {
+        runs: cached.entries,
+        run_bytes: cached.bytes,
+        described: memory.described.len(),
     }
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn decode<'a>(
     env: Env<'a>,
-    cache: ResourceArc<SeriesCache>,
+    memory: ResourceArc<SeriesMemory>,
     body: Binary<'a>,
     encoding: Encoding,
     max_bytes: usize,
 ) -> Term<'a> {
     let decoded = match encoding {
-        Encoding::Identity if body.len() <= max_bytes => columns_term(env, &cache, &body),
+        Encoding::Identity if body.len() <= max_bytes => columns_term(env, &memory, &body),
         Encoding::Identity => Err(Refused),
         Encoding::Snappy => INFLATED.with_borrow_mut(|inflated| {
             let decoded = inflate(&body, max_bytes, inflated)
-                .and_then(|body| columns_term(env, &cache, body));
+                .and_then(|body| columns_term(env, &memory, body));
             if inflated.capacity() > KEPT_BYTES {
                 *inflated = Vec::new();
             }
@@ -129,13 +128,14 @@ fn decode<'a>(
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn remember(cache: ResourceArc<SeriesCache>, unsaved: ResourceArc<UnsavedRuns>) -> Atom {
-    let mut rest = &unsaved.bytes[..];
-    cache.insert(unsaved.runs.iter().map(|unsaved| {
-        let (run, after) = rest.split_at(unsaved.length);
-        rest = after;
-        (unsaved.hash, run, unsaved.series)
-    }));
+fn describe(memory: ResourceArc<SeriesMemory>, epoch: u64, rows: Vec<(i64, i64)>) -> Atom {
+    memory.described.add(epoch, rows.into_iter());
+    atoms::ok()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn forget_described(memory: ResourceArc<SeriesMemory>) -> Atom {
+    memory.described.forget();
     atoms::ok()
 }
 
@@ -159,11 +159,20 @@ fn inflate<'a>(
     Ok(&inflated[..written])
 }
 
-fn columns_term<'a>(env: Env<'a>, cache: &SeriesCache, body: &[u8]) -> Result<Term<'a>, Refused> {
-    let Walked { columns, unknown } = columns::walk(body, cache)?;
-    let (columns, resolved) = unknown.resolve(columns)?;
-    let new_series = new_series(env, &resolved);
-    let unsaved = unsaved_runs(&unknown.runs, &resolved);
+fn columns_term<'a>(env: Env<'a>, memory: &SeriesMemory, body: &[u8]) -> Result<Term<'a>, Refused> {
+    let Walked {
+        columns,
+        undecoded,
+        epoch,
+    } = columns::walk(body, &memory.cache, &memory.described)?;
+    let (columns, resolved) = undecoded.resolve(columns)?;
+    if !resolved.is_empty() {
+        let runs = undecoded.runs.iter().zip(&resolved);
+        memory
+            .cache
+            .insert(runs.map(|(undecoded, series)| (undecoded.hash, &*undecoded.run, series.id)));
+    }
+    let label_rows = undecoded.label_rows(&columns, &resolved, &memory.described.read());
 
     Ok(DecodedColumns {
         count: columns.ts_us.len(),
@@ -171,51 +180,26 @@ fn columns_term<'a>(env: Env<'a>, cache: &SeriesCache, body: &[u8]) -> Result<Te
         ts_us: binary(env, columns.ts_us.as_flattened()),
         value: binary(env, columns.value.as_flattened()),
         dropped: columns.dropped.into(),
-        new_series,
-        unsaved,
+        label_rows: label_rows.iter().map(|row| row_term(env, row)).collect(),
+        epoch,
     }
     .encode(env))
 }
 
-/// Every series once, though two runs may name the same one with its labels in
-/// another order.
-fn new_series<'a>(env: Env<'a>, resolved: &[Series]) -> Vec<Term<'a>> {
-    let mut seen = HashSet::with_capacity(resolved.len());
-    resolved
-        .iter()
-        .filter(|series| seen.insert(series.id))
-        .map(|series| series_term(env, series))
-        .collect()
-}
-
-fn unsaved_runs(unknown: &[UnknownRun], resolved: &[Series]) -> Option<ResourceArc<UnsavedRuns>> {
-    if unknown.is_empty() {
-        return None;
-    }
-
-    let mut bytes = Vec::with_capacity(unknown.iter().map(|unknown| unknown.run.len()).sum());
-    let runs = unknown
-        .iter()
-        .zip(resolved)
-        .map(|(unknown, series)| {
-            bytes.extend_from_slice(&unknown.run);
-            UnsavedRun {
-                hash: unknown.hash,
-                length: unknown.run.len(),
-                series: series.id,
-            }
-        })
-        .collect();
-    Some(ResourceArc::new(UnsavedRuns { bytes, runs }))
-}
-
-fn series_term<'a>(env: Env<'a>, series: &Series) -> Term<'a> {
-    let labels = series
+fn row_term<'a>(env: Env<'a>, row: &LabelRow) -> Term<'a> {
+    let labels = row
+        .series
         .labels
         .iter()
         .map(|(name, value)| (text(env, name), text(env, value)).encode(env))
         .collect::<Vec<_>>();
-    (series.id, text(env, series.name), labels).encode(env)
+    (
+        row.until_ms,
+        row.series.id,
+        text(env, row.series.name),
+        labels,
+    )
+        .encode(env)
 }
 
 fn text<'a>(env: Env<'a>, text: &str) -> Binary<'a> {

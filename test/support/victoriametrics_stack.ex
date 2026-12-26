@@ -7,11 +7,12 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   as uncompressed protobuf, so each `write/2` is one commit and one hot
   micro-segment.
 
-  The table is created before the query service starts, with the schema
-  and clustering `SmolqueryVictoriaMetrics.Write` gives it: a job engine
-  attaching the catalog's SQLite file while the edge creates the table on
-  its first write can find the file locked. Creating it on the first write
-  is `SmolqueryVictoriaMetrics.WriteTest`'s.
+  The tables are created before the query service starts, from the definitions
+  the edge itself creates them from (`SmolqueryVictoriaMetrics.Tables`): a job
+  engine attaching the catalog's SQLite file while the edge creates a table on
+  its first write can find the file locked. Creating them on the first write
+  is `SmolqueryVictoriaMetrics.WriteTest`'s and
+  `SmolqueryVictoriaMetrics.WriteColumnsTest`'s.
 
   ## Layouts
 
@@ -21,11 +22,12 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     * `:samples`, the default: `metrics.samples`, through the remote-write
       route;
     * `:points`: `metrics.samples_points` and `metrics.samples_series` alone,
-      as rows through the ingest service, labels first;
+      through the remote-write route of a second edge whose writes are columnar;
     * `:split`: all three, the samples of each series in turn in the old table
       and in the new ones, so every series with two samples is in both.
 
-  A test module takes all three with `parameterize:`.
+  A test module takes all three with `parameterize:`. With `:none` a test
+  creates the tables itself, and `write/2` is that of `:points`.
   """
 
   import Bitwise
@@ -39,44 +41,30 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   alias Smolquery.Catalog.DuckLake
   alias Smolquery.IngestService
   alias Smolquery.QueryService
-  alias Smolquery.Schema
+  alias SmolqueryVictoriaMetrics.DescribedSeries
   alias SmolqueryVictoriaMetrics.Router
   alias SmolqueryVictoriaMetrics.Runtime
   alias SmolqueryVictoriaMetrics.SeriesId
+  alias SmolqueryVictoriaMetrics.Tables
   alias SmolqueryVictoriaMetrics.Write
 
   @password "victoriametrics-stack-password"
   @table {"metrics", "samples"}
-  @schema Schema.new!([
-            {"name", :string, nullable: false},
-            {"series", :int64, nullable: false},
-            {"labels", {:map, :string, :string}},
-            {"ts", :timestamp, nullable: false},
-            {"value", :float64, nullable: false}
-          ])
-
   @points_table {"metrics", "samples_points"}
   @series_table {"metrics", "samples_series"}
-  @points_schema Schema.new!([
-                   {"series", :int64, nullable: false},
-                   {"ts", :timestamp, nullable: false},
-                   {"value", :float64, nullable: false}
-                 ])
-  @series_schema Schema.new!([
-                   {"until", :timestamp, nullable: false},
-                   {"series", :int64, nullable: false},
-                   {"name", :string, nullable: false},
-                   {"labels", {:map, :string, :string}}
-                 ])
 
   @doc """
   Starts the stack under the test's supervisor. `opts` are extra
   `SmolqueryVictoriaMetrics.Runtime` options, such as the query ceilings,
-  and `query_opts:` extra `Smolquery.QueryService.Supervisor` options.
+  `query_opts:` and `buffer_opts:` extra `Smolquery.QueryService.Supervisor`
+  and `Smolquery.BufferService.Supervisor` options, and `verify_columns: true`
+  has the buffer look at the catalog before a commit, as a node's does.
   """
   def start(context, opts \\ []) do
     {query_opts, opts} = Keyword.pop(opts, :query_opts, [])
+    {buffer_opts, opts} = Keyword.pop(opts, :buffer_opts, [])
     {layout, opts} = Keyword.pop(opts, :layout, Map.get(context, :layout, :samples))
+    {verify_columns?, opts} = Keyword.pop(opts, :verify_columns, false)
     unique = :erlang.unique_integer([:positive])
     dir = Path.join(context.tmp_dir, "vm_stack_#{unique}")
     lake = :"vm_stack_lake_#{unique}"
@@ -87,12 +75,18 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     start_supervised!({DuckLake, name: lake, metadata: metadata, data_path: data_path}, id: lake)
     catalog = DuckLake.new(engine: lake)
     :ok = Catalog.create_dataset(catalog, "metrics")
-    Enum.each(tables(layout), &create_table(catalog, &1))
+    for source <- sources(layout), table <- tables(source), do: create_table(catalog, table)
 
     buffer = :"vm_stack_buffer_#{unique}"
 
     start_supervised!(
-      {BufferService.Supervisor, name: buffer, dir: Path.join(dir, "buffer"), flush_max_rows: 1},
+      {BufferService.Supervisor,
+       name: buffer,
+       dir: Path.join(dir, "buffer"),
+       flush_max_rows: 1,
+       catalog: if(verify_columns?, do: catalog, else: :none),
+       catalog_connections: 1}
+      |> then(fn {supervisor, base} -> {supervisor, Keyword.merge(base, buffer_opts)} end),
       id: buffer
     )
 
@@ -137,11 +131,18 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
         ] ++ opts
       )
 
-    Runtime.put(runtime)
-    on_exit(fn -> Runtime.delete(name) end)
+    columnar = %{runtime | name: :"#{name}_columnar", columnar: true}
+
+    for edge <- [runtime, columnar] do
+      Runtime.put(edge)
+      on_exit(fn -> Runtime.delete(edge.name) end)
+    end
+
+    start_supervised!({DescribedSeries, columnar}, id: columnar.name)
 
     %{
       name: name,
+      columnar: columnar.name,
       runtime: runtime,
       buffer: buffer,
       query: query,
@@ -150,23 +151,19 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     }
   end
 
-  @doc "Creates one of the three tables, with the clustering the edge gives it."
+  @doc "Creates one table of `tables/1`."
   def create_table(catalog, {ref, schema, clustering}) do
     :ok = Catalog.create_table(catalog, ref, schema)
     :ok = Catalog.put_clustering(catalog, ref, clustering)
   end
 
-  @doc "The tables of a layout: each one's name, schema and clustering."
-  def tables(:samples), do: [{@table, @schema, ["name", "ts"]}]
+  @doc "The tables of a source: each one's name, schema and clustering."
+  def tables(source),
+    do: Tables.definitions(%Runtime{name: __MODULE__, password: @password, table: @table}, source)
 
-  def tables(:points) do
-    [
-      {@series_table, @series_schema, ["name", "series"]},
-      {@points_table, @points_schema, ["series", "ts"]}
-    ]
-  end
-
-  def tables(:split), do: tables(:samples) ++ tables(:points)
+  defp sources(:split), do: [:samples, :points]
+  defp sources(:none), do: []
+  defp sources(source), do: [source]
 
   @doc """
   The password every request to the stack's edge presents.
@@ -175,11 +172,9 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
 
   @doc """
   Writes `series`, each `{labels, samples}` with `__name__` among the
-  labels and samples as `{timestamp_ms, value}`: in one remote write to the
-  old table, and in one insert of labels and one of samples to the new ones.
+  labels and samples as `{timestamp_ms, value}`, in one remote write to the old
+  table or to the new ones, and in one to each for `:split`.
   """
-  def write(%{layout: :points} = stack, series), do: write_points(stack, series)
-
   def write(%{layout: :split} = stack, series) do
     {old, new} =
       series
@@ -192,20 +187,25 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
       |> Enum.unzip()
 
     :ok = write(%{stack | layout: :samples}, old)
-    write_points(stack, new)
+    write(%{stack | layout: :points}, new)
   end
 
   def write(stack, series) do
-    body = Enum.map_join(series, &timeseries/1)
-
-    response =
-      conn(:post, "/api/v1/write", body)
-      |> put_req_header("content-type", "application/x-protobuf")
-      |> put_req_header("authorization", "Bearer " <> @password)
-      |> Router.call(stack.name)
-
-    204 = response.status
+    204 = remote_write(stack, body(series)).status
     :ok
+  end
+
+  @doc "The uncompressed remote-write body of `series`, as `write/2` takes them."
+  def body(series), do: Enum.map_join(series, &timeseries/1)
+
+  @doc "Sends a remote-write body to the edge that writes the stack's layout."
+  def remote_write(stack, body) do
+    edge = if stack.layout == :samples, do: stack.name, else: stack.columnar
+
+    conn(:post, "/api/v1/write", body)
+    |> put_req_header("content-type", "application/x-protobuf")
+    |> put_req_header("authorization", "Bearer " <> @password)
+    |> Router.call(edge)
   end
 
   @doc """
@@ -250,29 +250,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     :ok
   end
 
-  @doc """
-  Writes `series`, as `write/2` takes them, to the new tables: a label row for
-  each day that the samples of a series need one, then the samples.
-  """
-  def write_points(stack, series) do
-    described =
-      for {labels, [_ | _] = samples} <- series do
-        {name, others} = Map.pop!(labels, "__name__")
-        others = Map.reject(others, fn {_label, value} -> value == "" end)
-        {SeriesId.new(name, Map.to_list(others)), name, others, samples}
-      end
-
-    for {id, name, labels, samples} <- described, until <- untils(id, samples) do
-      write_label_row(stack, described(id, name, labels, until))
-    end
-
-    insert_points(
-      stack,
-      for({id, _, _, samples} <- described, {ts, v} <- samples, do: {id, ts, v})
-    )
-  end
-
-  @doc "The rows of `metrics.samples_series` that say the labels of a series until `until_ms`."
+  @doc "The row of `metrics.samples_series` that says the labels of a series until `until_ms`."
   def described(id, name, labels, until_ms),
     do: %{"until" => time(until_ms), "series" => id, "name" => name, "labels" => labels}
 

@@ -1,5 +1,9 @@
 //! Raw label run to series id, shared by every process of the node.
 //!
+//! The id is computed from the run, so an entry is never wrong and one that is
+//! gone costs a hash. Whether the labels are stored is another question
+//! (`described_series`).
+//!
 //! Two generations bound it. A run goes into the current one; when that holds
 //! half of either limit it becomes the previous one, and the generation before
 //! it is freed whole. A run found in the previous generation is copied into the

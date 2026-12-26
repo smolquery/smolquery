@@ -1,7 +1,8 @@
 defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
   @moduledoc """
   The native decoder against the Elixir one, on hand-made and random bodies, and
-  what its series cache keeps, forgets and must not remember too early.
+  which label rows it lists: against a plain model of the described set, over
+  random times, failed writes and dropped tables.
   """
 
   use ExUnit.Case, async: true
@@ -11,21 +12,29 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
   alias Smolquery.Snappy
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns.Native
-  alias SmolqueryVictoriaMetrics.Write
+  alias SmolqueryVictoriaMetrics.SeriesId
 
   @fixtures Path.expand("../support/fixtures/victoriametrics", __DIR__)
   @limit [max_bytes: 33_554_432]
   @now_ms 1_767_225_600_000
+  @hour 3_600_000
+  @day 24 * @hour
   @max_double 1.797_693_134_862_315_7e308
 
-  defp cache(opts \\ []) do
-    [max_entries: 10_000, max_bytes: 10_000_000]
+  defp memory(opts \\ []) do
+    [max_runs: 10_000, max_run_bytes: 10_000_000, max_described: 10_000]
     |> Keyword.merge(opts)
-    |> RemoteWriteColumns.new_cache()
+    |> RemoteWriteColumns.new_memory()
   end
 
-  defp decode(cache, body, encoding \\ :identity),
-    do: RemoteWriteColumns.decode(cache, body, encoding, @limit)
+  defp decode(memory, body, encoding \\ :identity),
+    do: RemoteWriteColumns.decode(memory, body, encoding, @limit)
+
+  defp describe!(memory, body) do
+    {:ok, decoded} = decode(memory, body)
+    :ok = RemoteWriteColumns.describe(memory, decoded)
+    decoded
+  end
 
   defp integers(packed), do: for(<<value::little-signed-64 <- packed>>, do: value)
   defp floats(packed), do: for(<<value::little-float-64 <- packed>>, do: value)
@@ -41,25 +50,38 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     ])
   end
 
-  defp assert_same(cache, body) do
+  defp up(times, labels \\ [{"job", "a"}]) do
+    series([
+      label("__name__", "up"),
+      Enum.map(labels, fn {label, value} -> label(label, value) end),
+      Enum.map(times, &sample(&1, 1.0))
+    ])
+  end
+
+  defp untils({:ok, decoded}), do: untils(decoded)
+
+  defp untils(%{label_rows: label_rows}),
+    do: for({until_ms, _series, _name, _labels} <- label_rows, do: until_ms)
+
+  defp assert_same(memory, body) do
     expected = RemoteWriteColumns.decode_in_elixir(body, :identity, @limit)
 
-    case Native.decode(cache, body, :identity, @limit[:max_bytes]) do
+    case Native.decode(memory, body, :identity, @limit[:max_bytes]) do
       {:ok, decoded} ->
         assert columns({:ok, decoded}) == columns(expected)
-        {:ok, %{new_series: all}} = expected
-        assert Enum.all?(decoded.new_series, &(&1 in all))
+        {:ok, %{label_rows: every_row}} = expected
+        assert decoded.label_rows -- every_row == []
         decoded
 
       :refused ->
         assert {:error, _reason} = expected
-        assert decode(cache, body) == expected
+        assert decode(memory, body) == expected
         nil
     end
   end
 
   describe "decode/4" do
-    test "packs the samples in the order sent and lists each new series once" do
+    test "packs the samples in the order sent and lists a label row once" do
       body =
         series([
           label("__name__", "up"),
@@ -69,9 +91,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
           sample(@now_ms + 1, -0.5)
         ]) <> one("down") <> one("down")
 
-      assert {:ok, decoded} = decode(cache(), body)
-      up = Write.fingerprint("up", [{"job", "api"}, {"zone", "b"}])
-      down = Write.fingerprint("down", [{"job", "api"}])
+      assert {:ok, decoded} = decode(memory(), body)
+      up = SeriesId.new("up", [{"job", "api"}, {"zone", "b"}])
+      down = SeriesId.new("down", [{"job", "api"}])
 
       assert decoded.count == 4
       assert integers(decoded.series) == [up, up, down, down]
@@ -81,9 +103,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       assert floats(decoded.value) == [1.0, -0.5, 1.5, 1.5]
 
-      assert decoded.new_series == [
-               {up, "up", [{"job", "api"}, {"zone", "b"}]},
-               {down, "down", [{"job", "api"}]}
+      assert decoded.label_rows == [
+               {SeriesId.until(up, @now_ms), up, "up", [{"job", "api"}, {"zone", "b"}]},
+               {SeriesId.until(down, @now_ms), down, "down", [{"job", "api"}]}
              ]
     end
 
@@ -98,7 +120,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
           bytes(4, "histogram")
         ]) <> bytes(3, "metadata")
 
-      assert {:ok, decoded} = decode(cache(), body)
+      assert {:ok, decoded} = decode(memory(), body)
       assert floats(decoded.value) == [@max_double, -@max_double]
       assert decoded.dropped == %{nan: 1, exemplars: 1, histograms: 1, metadata: 1}
     end
@@ -106,7 +128,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     test "the order of labels, and samples between them, do not change the series" do
       name = label("__name__", "m")
       {job, zone, point} = {label("job", "api"), label("zone", "b"), sample(@now_ms, 1.0)}
-      cache = cache()
+      memory = memory()
 
       for fields <- [
             [name, job, zone, point],
@@ -115,30 +137,30 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
             [name, point, job, point, zone],
             [name, job, label("empty", ""), zone, point]
           ] do
-        decoded = assert_same(cache, series(fields))
-        RemoteWriteColumns.remember(cache, decoded)
-        assert %{new_series: []} = assert_same(cache, series(fields))
+        decoded = assert_same(memory, series(fields))
+        RemoteWriteColumns.describe(memory, decoded)
+        assert %{label_rows: []} = assert_same(memory, series(fields))
       end
     end
 
     test "a series whose labels start with those of the one expected is another series" do
-      cache = cache()
+      memory = memory()
       short = one("m", [{"a", "1"}])
       long = one("m", [{"a", "1"}, {"b", "2"}])
 
-      RemoteWriteColumns.remember(cache, assert_same(cache, short <> short))
+      RemoteWriteColumns.describe(memory, assert_same(memory, short <> short))
 
-      assert %{new_series: [{_id, "m", [{"a", "1"}, {"b", "2"}]}]} =
-               assert_same(cache, short <> long)
+      assert %{label_rows: [{_until, _id, "m", [{"a", "1"}, {"b", "2"}]}]} =
+               assert_same(memory, short <> long)
     end
 
     test "long labels take a two byte length" do
       long = String.duplicate("v", 300)
-      cache = cache()
+      memory = memory()
       body = one("m", [{"job", long}, {long, "x"}])
 
-      RemoteWriteColumns.remember(cache, assert_same(cache, body))
-      assert %{new_series: [], count: 1} = assert_same(cache, body)
+      RemoteWriteColumns.describe(memory, assert_same(memory, body))
+      assert %{label_rows: [], count: 1} = assert_same(memory, body)
     end
 
     test "a refusal reads as the Elixir decoder words it" do
@@ -150,105 +172,312 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
             {series([label("__name__", "m"), sample(253_402_300_800_000, 1.0)]),
              {:invalid_timestamp, 253_402_300_800_000}}
           ] do
-        assert decode(cache(), body) == {:error, reason}
-        assert {:error, {:invalid_write_request, _message}} = decode(cache(), body <> <<0x0A, 9>>)
+        assert decode(memory(), body) == {:error, reason}
+
+        assert {:error, {:invalid_write_request, _message}} =
+                 decode(memory(), body <> <<0x0A, 9>>)
       end
 
       assert {:error, {:too_large, 4, 3}} =
-               RemoteWriteColumns.decode(cache(), "abcd", :identity, max_bytes: 3)
+               RemoteWriteColumns.decode(memory(), "abcd", :identity, max_bytes: 3)
 
       assert {:error, {:too_large, 4_294_967_295, 33_554_432}} =
-               decode(cache(), <<0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0>>, :snappy)
+               decode(memory(), <<0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0>>, :snappy)
     end
 
     test "a snappy, a zstd and an uncompressed body decode the same" do
       snappy = File.read!(Path.join(@fixtures, "write_snappy.bin"))
       {:ok, protobuf} = Snappy.decode(snappy)
       zstd = protobuf |> :zstd.compress() |> IO.iodata_to_binary()
-      plain = columns(decode(cache(), protobuf))
+      plain = columns(decode(memory(), protobuf))
 
       assert %{count: count} = plain
       assert count > 100
-      assert columns(decode(cache(), snappy, :snappy)) == plain
-      assert columns(decode(cache(), zstd, :zstd)) == plain
+      assert columns(decode(memory(), snappy, :snappy)) == plain
+      assert columns(decode(memory(), zstd, :zstd)) == plain
     end
 
     test "random bodies, ordinary, odd and damaged, decode as in Elixir" do
       :rand.seed(:exsss, 1)
 
-      for opts <- [[], [max_entries: 6], [max_bytes: 1_500]] do
-        cache = cache(opts)
+      for opts <- [[], [max_runs: 6], [max_run_bytes: 1_500], [max_described: 3]] do
+        memory = memory(opts)
 
         for _body <- 1..2_000 do
           body = random(Enum.random([0.0, 0.02, 0.1, 0.4]))
           body = if :rand.uniform(3) == 1, do: damage(body), else: body
-          decoded = assert_same(cache, body)
-          if decoded, do: RemoteWriteColumns.remember(cache, decoded)
+          decoded = assert_same(memory, body)
+          if decoded, do: RemoteWriteColumns.describe(memory, decoded)
         end
       end
     end
 
+    test "random names and labels get the id of SeriesId.new/2, from either decoder" do
+      :rand.seed(:exsss, 2)
+      memory = memory()
+
+      for _body <- 1..1_000 do
+        name = random_text()
+
+        others =
+          for index <- 1..:rand.uniform(6), do: {random_text() <> "#{index}", random_text()}
+
+        fields = Enum.shuffle([{"__name__", name} | others])
+
+        body =
+          series(Enum.map(fields, fn {key, value} -> label(key, value) end) ++ [sample(1, 1.0)])
+
+        id = SeriesId.new(name, others)
+
+        assert {:ok, natively} = Native.decode(memory, body, :identity, @limit[:max_bytes])
+        assert {:ok, in_elixir} = RemoteWriteColumns.decode_in_elixir(body, :identity, @limit)
+        assert integers(natively.series) == [id]
+        assert natively.label_rows == [{SeriesId.until(id, 1), id, name, Enum.sort(others)}]
+        assert natively.label_rows == in_elixir.label_rows
+      end
+    end
+
+    defp random_text do
+      letters = ~c"abcXYZ019_:/=\",{}'\\ \n\0" ++ [?é, ?ї, ?漢, 0x1F600]
+      for _letter <- 1..:rand.uniform(12), into: "", do: <<Enum.random(letters)::utf8>>
+    end
+
     test "processes that share a cache in constant turnover each get their own rows" do
-      cache = cache(max_entries: 8)
+      memory = memory(max_runs: 8)
 
       1..8
       |> Task.async_stream(fn seed ->
         :rand.seed(:exsss, seed)
 
         for _body <- 1..500 do
-          decoded = assert_same(cache, random(0.0))
-          RemoteWriteColumns.remember(cache, decoded)
+          decoded = assert_same(memory, random(0.0))
+          RemoteWriteColumns.describe(memory, decoded)
         end
       end)
       |> Enum.each(fn result -> assert {:ok, _decoded} = result end)
     end
   end
 
-  describe "remember/2" do
-    test "a series is new until its body is remembered" do
-      cache = cache()
-      assert {:ok, first} = decode(cache, one("m"))
-      assert {:ok, %{new_series: [_series]}} = decode(cache, one("m"))
+  describe "the label rows of a body" do
+    test "are listed until they are described" do
+      memory = memory()
+      assert {:ok, first} = decode(memory, one("m"))
+      assert {:ok, %{label_rows: [row]}} = decode(memory, one("m"))
+      assert first.label_rows == [row]
 
-      assert RemoteWriteColumns.remember(cache, first) == :ok
-      assert {:ok, %{new_series: [], unsaved: nil} = again} = decode(cache, one("m"))
+      assert RemoteWriteColumns.describe(memory, first) == :ok
+      assert {:ok, %{label_rows: []} = again} = decode(memory, one("m"))
       assert again.series == first.series
-      assert RemoteWriteColumns.remember(cache, again) == :ok
+      assert RemoteWriteColumns.describe(memory, again) == :ok
     end
 
-    test "a series still written stays, one that stopped leaves" do
-      cache = cache(max_entries: 10)
-      save = fn body -> RemoteWriteColumns.remember(cache, elem(decode(cache, body), 1)) end
-      save.(one("kept"))
-      save.(one("stopped"))
+    test "are due at the until of the series, and for a sample 48 hours before it" do
+      memory = memory()
+      until = SeriesId.until(SeriesId.new("up", [{"job", "a"}]), @now_ms)
+      assert untils(describe!(memory, up([@now_ms]))) == [until]
 
-      for index <- 1..30 do
-        save.(one("short_lived_#{index}"))
-        assert {:ok, %{new_series: []}} = decode(cache, one("kept"))
-        assert RemoteWriteColumns.cache_stats(cache).entries <= 10
-      end
+      for time_ms <- [until - 1, until - 2 * @day],
+          do: assert(untils(decode(memory, up([time_ms]))) == [])
 
-      assert {:ok, %{new_series: [_series]}} = decode(cache, one("stopped"))
+      assert untils(decode(memory, up([until]))) == [until + @day]
+      assert untils(decode(memory, up([until - 2 * @day - 1]))) == [until - 2 * @day]
+    end
+
+    test "of a body that crosses the until of its series are two" do
+      memory = memory()
+      until = SeriesId.until(SeriesId.new("up", [{"job", "a"}]), @now_ms)
+
+      assert untils(decode(memory, up([until - 1, until]))) == [until, until + @day]
+      assert untils(decode(memory, up([until - 1]) <> up([until]))) == [until, until + @day]
+
+      describe!(memory, up([until - 1]))
+      assert untils(decode(memory, up([until - 1, until, until + 1]))) == [until + @day]
+    end
+
+    test "are none for a series whose samples are all NaN" do
+      stale = series([label("__name__", "m"), sample(@now_ms, 0x7FF8_0000_0000_0001)])
+      memory = memory()
+
+      assert {:ok, %{count: 0, label_rows: [], dropped: %{nan: 1}}} = decode(memory, stale)
+      assert RemoteWriteColumns.memory_stats(memory).described == 0
+    end
+
+    test "stay few for a late sender, because the latest until is the one kept" do
+      memory = memory()
+      describe!(memory, up([@now_ms]))
+      assert [_row] = untils(describe!(memory, up([@now_ms - 5 * @day])))
+
+      assert untils(decode(memory, up([@now_ms]))) == []
+      assert [_row] = untils(decode(memory, up([@now_ms - 5 * @day])))
     end
   end
 
-  describe "cache_stats/1" do
-    test "counts entries and holds bytes under the limit" do
-      cache = cache(max_bytes: 4_000)
-      assert RemoteWriteColumns.cache_stats(cache) == %{entries: 0, bytes: 0}
+  describe "the 48 hour rule against a plain model" do
+    @jobs for job <- 1..6, do: [{"job", "#{job}"}]
+
+    defp speaks_for?(until_ms, time_ms),
+      do: until_ms - 2 * @day <= time_ms and time_ms < until_ms
+
+    defp random_time(id, now_ms) do
+      until = SeriesId.until(id, now_ms)
+
+      case :rand.uniform(10) do
+        1 -> until + :rand.uniform(3) - 2
+        2 -> until - 2 * @day + :rand.uniform(3) - 2
+        3 -> now_ms - :rand.uniform(6 * @day)
+        4 -> now_ms + :rand.uniform(3 * @day)
+        5 -> -:rand.uniform(400 * @day)
+        _recent -> now_ms - :rand.uniform(@hour)
+      end
+    end
+
+    defp random_body(now_ms) do
+      Enum.map(1..:rand.uniform(8), fn _series ->
+        labels = Enum.random(@jobs)
+        id = SeriesId.new("up", labels)
+        {id, labels, for(_sample <- 1..:rand.uniform(4), do: random_time(id, now_ms))}
+      end)
+    end
+
+    defp encoded(body),
+      do: for({_id, labels, times} <- body, into: "", do: up(times, labels))
+
+    defp random_step(memory, now_ms, {known, table}, bounded?) do
+      body = random_body(now_ms)
+      {:ok, decoded} = decode(memory, encoded(body))
+      samples = for {id, _labels, times} <- body, time_ms <- times, do: {id, time_ms}
+      listed = for {until_ms, id, _name, _labels} <- decoded.label_rows, do: {id, until_ms}
+      assert Enum.uniq(listed) == listed
+
+      written = MapSet.union(table, MapSet.new(listed))
+      for sample <- samples, do: assert(described?(written, sample))
+
+      if not bounded?, do: assert(listed -- due(known, samples) == [])
+
+      memory
+      |> outcome(decoded, :rand.uniform(20))
+      |> model({known, table}, {Enum.reduce(listed, known, &latest/2), written})
+    end
+
+    defp described?(rows, {id, time_ms}),
+      do:
+        Enum.any?(rows, fn {row_id, until_ms} ->
+          row_id == id and speaks_for?(until_ms, time_ms)
+        end)
+
+    defp due(known, samples) do
+      for {id, time_ms} <- samples,
+          not (is_map_key(known, id) and speaks_for?(known[id], time_ms)),
+          uniq: true,
+          do: {id, SeriesId.until(id, time_ms)}
+    end
+
+    defp latest({id, until_ms}, known), do: Map.update(known, id, until_ms, &max(&1, until_ms))
+
+    defp outcome(memory, decoded, 1) do
+      :ok = RemoteWriteColumns.forget_described(memory)
+      :ok = RemoteWriteColumns.describe(memory, decoded)
+      :table_dropped
+    end
+
+    defp outcome(_memory, _decoded, drawn) when drawn <= 5, do: :failed
+
+    defp outcome(memory, decoded, _drawn) do
+      :ok = RemoteWriteColumns.describe(memory, decoded)
+      :written
+    end
+
+    defp model(:table_dropped, _before, _written), do: {%{}, MapSet.new()}
+    defp model(:failed, before, _written), do: before
+    defp model(:written, _before, written), do: written
+
+    for {name, opts} <- [
+          {"with room for every series", []},
+          {"with a cache in constant turnover", [max_runs: 4]},
+          {"with a described set that is full", [max_described: 2]}
+        ] do
+      test "every sample has a row in the table, and no row is listed without need, #{name}" do
+        :rand.seed(:exsss, 3)
+        opts = unquote(opts)
+        memory = memory(opts)
+        bounded? = Keyword.has_key?(opts, :max_described)
+
+        Enum.reduce(1..3_000, {%{}, MapSet.new()}, fn step, model ->
+          random_step(memory, @now_ms + step * div(@hour, 10), model, bounded?)
+        end)
+      end
+    end
+  end
+
+  describe "forget_described/1" do
+    test "has every row listed again, and keeps the ids" do
+      memory = memory()
+      first = describe!(memory, one("m"))
+      assert %{runs: 1, described: 1} = RemoteWriteColumns.memory_stats(memory)
+
+      assert RemoteWriteColumns.forget_described(memory) == :ok
+      assert %{runs: 1, described: 0} = RemoteWriteColumns.memory_stats(memory)
+      assert {:ok, %{label_rows: rows}} = decode(memory, one("m"))
+      assert rows == first.label_rows
+    end
+
+    test "a body decoded before it describes nothing after it" do
+      memory = memory()
+      {:ok, before} = decode(memory, one("m"))
+      :ok = RemoteWriteColumns.forget_described(memory)
+      :ok = RemoteWriteColumns.describe(memory, before)
+
+      assert {:ok, %{label_rows: [_row]}} = decode(memory, one("m"))
+    end
+  end
+
+  describe "memory_stats/1" do
+    test "counts runs and holds their bytes under the limit" do
+      memory = memory(max_run_bytes: 4_000)
+      assert RemoteWriteColumns.memory_stats(memory) == %{runs: 0, run_bytes: 0, described: 0}
 
       for index <- 1..100 do
-        {:ok, decoded} = decode(cache, one("m#{index}"))
-        RemoteWriteColumns.remember(cache, decoded)
-        assert RemoteWriteColumns.cache_stats(cache).bytes <= 4_200
+        describe!(memory, one("m#{index}"))
+        assert RemoteWriteColumns.memory_stats(memory).run_bytes <= 4_200
       end
+    end
+
+    test "a series still written keeps its run, and a run that is gone needs no label row" do
+      memory = memory(max_runs: 10)
+      describe!(memory, one("stopped"))
+
+      for index <- 1..30 do
+        describe!(memory, one("short_lived_#{index}"))
+        assert RemoteWriteColumns.memory_stats(memory).runs <= 10
+      end
+
+      assert RemoteWriteColumns.memory_stats(memory).described == 31
+      assert {:ok, %{label_rows: []}} = decode(memory, one("stopped"))
+    end
+
+    test "a full described set lists the rows it has no room for with every body" do
+      memory = memory(max_described: 1)
+      describe!(memory, one("first"))
+
+      for _body <- 1..3 do
+        assert %{label_rows: [{_until, _id, "second", _labels}]} =
+                 describe!(memory, one("first") <> one("second"))
+      end
+
+      assert RemoteWriteColumns.memory_stats(memory).described == 1
     end
   end
 
   describe "decode_in_elixir/3" do
-    test "answers the columns without a cache" do
-      assert {:ok, %{count: 1, unsaved: nil, new_series: [{id, "m", [{"job", "api"}]}]} = decoded} =
+    test "answers the columns and every label row, and describes nothing" do
+      assert {:ok, %{count: 1, epoch: nil} = decoded} =
                RemoteWriteColumns.decode_in_elixir(snappy(one("m")), :snappy, @limit)
+
+      assert [{until, id, "m", [{"job", "api"}]}] = decoded.label_rows
+      assert until == SeriesId.until(id, @now_ms)
+      memory = memory()
+      assert RemoteWriteColumns.describe(memory, decoded) == :ok
+      assert RemoteWriteColumns.memory_stats(memory).described == 0
 
       assert integers(decoded.series) == [id]
       assert integers(decoded.ts_us) == [@now_ms * 1_000]

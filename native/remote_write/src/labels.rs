@@ -1,5 +1,5 @@
 //! A series' labels: the raw run of label fields in a `TimeSeries` message,
-//! and the name, sorted labels and fingerprint decoded from one.
+//! and the name, sorted labels and series id decoded from one.
 
 use crate::protobuf::{Reader, Refused, Value};
 use sha2::{Digest, Sha256};
@@ -74,7 +74,7 @@ pub fn decode<'a>(run: &'a [u8], frames: &mut Vec<u8>) -> Result<Series<'a>, Ref
     let (_, name) = labels.remove(name_at);
 
     Ok(Series {
-        id: fingerprint(name, &labels, frames),
+        id: series_id(name, &labels, frames),
         name,
         labels,
     })
@@ -96,8 +96,9 @@ fn label(message: &[u8]) -> Result<(&str, &str), Refused> {
     ))
 }
 
-/// `SmolqueryVictoriaMetrics.Write.fingerprint/2`.
-fn fingerprint(name: &str, sorted: &[(&str, &str)], frames: &mut Vec<u8>) -> i64 {
+/// `SmolqueryVictoriaMetrics.SeriesId.new/2`: the first byte of the hash of the
+/// name, over the low 56 bits of the fingerprint of the name and the labels.
+fn series_id(name: &str, sorted: &[(&str, &str)], frames: &mut Vec<u8>) -> i64 {
     frames.clear();
     frame(name, frames);
     for (label, value) in sorted {
@@ -107,6 +108,7 @@ fn fingerprint(name: &str, sorted: &[(&str, &str)], frames: &mut Vec<u8>) -> i64
     let digest = Sha256::digest(&frames);
     let mut first = [0; 8];
     first.copy_from_slice(&digest[..8]);
+    first[0] = Sha256::digest(name)[0];
     i64::from_be_bytes(first)
 }
 

@@ -163,7 +163,7 @@ Every sample is one row of `metrics.samples` (`SMOLQUERY_VICTORIAMETRICS_TABLE=d
 
 ### Labels once a series
 
-A prototype. Two more tables, named after the first, hold the labels once a day for each series instead of beside every sample:
+A prototype, off by default. With `SMOLQUERY_VICTORIAMETRICS_COLUMNAR=true` the edge writes two other tables, named after the first, which hold the labels once a day for each series instead of beside every sample:
 
 | table | columns | clustering |
 |---|---|---|
@@ -184,6 +184,8 @@ A prototype. Two more tables, named after the first, hold the labels once a day 
   GROUP BY job
   ```
 
+- **What a write does.** A sample needs a label row with `until - 48 hours <= ts < until`. The node remembers the latest `until` of each series it has written, a million series at most, and writes the rows a body needs before its samples: they are durable first, so a crash leaves labels without samples and never the reverse. A late sample older than the 48 hours writes another row.
+- **A dropped table.** The next write that needs the table creates it, the node forgets what it knew, and the body runs again with its labels. Until a body needs a label row, a node does not notice that `metrics.samples_series` is gone, and what it writes meanwhile has no labels.
 - **Which table a query reads.** Every table that exists. `metrics.samples` is never rewritten, so while both are there a query reads both, and a series with samples in both is one series.
 
 ## The reads
