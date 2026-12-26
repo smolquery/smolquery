@@ -62,37 +62,35 @@ defmodule Smolquery.IngestService.SchemaCacheTest do
   end
 
   describe "past half of the TTL" do
-    test "one caller reads the catalog, the others keep the schema they have" do
+    test "the catalog is read once and no caller waits for it" do
       runtime = start_cache_past_half_life()
 
-      reader = Task.async(fn -> SchemaCache.fetch(runtime, @table) end)
+      assert SchemaCache.fetch(runtime, @table) == {:ok, StubCatalog.schema()}
       assert_receive {:reading, catalog}
 
       assert SchemaCache.fetch(runtime, @table) == {:ok, StubCatalog.schema()}
-      refute_received {:reading, _catalog}
+      refute_receive {:reading, _catalog}, 20
 
-      send(catalog, {:answer, {:ok, @changed}})
-      assert Task.await(reader) == {:ok, @changed}
+      answer(catalog, {:ok, @changed})
       assert SchemaCache.fetch(runtime, @table) == {:ok, @changed}
-      refute_received {:reading, _catalog}
+      refute_receive {:reading, _catalog}, 20
     end
 
     test "a read that fails keeps the schema and is not repeated at once" do
       runtime = start_cache_past_half_life()
 
-      reader = Task.async(fn -> SchemaCache.fetch(runtime, @table) end)
+      assert {:ok, _schema} = SchemaCache.fetch(runtime, @table)
       assert_receive {:reading, catalog}
-      send(catalog, {:answer, {:error, :catalog_unavailable}})
+      answer(catalog, {:error, :catalog_unavailable})
 
-      assert Task.await(reader) == {:ok, StubCatalog.schema()}
       assert SchemaCache.fetch(runtime, @table) == {:ok, StubCatalog.schema()}
-      refute_received {:reading, _catalog}
+      refute_receive {:reading, _catalog}, 20
     end
 
     test "a read that began before an invalidation does not bring the old schema back" do
       runtime = start_cache_past_half_life()
 
-      early = Task.async(fn -> SchemaCache.fetch(runtime, @table) end)
+      assert {:ok, _schema} = SchemaCache.fetch(runtime, @table)
       assert_receive {:reading, early_catalog}
 
       :ok = SchemaCache.invalidate(runtime, @table)
@@ -101,12 +99,15 @@ defmodule Smolquery.IngestService.SchemaCacheTest do
       send(late_catalog, {:answer, {:ok, @changed}})
       assert Task.await(late) == {:ok, @changed}
 
-      send(early_catalog, {:answer, {:ok, StubCatalog.schema()}})
-      assert {:ok, _schema} = Task.await(early)
-
+      answer(early_catalog, {:ok, StubCatalog.schema()})
       assert SchemaCache.fetch(runtime, @table) == {:ok, @changed}
-      refute_received {:reading, _catalog}
     end
+  end
+
+  defp answer(catalog, answer) do
+    reader = Process.monitor(catalog)
+    send(catalog, {:answer, answer})
+    assert_receive {:DOWN, ^reader, :process, ^catalog, :normal}
   end
 
   defp start_cache_past_half_life do
