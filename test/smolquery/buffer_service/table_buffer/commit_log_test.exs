@@ -297,6 +297,27 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       assert Endpoint.settle(context.runtime, table) == {:error, :buffer_unavailable}
     end
 
+    test "of a later release is kept, and the table answers nobody", context do
+      table = {"metrics", "later"}
+      {:ok, manifest_log} = HotManifest.log_path(context.runtime.manifest, table)
+      File.mkdir_p!(Path.dirname(manifest_log))
+      {:ok, log} = CommitLog.open(context.runtime, table)
+      :ok = CommitLog.close(log)
+      path = Path.join(Path.dirname(manifest_log), log.id <> ".rows")
+      body = {2, %{}} |> :erlang.term_to_iovec() |> :zstd.compress() |> IO.iodata_to_binary()
+      later = <<byte_size(body)::32, :erlang.crc32(body)::32, body::binary>>
+      File.write!(path, later)
+
+      assert catch_exit(CommitLog.leftover(context.runtime, table)) ==
+               {:commit_log_of_a_later_release, 2}
+
+      capture_log(fn ->
+        assert {:error, _reason} = Endpoint.settle(context.runtime, table)
+      end)
+
+      assert File.read!(path) == later
+    end
+
     test "cuts off a record that could not be synced", context do
       {:ok, log} = CommitLog.open(context.runtime, @table)
       {:ok, log} = CommitLog.append(log, record(1..3))

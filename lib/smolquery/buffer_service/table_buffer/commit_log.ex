@@ -23,7 +23,11 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   ## A record
 
   Four bytes of length, four bytes of CRC-32, and a compressed Erlang term with
-  the schema, the columns and the batch ids of the commit.
+  the schema, the columns and the batch ids of the commit, and the version of
+  this format. The schema is a struct, so a release that changes it has to take
+  the next version and read this one as it was. A record of a version that this
+  release does not know was written by a later one. Its rows cannot be read here,
+  so everything that needs them exits, and the file stays for that release.
 
   A record that could not be written or synced is cut off again, because its
   callers are told so and may send the batch once more. Nothing is appended to
@@ -68,6 +72,7 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
 
   @extension ".rows"
   @compression %{compressionLevel: 1}
+  @version 1
 
   @enforce_keys [:id, :file]
   defstruct [:id, :file, size: 0]
@@ -131,7 +136,7 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   @spec append(t(), logged()) :: {:ok, t()} | {:error, term()}
   def append(%__MODULE__{file: file, size: size} = log, record) do
     fields = Map.take(record, [:schema, :chunks, :batch_ids, :row_count, :byte_size])
-    body = fields |> :erlang.term_to_iovec() |> :zstd.compress(@compression)
+    body = {@version, fields} |> :erlang.term_to_iovec() |> :zstd.compress(@compression)
     length = IO.iodata_length(body)
 
     with :ok <- :file.write(file, [<<length::32, :erlang.crc32(body)::32>>, body]),
@@ -229,7 +234,10 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   defp decode(term) do
     Enum.each([Schema, Schema.Field], &Code.ensure_loaded!/1)
 
-    term |> IO.iodata_to_binary() |> :erlang.binary_to_term([:safe])
+    case term |> IO.iodata_to_binary() |> :erlang.binary_to_term([:safe]) do
+      {@version, fields} -> fields
+      {version, _fields} -> exit({:commit_log_of_a_later_release, version})
+    end
   end
 
   @spec ids(Runtime.t(), Store.table_ref()) :: [String.t()]
