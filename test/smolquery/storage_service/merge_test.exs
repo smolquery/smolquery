@@ -125,6 +125,13 @@ defmodule Smolquery.StorageService.MergeTest do
     |> List.flatten()
   end
 
+  defp writer_of(runtime, segment) do
+    sql = "SELECT created_by FROM parquet_file_metadata($1)"
+    location = Store.location(runtime.store, segment.key)
+    [[created_by]] = Engine.query!(Runtime.engine(runtime.name), sql, [location]).rows
+    created_by
+  end
+
   defp clustered_rows_in(runtime, segment) do
     Runtime.engine(runtime.name)
     |> Engine.query!("SELECT project_id, ts FROM read_parquet($1)", [
@@ -331,6 +338,39 @@ defmodule Smolquery.StorageService.MergeTest do
     assert segment.row_count == 4
     assert segment.byte_size > 0
     assert rows_in(runtime, segment) == [1, 2, 3, 4]
+  end
+
+  @tag declares:
+         Schema.new!([{"id", :int64, nullable: false}, {"value", :float64, nullable: false}])
+  test "a table of packed columns is sealed without DuckDB, until it gets a nullable column", %{
+    buffer: buffer,
+    runtime: runtime
+  } do
+    :ok = Catalog.put_clustering(runtime.catalog, @table, ["id"])
+    {:ok, schema} = Catalog.table_schema(runtime.catalog, @table)
+
+    ids =
+      for rows <- [
+            [%{"id" => 3, "value" => 0.5}, %{"id" => 1, "value" => 1.5}],
+            [%{"id" => 2, "value" => 2.5}]
+          ] do
+        {:ok, ack} = Client.write_batch(buffer, @table, %{schema: schema, rows: rows})
+        ack.segment_id
+      end
+
+    assert {:ok, packed} = merge(runtime, @table, claim(ids))
+    assert {:ok, ^packed} = merge(runtime, @table, claim(ids))
+    assert packed.row_count == 3
+    assert writer_of(runtime, packed) == "smolquery packed seal"
+
+    :ok = Catalog.alter_table(runtime.catalog, @table, {:add_column, Field.new!("note", :string)})
+    other_key = String.replace(hd(@keys), "SV.parquet", "SW.parquet")
+    assert {:ok, wider} = merge(runtime, @table, claim(ids, [other_key]))
+    assert writer_of(runtime, wider) =~ "DuckDB"
+
+    for segment <- [packed, wider] do
+      assert columns_in(runtime, segment, "id, value") == [[1, 1.5], [2, 2.5], [3, 0.5]]
+    end
   end
 
   test "stamps the sealed segment with the catalog's column ids, whatever the inputs carried (PL-62)",

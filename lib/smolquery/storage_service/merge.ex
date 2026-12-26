@@ -11,6 +11,10 @@ defmodule Smolquery.StorageService.Merge do
   writes — and it is the same reason `Smolquery.Segments.Writer` hands DuckDB a
   path rather than building a binary.
 
+  A claim of a table that holds packed columns is the exception.
+  `Smolquery.StorageService.PackedMerge` writes it without DuckDB, and says
+  which claims it takes. All that follows is about the others.
+
   `union_by_name` is what makes additive schema evolution work at the file level:
   micro-segments written before and after a column was added merge into one segment
   carrying the union, which is what the buffer's flush-on-schema-change already set
@@ -285,6 +289,7 @@ defmodule Smolquery.StorageService.Merge do
   alias Smolquery.Segments.Segment
   alias Smolquery.Segments.Store
   alias Smolquery.StorageService.HotTier
+  alias Smolquery.StorageService.PackedMerge
   alias Smolquery.StorageService.Runtime
 
   @drop_staging_timeout_ms 5_000
@@ -316,10 +321,26 @@ defmodule Smolquery.StorageService.Merge do
           {:ok, Segment.t()} | {:error, term()}
   def run(%Runtime{} = runtime, table_ref, claim, entries) do
     with {:ok, key} <- output_key(claim),
-         {:ok, inputs} <- inputs(entries, claim) do
-      merge(runtime, table_ref, key, inputs)
+         {:ok, inputs} <- inputs(entries, claim),
+         {:ok, schema} <- declared_schema(runtime, table_ref) do
+      if PackedMerge.takes?(schema, inputs.sources),
+        do: merge_packed(runtime, key, schema, inputs),
+        else: merge(runtime, key, schema, inputs)
     end
   end
+
+  @spec merge_packed(Runtime.t(), Store.key(), Schema.t(), map()) ::
+          {:ok, Segment.t()} | {:error, term()}
+  defp merge_packed(runtime, key, schema, inputs) do
+    write = &PackedMerge.write(runtime, schema, inputs.sources, inputs.row_count, &1)
+
+    with {:ok, put} <- Store.put(runtime.store, key, write),
+         do: {:ok, segment(key, put, inputs.row_count)}
+  end
+
+  @spec declared_schema(Runtime.t(), Store.table_ref()) :: {:ok, Schema.t()} | {:error, term()}
+  defp declared_schema(runtime, table_ref),
+    do: Catalog.table_schema(runtime.catalog, Smolquery.Partitions.parent(table_ref))
 
   @doc """
   Merges already-sealed segments at `urls` into the segment `key` names.
@@ -363,9 +384,10 @@ defmodule Smolquery.StorageService.Merge do
 
     with {:ok, key} <- valid_key(key),
          {:ok, row_count} <- compact_row_count(runtime, urls, Keyword.get(opts, :row_count)),
-         {:ok, sources} <- sealed_sources(runtime, table_ref, urls) do
+         {:ok, sources} <- sealed_sources(runtime, table_ref, urls),
+         {:ok, schema} <- declared_schema(runtime, table_ref) do
       inputs = with_urls(%{sources: sources, row_count: row_count})
-      merge(runtime, table_ref, key, inputs, window_rows(runtime, Keyword.get(opts, :width)))
+      merge(runtime, key, schema, inputs, window_rows(runtime, Keyword.get(opts, :width)))
     end
   end
 
@@ -427,19 +449,16 @@ defmodule Smolquery.StorageService.Merge do
 
   defp compact_row_count(runtime, urls, nil), do: footer_row_count(runtime, urls)
 
-  defp merge(runtime, table_ref, key, inputs, window_rows \\ nil) do
-    with {:ok, schema} <-
-           Catalog.table_schema(runtime.catalog, Smolquery.Partitions.parent(table_ref)) do
-      cond do
-        windowed?(schema, inputs, window_rows) ->
-          merge_windowed(runtime, key, schema, inputs, window_rows)
+  defp merge(runtime, key, schema, inputs, window_rows \\ nil) do
+    cond do
+      windowed?(schema, inputs, window_rows) ->
+        merge_windowed(runtime, key, schema, inputs, window_rows)
 
-        length(inputs.urls) <= runtime.merge_inputs_per_call ->
-          merge_direct(runtime, key, schema, inputs)
+      length(inputs.urls) <= runtime.merge_inputs_per_call ->
+        merge_direct(runtime, key, schema, inputs)
 
-        true ->
-          merge_chunked(runtime, key, schema, inputs)
-      end
+      true ->
+        merge_chunked(runtime, key, schema, inputs)
     end
   end
 

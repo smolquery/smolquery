@@ -32,6 +32,25 @@ defmodule Smolquery.BufferService.HotClientTest do
     name
   end
 
+  describe "segment/2" do
+    test "answers the file of an entry, and an error for one that is gone", context do
+      buffer = start_buffer(context)
+      {:ok, _ack} = Client.write_batch(buffer, @table, batch(1..3))
+      {:ok, [%{"url" => url}]} = HotClient.manifest(HotServer.base_url(buffer), @table)
+
+      assert {:ok, <<"PAR1", _rest::binary>> = file} = HotClient.segment(url, 5_000)
+      assert binary_part(file, byte_size(file), -4) == "PAR1"
+
+      gone = String.replace(url, ~r"[^/]+\.parquet$", "01KYWPEEGAM8FQVQS5S2QF26SV.parquet")
+      assert HotClient.segment(gone, 5_000) == {:error, {:segment_status, 404, gone}}
+    end
+
+    test "reports an unreachable buffer node rather than raising" do
+      assert {:error, {:segment_unreachable, _reason, _url}} =
+               HotClient.segment("http://127.0.0.1:1/a.parquet", 200)
+    end
+  end
+
   describe "manifest/3" do
     test "reads the owning node's entries over HTTP", context do
       buffer = start_buffer(context)

@@ -364,7 +364,7 @@ defmodule Smolquery.Segments.Writer do
     do: {:error, {:segment_facts_failed, "no write statistics for #{staged}"}}
 
   @doc "The readability gate: DuckDB parses the footer of `path` and counts `rows` rows in it."
-  @spec footer_agrees(atom(), Path.t(), non_neg_integer()) :: :ok | {:error, term()}
+  @spec footer_agrees(Engine.handle(), Path.t(), non_neg_integer()) :: :ok | {:error, term()}
   def footer_agrees(engine, path, rows) do
     case Engine.query(engine, "SELECT num_rows FROM parquet_file_metadata($1)", [path]) do
       {:ok, %{rows: [[^rows] | _rest]}} ->

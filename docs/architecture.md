@@ -731,7 +731,8 @@ the wiring is configuration.
 ### The merge
 
 `Smolquery.StorageService.Merge` turns a claim into one sealed segment inside
-DuckDB. It writes straight to the store's staging path:
+DuckDB, except for [tables of packed columns](#packed-columns-without-duckdb).
+It writes straight to the store's staging path:
 
 ```sql
 COPY (SELECT <the catalog's columns> FROM read_parquet([urls], union_by_name := true))
@@ -768,6 +769,36 @@ TO staged
 - **An input the manifest no longer lists is skipped, not fatal.** Its rows
   are gone either way. A refusal would strand the table's whole tail on one
   lost file. A claim with nothing left is an error, not an empty segment.
+
+#### Packed columns, without DuckDB
+
+A table of packed columns is sealed by `Smolquery.StorageService.PackedMerge`
+instead. DuckDB sorts all rows of a claim in memory, and for a claim of many
+large micro-segments that sort sets the peak of the node. The claim, the output
+key, the store, the registration and the retirement are the same for both.
+
+- **It is an external sort**, in Rust (`native/packed_seal`). The segments come
+  over HTTP, one after the other. Each time 16 MiB of rows are decoded they are
+  sorted and written to a scratch file as a run. Then all runs are merged, one
+  row group at a time. So the memory is one run and one segment, then one row
+  group and a block of 8,192 rows for each run. The number and the size of the
+  segments do not set it.
+- **The schema and the claim's entries decide, before any work.** Every column
+  is `INT64`, `TIMESTAMP` or `FLOAT64`, not nullable and not materialized. The
+  clustering key is not empty and holds no `FLOAT64`. Every entry is a URL of a
+  buffer node and has the field id of every column. Every other claim goes to
+  DuckDB. An added column is nullable, so its table goes to DuckDB from then
+  on.
+- **It is not a fallback.** Each attempt at a claim goes the same way. An error
+  in the packed merge fails the attempt, and the next signal retries it.
+- **Columns are found by field id.** So a dropped column is not read. The
+  inputs may be in any order, so a changed clustering key needs no rule.
+- **The scratch file has no name.** It is unlinked when it is opened, and the
+  system frees it however the node ends.
+- **DuckDB still reads the footer** of the new file before the store takes it,
+  and the number of rows must be the claim's.
+
+Compaction reads sealed segments, and stays in DuckDB.
 
 ### The handoff
 
