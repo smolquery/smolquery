@@ -33,18 +33,13 @@ defmodule Smolquery.Segments.ColumnarWriterTest do
          ]},
         {"both zeros", [{1, 1, 0.0}, {1, 2, -0.0}]},
         {"more than one row group", quote(do: many_rows())}
-      ],
-      compression <- [{:zstd, 1}, :uncompressed] do
-    test "#{label}, #{inspect(compression)}", %{tmp_dir: dir, store: store} do
+      ] do
+    test label, %{tmp_dir: dir, store: store} do
       rows = unquote(if is_list(rows), do: Macro.escape(rows), else: rows)
       reference = reference(rows, dir, store)
 
       assert {:ok, segment} =
-               ColumnarWriter.write(packed(rows), schema(),
-                 store: store,
-                 engine: @engine,
-                 compression: unquote(Macro.escape(compression))
-               )
+               ColumnarWriter.write(packed(rows), schema(), store: store, engine: @engine)
 
       assert segment.row_count == reference.row_count
       assert segment.field_ids == reference.field_ids

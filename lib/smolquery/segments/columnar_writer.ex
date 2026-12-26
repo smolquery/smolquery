@@ -35,7 +35,8 @@ defmodule Smolquery.Segments.ColumnarWriter do
   @type columns :: %{count: non_neg_integer(), columns: %{String.t() => binary()}}
 
   @doc """
-  Writes `columns` as one segment. Takes the options of
+  Writes `columns` as one segment, compressed with zstd. Takes the options
+  `:store`, `:prefix`, `:id` and `:engine` of
   `Smolquery.Segments.Writer.write/3`; with `:engine`, DuckDB must also read
   the footer back and agree on the row count.
   """
@@ -43,10 +44,9 @@ defmodule Smolquery.Segments.ColumnarWriter do
   def write(%{count: count} = columns, %Schema{} = schema, opts) do
     store = Keyword.fetch!(opts, :store)
     id = Keyword.get_lazy(opts, :id, &Id.generate/0)
-    compression = Keyword.get(opts, :compression, {:zstd, 1})
 
     encoder = fn staged ->
-      with {:ok, file, stats} <- encode(columns, schema, compression),
+      with {:ok, file, stats} <- encode(columns, schema),
            :ok <- File.write(staged, file, [:raw]),
            :ok <- footer_agrees(Keyword.get(opts, :engine), staged, count),
            do: {:ok, stats}
@@ -96,14 +96,10 @@ defmodule Smolquery.Segments.ColumnarWriter do
     end
   end
 
-  @doc """
-  One set of columns with the rows of all `batches`, in order. They must have
-  the same columns.
-  """
   @spec concat([columns(), ...]) :: columns()
-  def concat([single]), do: single
+  defp concat([single]), do: single
 
-  def concat([first | _rest] = batches) do
+  defp concat([first | _rest] = batches) do
     joined =
       Map.new(first.columns, fn {name, _packed} ->
         {name, IO.iodata_to_binary(Enum.map(batches, &Map.fetch!(&1.columns, name)))}
@@ -112,16 +108,14 @@ defmodule Smolquery.Segments.ColumnarWriter do
     %{count: Enum.sum_by(batches, & &1.count), columns: joined}
   end
 
-  @doc "The Parquet file for `columns` and each column's bounds and null count."
-  @spec encode(columns(), Schema.t(), ParquetFile.compression()) ::
-          {:ok, iodata(), map()} | {:error, term()}
-  def encode(%{count: count, columns: columns}, %Schema{fields: fields} = schema, compression) do
+  @spec encode(columns(), Schema.t()) :: {:ok, iodata(), map()} | {:error, term()}
+  defp encode(%{count: count, columns: columns}, %Schema{fields: fields} = schema) do
     ids = Schema.field_ids(schema) || %{}
 
     if Enum.all?(fields, &(byte_size(Map.fetch!(columns, &1.name)) == count * 8)) do
       groups = Enum.map(slices(count), &row_group(&1, fields, columns))
       elements = Enum.map(fields, &element(&1, ids[&1.name]))
-      file = ParquetFile.encode(elements, Enum.map(groups, &elem(&1, 0)), compression)
+      file = ParquetFile.encode(elements, Enum.map(groups, &elem(&1, 0)))
       {:ok, file, stats(fields, Enum.map(groups, &elem(&1, 1)))}
     else
       {:error, :column_length_mismatch}

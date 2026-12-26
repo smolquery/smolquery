@@ -9,7 +9,7 @@ defmodule Smolquery.Segments.ParquetFile do
   leaves the values to the caller. It writes the fields DuckDB 2.0.1 writes
   and no others.
 
-  Each row group holds one data page per column. Every column is `REQUIRED`,
+  Each row group holds one data page per column, compressed with zstd. Every column is `REQUIRED`,
   so a page is values alone, without levels, and nothing in the file is null.
   """
 
@@ -20,7 +20,8 @@ defmodule Smolquery.Segments.ParquetFile do
 
   @physical_types %{int64: 2, double: 5}
   @converted_types %{timestamp_micros: 10, int_64: 18}
-  @codecs %{uncompressed: 0, zstd: 6}
+  @zstd 6
+  @zstd_level 1
   @required 0
   @plain 0
   @rle 3
@@ -45,25 +46,21 @@ defmodule Smolquery.Segments.ParquetFile do
           max: binary()
         }
 
-  @type compression :: :uncompressed | {:zstd, integer()}
-
   @typep fields :: [{pos_integer(), term(), term()}]
 
   @doc "Encodes `row_groups`, each a row count and its columns in the order of `elements`."
-  @spec encode([element()], [{pos_integer(), [column()]}], compression()) :: iodata()
-  def encode(elements, row_groups, compression) do
-    {encoded, _end} =
-      Enum.map_reduce(row_groups, byte_size(@magic), &row_group(&1, &2, compression))
-
+  @spec encode([element()], [{pos_integer(), [column()]}]) :: iodata()
+  def encode(elements, row_groups) do
+    {encoded, _end} = Enum.map_reduce(row_groups, byte_size(@magic), &row_group/2)
     {pages, described} = Enum.unzip(encoded)
     footer = footer(elements, Enum.sum_by(row_groups, &elem(&1, 0)), described)
     [@magic, pages, footer, <<IO.iodata_length(footer)::little-32>>, @magic]
   end
 
-  @spec row_group({pos_integer(), [column()]}, pos_integer(), compression()) ::
+  @spec row_group({pos_integer(), [column()]}, pos_integer()) ::
           {{iodata(), fields()}, pos_integer()}
-  defp row_group({rows, columns}, offset, compression) do
-    {encoded, next} = Enum.map_reduce(columns, offset, &column_chunk(&1, &2, rows, compression))
+  defp row_group({rows, columns}, offset) do
+    {encoded, next} = Enum.map_reduce(columns, offset, &column_chunk(&1, &2, rows))
     {pages, chunks} = Enum.unzip(encoded)
 
     described = [
@@ -77,10 +74,10 @@ defmodule Smolquery.Segments.ParquetFile do
     {{pages, described}, next}
   end
 
-  @spec column_chunk(column(), pos_integer(), pos_integer(), compression()) ::
+  @spec column_chunk(column(), pos_integer(), pos_integer()) ::
           {{iodata(), %{fields: fields(), raw_size: pos_integer()}}, pos_integer()}
-  defp column_chunk(column, offset, rows, compression) do
-    body = compress(column.page, compression)
+  defp column_chunk(column, offset, rows) do
+    body = :zstd.compress(column.page, %{compressionLevel: @zstd_level})
     header = page_header(byte_size(column.page), IO.iodata_length(body), rows)
     raw_size = IO.iodata_length(header) + byte_size(column.page)
     stored_size = IO.iodata_length([header, body])
@@ -89,7 +86,7 @@ defmodule Smolquery.Segments.ParquetFile do
       {1, :i32, @physical_types[column.type]},
       {2, {:list, :i32}, [@plain]},
       {3, {:list, :binary}, [column.name]},
-      {4, :i32, codec(compression)},
+      {4, :i32, @zstd},
       {5, :i64, rows},
       {6, :i64, raw_size},
       {7, :i64, stored_size},
@@ -110,14 +107,6 @@ defmodule Smolquery.Segments.ParquetFile do
       {5, :struct, [{1, :i32, rows}, {2, :i32, @plain}, {3, :i32, @rle}, {4, :i32, @rle}]}
     ])
   end
-
-  @spec compress(binary(), compression()) :: iodata()
-  defp compress(page, :uncompressed), do: page
-  defp compress(page, {:zstd, level}), do: :zstd.compress(page, %{compressionLevel: level})
-
-  @spec codec(compression()) :: non_neg_integer()
-  defp codec(:uncompressed), do: @codecs.uncompressed
-  defp codec({:zstd, _level}), do: @codecs.zstd
 
   @spec statistics(column()) :: fields()
   defp statistics(%{type: type, min: min, max: max}) do

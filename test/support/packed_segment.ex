@@ -23,7 +23,7 @@ defmodule Smolquery.Test.PackedSegment do
       end
 
     groups = if rows == [], do: [], else: [{length(rows), pages}]
-    ParquetFile.encode(@elements, groups, {:zstd, 1})
+    ParquetFile.encode(@elements, groups)
   end
 
   @spec number(:int64 | :double, binary()) :: number()

@@ -229,7 +229,7 @@ defmodule Smolquery.Segments.PackedSealTest do
       %{name: "id", type: :int64, page: id, min: id, max: id}
     ]
 
-    file = elements |> ParquetFile.encode([{2 ** 45, pages}], {:zstd, 1}) |> IO.iodata_to_binary()
+    file = elements |> ParquetFile.encode([{2 ** 45, pages}]) |> IO.iodata_to_binary()
 
     {:ok, inputs} =
       PackedSeal.open([{"value", :float64, 1}, {"id", :int64, 2}], [1], scratch(dir))
@@ -254,7 +254,7 @@ defmodule Smolquery.Segments.PackedSealTest do
     elements = [%{name: "id", type: :int64, converted: :int_64, field_id: 1}]
     pages = [%{name: "id", type: :int64, page: ids, min: <<1::little-64>>, max: <<2::little-64>>}]
     path = Path.join(dir, "short.parquet")
-    File.write!(path, footer_names(ParquetFile.encode(elements, [{2, pages}], {:zstd, 1}), 2, 1))
+    File.write!(path, footer_names(ParquetFile.encode(elements, [{2, pages}]), 2, 1))
 
     {:ok, inputs} = PackedSeal.open([{"id", :int64, 1}], [0], scratch(dir))
     assert PackedSeal.add_file(inputs, path, ["id"]) == {:ok, 1}
