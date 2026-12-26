@@ -15,6 +15,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
   alias SmolqueryVictoriaMetrics.DescribedSeries
   alias SmolqueryVictoriaMetrics.LabelCheck
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns
+  alias SmolqueryVictoriaMetrics.SeriesId
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -54,6 +55,16 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
 
   defp described(memory), do: RemoteWriteColumns.memory_stats(memory).described
 
+  defp owner(stack),
+    do: Process.whereis(SmolqueryVictoriaMetrics.Runtime.described_series(stack.columnar))
+
+  defp check_by_timer(stack) do
+    owner = owner(stack)
+    send(owner, :check)
+    assert %{checking: {_monitor, []}} = :sys.get_state(owner)
+    await(fn -> :sys.get_state(owner).checking == nil end, 500)
+  end
+
   defp hot_ids(stack) do
     {:ok, entries} = BufferService.Client.hot_manifest(stack.buffer, @series)
     Enum.map(entries, & &1.id)
@@ -91,6 +102,39 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     write(stack, ["a", "b"], now_ms)
     for ago <- [180_000, 90_000, 0], do: assert(jobs_at(stack, now_ms - ago) == ["a", "b"])
     assert [_b, _a_again] = hot_ids(stack)
+  end
+
+  test "a loss on a node that nobody writes to is found before the next sample comes",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["a", "b"], now_ms - 300_000)
+    lose(stack, hot_ids(stack))
+
+    check_by_timer(stack)
+    assert described(memory) == 0
+
+    write(stack, ["a", "b"], now_ms)
+    for ago <- [300_000, 0], do: assert(jobs_at(stack, now_ms - ago) == ["a", "b"])
+  end
+
+  test "a series without samples leaves the set when its label row ends, and an empty set needs no check",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["a"], now_ms)
+    write(stack, ["a"], now_ms - 10 * @day)
+    until_ms = SeriesId.until(SeriesId.new("up", [{"job", "a"}]), now_ms)
+    assert until_ms - now_ms <= @day
+
+    assert LabelCheck.run(stack.writer, memory, until_ms - 1) == :ok
+    assert described(memory) == 1
+    check_by_timer(stack)
+
+    assert LabelCheck.run(stack.writer, memory, until_ms) == :ok
+    assert %{described: 0, described_past: 0} = RemoteWriteColumns.memory_stats(memory)
+
+    owner = owner(stack)
+    before = :sys.get_state(owner)
+    send(owner, :check)
+    assert %{checking: nil, checked_at: checked_at} = :sys.get_state(owner)
+    assert checked_at > before.checked_at
   end
 
   test "a lost segment with rows of the past: a sender of history writes them again",
@@ -162,22 +206,20 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     end
   end
 
-  test "the owner checks when bodies were decoded since, and publishes sizes and age",
+  test "the owner checks as long as the set holds a series, and publishes sizes and age",
        %{stack: stack, now_ms: now_ms} do
-    owner = Process.whereis(SmolqueryVictoriaMetrics.Runtime.described_series(stack.columnar))
-    send(owner, :check)
+    owner = owner(stack)
     started = :sys.get_state(owner)
-    assert started.checking == nil
-
     write(stack, ["a", "b"], now_ms)
-    send(owner, :check)
-    assert %{checking: {_monitor, 1, []}} = :sys.get_state(owner)
-    assert DescribedSeries.check(stack.columnar) == :ok
 
-    checked = :sys.get_state(owner)
-    assert checked.checked_at > started.checked_at
-    send(owner, :check)
-    assert :sys.get_state(owner) == checked
+    ages =
+      for _tick <- 1..3 do
+        check_by_timer(stack)
+        :sys.get_state(owner).checked_at
+      end
+
+    assert [started.checked_at | ages] == Enum.sort([started.checked_at | ages])
+    assert Enum.uniq(ages) == ages
 
     send(owner, :measure)
     :sys.get_state(owner)
@@ -194,10 +236,13 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     owner = start_supervised!({DescribedSeries, often}, id: :often)
     memory = DescribedSeries.memory!(often.name)
     body = VictoriaMetricsStack.body([{%{"__name__" => "up", "job" => "b"}, [{now_ms, 1.0}]}])
-    {:ok, _columns} = RemoteWriteColumns.decode(memory, body, :identity, max_bytes: 1_000)
 
-    await(fn -> :sys.get_state(owner).decoded == 1 end, 500)
+    {:ok, columns} = RemoteWriteColumns.decode(memory, body, :identity, max_bytes: 1_000)
+    :ok = RemoteWriteColumns.describe(memory, columns)
     assert described(memory) == 1
+
+    await(fn -> described(memory) == 0 end, 500)
+    assert Process.alive?(owner)
   end
 
   test "a check that fails leaves the age of the last good one", %{stack: stack, now_ms: now_ms} do

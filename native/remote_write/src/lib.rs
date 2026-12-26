@@ -16,7 +16,6 @@ use rustler::{
     Atom, Binary, Encoder, Env, Error, NewBinary, NifMap, NifResult, NifUnitEnum, ResourceArc, Term,
 };
 use series_cache::SeriesCache;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 mod atoms {
     rustler::atoms! { ok }
@@ -36,7 +35,6 @@ const BYTES_A_SAMPLE: usize = 8;
 struct SeriesMemory {
     cache: SeriesCache,
     described: DescribedSeries,
-    bodies: AtomicU64,
 }
 
 #[rustler::resource_impl]
@@ -84,7 +82,6 @@ struct MemoryStats {
     run_bytes: usize,
     described: usize,
     described_past: usize,
-    bodies: u64,
 }
 
 #[rustler::nif]
@@ -96,7 +93,6 @@ fn new_memory(
     ResourceArc::new(SeriesMemory {
         cache: SeriesCache::new(max_runs, max_run_bytes),
         described: DescribedSeries::new(max_described),
-        bodies: AtomicU64::new(0),
     })
 }
 
@@ -109,7 +105,6 @@ fn memory_stats(memory: ResourceArc<SeriesMemory>) -> MemoryStats {
         run_bytes: cached.bytes,
         described,
         described_past,
-        bodies: memory.bodies.load(Ordering::Relaxed),
     }
 }
 
@@ -136,10 +131,7 @@ fn decode<'a>(
 /// `{:ok, columns}`, or `{:error, reason}` as `refusal` finds it.
 fn answer<'a>(env: Env<'a>, memory: &SeriesMemory, body: &[u8], max_samples: usize) -> Term<'a> {
     match columns_term(env, memory, body, max_samples) {
-        Ok(columns) => {
-            memory.bodies.fetch_add(1, Ordering::Relaxed);
-            (atoms::ok(), columns).encode(env)
-        }
+        Ok(columns) => (atoms::ok(), columns).encode(env),
         Err(Refused) => refusal::of_request(body, max_samples).encode(env),
     }
 }

@@ -29,10 +29,16 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
 
   Every `label_check_interval_ms` the described set is compared with the label
   table (`SmolqueryVictoriaMetrics.LabelCheck`), in a process of its own, so a
-  slow read holds up no writer that misses a table. A node that has decoded
-  nothing since the last one leaves it out. A check that finds no label table is
-  answered as a write that finds none. One that fails keeps the set and is logged,
-  and the next one is an interval away.
+  slow read holds up no writer that misses a table. A check that finds no label
+  table is answered as a write that finds none. One that fails keeps the set and
+  is logged, and the next one is an interval away.
+
+  It runs as long as the set holds a series, also when nothing was written since
+  the last one. A sender can be slower than the check, and its next sample is
+  acknowledged on the word of the set, however old the loss is by then. The set of
+  a node that nobody writes to empties itself: a label row speaks for a day at most
+  after the last sample of its series, and a check drops a series without one. An
+  empty set claims nothing, so there is nothing to check.
 
   Every ten seconds this process publishes the size of the memory and the age of
   the last check that succeeded (`Smolquery.Telemetry`).
@@ -52,16 +58,15 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
   @measure_interval_ms 10_000
 
   @typedoc """
-  `decoded` is how many bodies had been decoded when the last good check began,
-  `checking` the check that runs: its process, that number and who waits for it.
+  `checked_at` is when the set was last known to be right, `checking` the check
+  that runs: the monitor of its process and who waits for it.
   """
   @type state :: %{
           runtime: Runtime.t(),
           memory: RemoteWriteColumns.memory(),
           created_at: integer() | nil,
           checked_at: integer(),
-          decoded: non_neg_integer(),
-          checking: {reference(), non_neg_integer(), [GenServer.from()]} | nil
+          checking: {reference(), [GenServer.from()]} | nil
         }
 
   @doc """
@@ -115,7 +120,6 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
       memory: memory,
       created_at: nil,
       checked_at: System.monotonic_time(),
-      decoded: 0,
       checking: nil
     }
 
@@ -140,9 +144,11 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
   @impl GenServer
   def handle_info(:check, state) do
     Process.send_after(self(), :check, state.runtime.label_check_interval_ms)
-    decoded = RemoteWriteColumns.memory_stats(state.memory).bodies
-    idle? = state.checking == nil and decoded == state.decoded
-    {:noreply, if(idle?, do: state, else: start_check(state, []))}
+
+    case RemoteWriteColumns.memory_stats(state.memory) do
+      %{described: 0} -> {:noreply, %{state | checked_at: System.monotonic_time()}}
+      _claims -> {:noreply, start_check(state, [])}
+    end
   end
 
   def handle_info(:measure, state) do
@@ -153,21 +159,19 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
 
   def handle_info(
         {:DOWN, monitor, :process, _pid, reason},
-        %{checking: {monitor, decoded, waiting}} = state
+        %{checking: {monitor, waiting}} = state
       ) do
-    {outcome, state} = checked(outcome(reason), %{state | checking: nil}, decoded)
+    {outcome, state} = checked(outcome(reason), %{state | checking: nil})
     Enum.each(waiting, &GenServer.reply(&1, outcome))
     publish(state)
     {:noreply, state}
   end
 
   @spec start_check(state(), [GenServer.from()]) :: state()
-  defp start_check(%{checking: {monitor, decoded, waiting}} = state, more),
-    do: %{state | checking: {monitor, decoded, more ++ waiting}}
+  defp start_check(%{checking: {monitor, waiting}} = state, more),
+    do: %{state | checking: {monitor, more ++ waiting}}
 
   defp start_check(%{runtime: runtime, memory: memory} = state, waiting) do
-    decoded = RemoteWriteColumns.memory_stats(memory).bodies
-
     {_pid, monitor} =
       spawn_monitor(fn ->
         exit(
@@ -175,28 +179,26 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
         )
       end)
 
-    %{state | checking: {monitor, decoded, waiting}}
+    %{state | checking: {monitor, waiting}}
   end
 
   @spec outcome(term()) :: LabelCheck.outcome()
   defp outcome({:shutdown, {:checked, outcome}}), do: outcome
   defp outcome(reason), do: {:error, {:crashed, reason}}
 
-  @spec checked(LabelCheck.outcome(), state(), non_neg_integer()) ::
-          {LabelCheck.outcome(), state()}
-  defp checked(:ok, state, decoded),
-    do: {:ok, %{state | checked_at: System.monotonic_time(), decoded: decoded}}
+  @spec checked(LabelCheck.outcome(), state()) :: {LabelCheck.outcome(), state()}
+  defp checked(:ok, state), do: {:ok, %{state | checked_at: System.monotonic_time()}}
 
-  defp checked(:missing, state, decoded) do
+  defp checked(:missing, state) do
     case create_missing(state) do
-      {:ok, state} -> checked(:ok, state, decoded)
-      {{:error, reason}, state} -> checked({:error, {:create_failed, reason}}, state, decoded)
+      {:ok, state} -> checked(:ok, state)
+      {{:error, reason}, state} -> checked({:error, {:create_failed, reason}}, state)
     end
   end
 
-  defp checked(:superseded, state, _decoded), do: {:superseded, state}
+  defp checked(:superseded, state), do: {:superseded, state}
 
-  defp checked({:error, reason}, state, _decoded) do
+  defp checked({:error, reason}, state) do
     Logger.warning(
       "the described series were not checked against the label table: #{inspect(reason)}. " <>
         "They stay as they are, next attempt in #{state.runtime.label_check_interval_ms} ms"

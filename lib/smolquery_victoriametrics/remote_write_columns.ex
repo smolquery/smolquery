@@ -130,14 +130,13 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   @doc """
   The label runs and their bytes, the described series and the past rows that a
-  memory holds, and how many bodies were decoded with it.
+  memory holds.
   """
   @spec memory_stats(memory()) :: %{
           runs: non_neg_integer(),
           run_bytes: non_neg_integer(),
           described: non_neg_integer(),
-          described_past: non_neg_integer(),
-          bodies: non_neg_integer()
+          described_past: non_neg_integer()
         }
   def memory_stats(memory), do: Native.memory_stats(memory)
 

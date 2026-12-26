@@ -844,8 +844,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
                runs: 0,
                run_bytes: 0,
                described: 0,
-               described_past: 0,
-               bodies: 0
+               described_past: 0
              }
 
       for index <- 1..100 do
@@ -863,7 +862,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         assert RemoteWriteColumns.memory_stats(memory).runs <= 10
       end
 
-      assert %{described: 31, bodies: 31} = RemoteWriteColumns.memory_stats(memory)
+      assert %{described: 31} = RemoteWriteColumns.memory_stats(memory)
       assert {:ok, %{label_rows: []}} = decode(memory, one("stopped"))
     end
 
