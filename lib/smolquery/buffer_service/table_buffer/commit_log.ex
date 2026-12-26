@@ -27,14 +27,19 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
 
   A record that could not be written or synced is cut off again, because its
   callers are told so and may send the batch once more. Nothing is appended to
-  such a file afterwards.
+  such a file afterwards. If the disk refuses the cut too, that is logged as an
+  error, and a crash before the segment is written can bring the record back.
 
-  So what `leftover/2` cannot read is one of two things. At the end of the file
-  it is a record that a crash cut short, or the zeros that a file system can
-  leave there after a power cut. It was never synced, so no caller was answered
-  for it, and it is passed over. A record in front of others was synced before
-  they were written, so the disk has damaged it. That is logged as an error, the
-  records behind it are read, and the file is kept with `.damaged` in its name.
+  Zeros at the end of a file are what a file system can leave there after a power
+  cut, and `leftover/2` passes over them. Anything else that it cannot read is
+  logged as an error, and the file is kept with `.damaged` in its name. A record
+  that a crash cut short looks like that, and so does one that the disk has
+  damaged. Nobody was answered for the first, and the rows of the second are
+  lost, but the file does not tell which it is. The records behind a damaged one
+  are read as long as its length is right.
+
+  A log directory that cannot be listed is not one without logs. Everything here
+  that needs the list exits then, so a read fails and a buffer does not start.
 
   The term is decoded with `:safe`, which refuses an atom the node does not know
   yet. The atoms of a schema come from `Smolquery.Schema` and
@@ -198,19 +203,13 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   @spec parse(binary(), [logged()], boolean()) :: {[logged()], boolean()}
   defp parse(<<size::32, checksum::32, body::binary-size(size), rest::binary>>, records, damaged?)
        when size > 0 do
-    cond do
-      :erlang.crc32(body) == checksum ->
-        parse(rest, [body |> :zstd.decompress() |> decode() | records], damaged?)
-
-      rest == "" ->
-        {Enum.reverse(records), damaged?}
-
-      true ->
-        parse(rest, records, true)
-    end
+    if :erlang.crc32(body) == checksum,
+      do: parse(rest, [body |> :zstd.decompress() |> decode() | records], damaged?),
+      else: parse(rest, records, true)
   end
 
-  defp parse(_torn_or_empty, records, damaged?), do: {Enum.reverse(records), damaged?}
+  defp parse(rest, records, damaged?),
+    do: {Enum.reverse(records), damaged? or rest != :binary.copy(<<0>>, byte_size(rest))}
 
   @spec keep_damaged(Path.t()) :: :ok
   defp keep_damaged(path) do
@@ -218,8 +217,9 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
     linked = File.ln(path, kept)
 
     Logger.error(
-      "a record in the commit log #{path} is damaged and its rows are lost. " <>
-        "The other records are read. The file is kept as #{kept}: #{inspect(linked)}"
+      "a part of the commit log #{path} cannot be read. It is a commit that a crash cut " <>
+        "short, which no client was told is stored, or the disk has damaged it and its rows " <>
+        "are lost. The other records are read. The file is kept as #{kept}: #{inspect(linked)}"
     )
   end
 
@@ -232,14 +232,26 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
 
   @spec ids(Runtime.t(), Store.table_ref()) :: [String.t()]
   defp ids(runtime, table_ref) do
-    with {:ok, manifest_log} <- HotManifest.log_path(runtime.manifest, table_ref),
-         {:ok, names} <- File.ls(Path.dirname(manifest_log)) do
-      names
-      |> Enum.filter(&(Path.extname(&1) == @extension))
-      |> Enum.map(&Path.rootname/1)
-      |> Enum.sort()
-    else
-      _no_directory -> []
+    case HotManifest.log_path(runtime.manifest, table_ref) do
+      {:ok, manifest_log} ->
+        manifest_log
+        |> Path.dirname()
+        |> list()
+        |> Enum.filter(&(Path.extname(&1) == @extension))
+        |> Enum.map(&Path.rootname/1)
+        |> Enum.sort()
+
+      {:error, _not_a_table} ->
+        []
+    end
+  end
+
+  @spec list(Path.t()) :: [String.t()]
+  defp list(directory) do
+    case File.ls(directory) do
+      {:ok, names} -> names
+      {:error, :enoent} -> []
+      {:error, reason} -> exit({:commit_logs_not_listed, directory, reason})
     end
   end
 

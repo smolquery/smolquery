@@ -965,9 +965,11 @@ defmodule Smolquery.BufferService.TableBuffer do
     end
   end
 
-  # The re-ship can stall this process for a transport timeout, but only
-  # while a replica is unreachable — a state in which every flush of this
-  # table is already failing on the same target.
+  # The re-ship can stall this process and the committer for a transport
+  # timeout, but only while a replica is unreachable — a state in which every
+  # flush of this table is already failing on the same target. It is shipped by
+  # the committer because a commit that is tried again has the id of its failed
+  # attempt: a drop that arrives after it would take the good copy.
   defp settle_owed_drops(state, false), do: state
 
   defp settle_owed_drops(state, true) do
@@ -983,21 +985,32 @@ defmodule Smolquery.BufferService.TableBuffer do
   end
 
   defp reship_owed_drops(state, ids) do
-    with :ok <- append_replicas(state, :drop, %{ids: ids}),
-         :ok <-
-           Committer.with_log(state.committer, fn log ->
-             HotManifest.settle_drop(state.runtime.manifest, state.table_ref, ids, log)
-           end) do
-      Logger.info(fn ->
-        "settled #{length(ids)} owed replica drop(s) on #{inspect(state.table_ref)}"
+    settled =
+      Committer.with_log(state.committer, fn log ->
+        ids = still_owed(state, ids)
+
+        with :ok <- append_replicas(state, :drop, %{ids: ids}),
+             do: HotManifest.settle_drop(state.runtime.manifest, state.table_ref, ids, log)
       end)
-    else
+
+    case settled do
+      :ok ->
+        Logger.info(fn ->
+          "settled #{length(ids)} owed replica drop(s) on #{inspect(state.table_ref)}"
+        end)
+
       {:error, reason} ->
         Logger.warning(
           "re-shipping #{length(ids)} owed replica drop(s) on #{inspect(state.table_ref)} " <>
             "failed: #{inspect(reason)} — retrying every seal_retry_ms"
         )
     end
+  end
+
+  @spec still_owed(%__MODULE__{}, [String.t()]) :: [String.t()]
+  defp still_owed(state, ids) do
+    owed = HotManifest.owed_drops(state.runtime.manifest, state.table_ref)
+    Enum.filter(ids, &(&1 in owed))
   end
 
   defp signal_reconcilable(state, false), do: state
@@ -1633,7 +1646,7 @@ defmodule Smolquery.BufferService.TableBuffer do
   end
 
   defp settle_in_flight_duplicate(state, schema, rows, batch_id, bytes, from) do
-    state = await_answers(state)
+    state = state |> await_answers() |> handoff_to_log()
 
     case committed_ack(state, batch_id) do
       {:ok, ack} -> {:reply, {:duplicate, ack}, state}

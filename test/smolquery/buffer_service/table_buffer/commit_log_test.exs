@@ -83,6 +83,32 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
     def redundancy(_commits), do: 1
   end
 
+  defmodule SlowDrop do
+    @moduledoc "A follower that fails the first commit and gets a drop when the test lets it."
+    @behaviour Smolquery.BufferService.Replicator
+
+    @impl Replicator
+    def new(config), do: config
+
+    @impl Replicator
+    def commit(%{copies: copies, commits: commits}, %{entry: %{id: id}}) do
+      if :atomics.add_get(commits, 1, 1) == 1,
+        do: {:error, :replica_away},
+        else: :ets.insert(copies, {id}) && :ok
+    end
+
+    @impl Replicator
+    def append(%{copies: copies, test: test}, %{op: :drop, args: %{ids: [id]}}) do
+      send(test, {:drop_on_its_way, self(), id})
+      receive do: (:arrive -> :ets.delete(copies, id) && :ok)
+    end
+
+    def append(_config, _mutation), do: :ok
+
+    @impl Replicator
+    def redundancy(_config), do: 1
+  end
+
   defmodule FailingDisk do
     @moduledoc "A raw file that takes what is written and cannot sync it, once."
 
@@ -210,41 +236,62 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       {log, path}
     end
 
-    test "passes over what was never synced behind the last record", context do
-      whole = [record(1..3), record(4..5), record(6..6)]
+    defp said_of_leftover(context, damage) do
+      {log, path} = damaged_log(context, damage)
 
-      for {damage, expected} <- [
-            {fn file, _second, _third -> binary_part(file, 0, byte_size(file) - 1) end,
-             Enum.take(whole, 2)},
-            {fn file, _second, _third -> file <> <<0, 0, 0, 1, 9, 9, 9, 9, 7>> end, whole},
-            {fn file, _second, _third -> file <> <<0::size(4096)-unit(8)>> end, whole}
-          ] do
-        {log, path} = damaged_log(context, damage)
+      {leftover, said} =
+        with_log(fn -> CommitLog.leftover(context.runtime, @table) end)
 
-        assert CommitLog.leftover(context.runtime, @table) == [{log.id, expected}]
-        refute File.exists?(path <> ".damaged")
-        :ok = CommitLog.delete(context.runtime, @table, log.id)
-      end
+      kept? = File.exists?(path <> ".damaged")
+      :ok = CommitLog.delete(context.runtime, @table, log.id)
+      _deleted = File.rm(path <> ".damaged")
+      assert [{id, records}] = leftover
+      assert id == log.id
+      assert kept? == (said =~ path)
+
+      {records, kept?}
     end
 
-    test "reads around a damaged record, says so and keeps the file", context do
-      {log, path} =
-        damaged_log(context, fn file, second, third ->
-          <<before::binary-size(^second), _record::binary-size(^third - ^second), rest::binary>> =
-            file
+    test "passes over zeros behind the last record", context do
+      assert said_of_leftover(context, fn file, _second, _third ->
+               file <> <<0::size(4096)-unit(8)>>
+             end) == {[record(1..3), record(4..5), record(6..6)], false}
+    end
 
-          length = third - second - 8
-          before <> <<length::32, 0::32, 0::size(length)-unit(8)>> <> rest
-        end)
+    test "says so and keeps the file when it cannot read a part of it", context do
+      [first, second, third] = [record(1..3), record(4..5), record(6..6)]
 
-      said =
-        capture_log(fn ->
-          assert CommitLog.leftover(context.runtime, @table) ==
-                   [{log.id, [record(1..3), record(6..6)]}]
-        end)
+      for {damage, readable} <- [
+            {fn file, _second, _third -> binary_part(file, 0, byte_size(file) - 1) end,
+             [first, second]},
+            {fn file, _second, _third -> file <> <<0, 0, 0, 1, 9, 9, 9, 9, 7>> end,
+             [first, second, third]},
+            {fn file, _second, third_at ->
+               zeros(file, third_at + 8, byte_size(file) - third_at - 8)
+             end, [first, second]},
+            {fn file, second_at, third_at ->
+               zeros(file, second_at + 4, third_at - second_at - 4)
+             end, [first, third]},
+            {fn file, second_at, _third -> zeros(file, second_at, 8) end, [first]},
+            {fn file, second_at, _third -> zeros(file, second_at + 3, 1) end, [first]}
+          ],
+          do: assert(said_of_leftover(context, damage) == {readable, true})
+    end
 
-      assert said =~ path
-      assert File.exists?(path <> ".damaged")
+    defp zeros(file, at, length) do
+      <<before::binary-size(^at), _damaged::binary-size(^length), rest::binary>> = file
+      <<before::binary, 0::size(length)-unit(8), rest::binary>>
+    end
+
+    test "is not taken for missing when its directory cannot be listed", context do
+      table = {"metrics", "unlisted"}
+      {:ok, manifest_log} = HotManifest.log_path(context.runtime.manifest, table)
+      File.write!(Path.dirname(manifest_log), "a file, so it cannot be listed")
+
+      assert {:commit_logs_not_listed, _directory, :enotdir} =
+               catch_exit(CommitLog.leftover(context.runtime, table))
+
+      assert Endpoint.settle(context.runtime, table) == {:error, :buffer_unavailable}
     end
 
     test "cuts off a record that could not be synced", context do
@@ -555,8 +602,7 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       on_exit(fn -> :telemetry.detach(handler) end)
     end
 
-    defp commit_while_three_arrive(service) do
-      buffer = buffer(service)
+    defp hold_committer(service) do
       test = self()
 
       holder =
@@ -568,6 +614,12 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
         end)
 
       assert_receive {:held, held}
+      {holder, held}
+    end
+
+    defp commit_while_three_arrive(service) do
+      buffer = buffer(service)
+      {holder, held} = hold_committer(service)
       first = write_later(service, 2)
       assert_receive {:flush_trigger, ^buffer, :returned, 1}
 
@@ -580,8 +632,8 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       later
     end
 
-    defp write_later(service, id),
-      do: Task.async(fn -> Client.write_batch(service.name, @table, batch(id..id)) end)
+    defp write_later(service, id, opts \\ []),
+      do: Task.async(fn -> Client.write_batch(service.name, @table, batch(id..id, opts)) end)
 
     test "a quiet table commits at once", context do
       service = start_service(context, commit_siblings: 5, flush_idle_interval_ms: 5_000)
@@ -616,6 +668,31 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
       Process.sleep(150)
       assert {:ok, _ack} = Client.write_batch(service.name, @table, batch(6..6))
       assert_receive {:flush_trigger, ^buffer, :ready, 1}
+    end
+
+    test "commits what waits also when a batch in flight is sent again", context do
+      service = start_service(context)
+      {:ok, _ack} = Client.write_batch(service.name, @table, batch(1..1))
+      buffer = buffer(service)
+      {holder, held} = hold_committer(service)
+
+      first = write_later(service, 2, batch_id: "first")
+      assert Eventually.until(fn -> :sys.get_state(buffer).in_flight == 1 end)
+      second = write_later(service, 3, batch_id: "second")
+      assert Eventually.until(fn -> :sys.get_state(buffer).row_count == 1 end)
+      again = write_later(service, 2, batch_id: "first")
+
+      assert Eventually.until(fn ->
+               {:current_stacktrace, calls} = Process.info(buffer, :current_stacktrace)
+               Enum.any?(calls, &match?({TableBuffer, :await_answers, _arity, _at}, &1))
+             end)
+
+      send(held, :release)
+      assert Task.await(holder) == :ok
+      answers = Task.await_many([first, second, again])
+      assert Enum.all?(answers, &match?({:ok, %{row_count: 1}}, &1))
+      assert {:ok, entries} = Client.hot_manifest(service.name, @table)
+      assert rows(entries) == 3
     end
   end
 
@@ -732,6 +809,29 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLogTest do
                  300
                )
 
+        assert HotManifest.owed_drops(again.runtime.manifest, @table) == []
+      end)
+    end
+
+    test "keep that copy also when the drop of the first is on its way", context do
+      service = start_service(context)
+      {:ok, _ack} = Client.write_batch(service.name, @table, batch(1..4))
+      :ok = stop_supervised(service.name)
+      copies = :ets.new(:copies, [:public])
+      follower = %{copies: copies, commits: :atomics.new(1, []), test: self()}
+
+      capture_log(fn ->
+        again =
+          start_service(context,
+            replicator: {SlowDrop, follower},
+            maintenance_interval_ms: 5,
+            seal_retry_ms: 1
+          )
+
+        assert_receive {:drop_on_its_way, shipper, id}, 5_000
+        refute Eventually.until(fn -> :ets.member(copies, id) end, 150)
+        send(shipper, :arrive)
+        assert Eventually.until(fn -> :ets.member(copies, id) end, 300)
         assert HotManifest.owed_drops(again.runtime.manifest, @table) == []
       end)
     end

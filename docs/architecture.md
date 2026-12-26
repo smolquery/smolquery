@@ -371,12 +371,15 @@ What that ack means:
   tells a restart which logs are done and which it must write. A shutdown leaves
   the rows in the log, so a node that is to go back to a version without it has
   to be drained first.
-- **A commit that fails leaves nothing in the commit log.** Its callers are told
-  so and may send the batch again, so its record is cut off. The directory is
-  synced once for each log, before the first record, so the file has a name
-  after a power cut. A restart passes over a record that a crash cut short. A
-  record that is damaged in the middle of a log is reported as an error, the
-  others are read, and the file is kept with `.damaged` in its name.
+- **A commit that fails leaves nothing in the commit log.** Its callers are
+  told so and may send the batch again, so its record is cut off. A disk that
+  refuses the cut too is reported as an error: after a crash those rows can be
+  there although the commit failed, and twice if the batch was sent again. The
+  directory is synced once for each log, before the first record, so the file
+  has a name after a power cut. What a restart cannot read in a log is reported
+  as an error and the file is kept with `.damaged` in its name: a record that a
+  crash cut short, or one that the disk has damaged. The records behind it are
+  read as long as its length is right.
 - **Rows that no segment can take do not pile up.** While the disk refuses
   segments, acks go on until the rows in memory reach two flushes more than
   there are encoders (`SMOLQUERY_ENCODE_CONCURRENCY`). Then writers wait.
