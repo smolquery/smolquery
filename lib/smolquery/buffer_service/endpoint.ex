@@ -556,10 +556,11 @@ defmodule Smolquery.BufferService.Endpoint do
     :telemetry.execute([:smolquery, :buffer, :dedup], %{rows: count}, %{})
   end
 
+  @spec load(Runtime.t(), Store.table_ref()) :: Load.t() | nil
   defp load(runtime, table_ref) do
     case Registry.lookup(Runtime.registry(runtime.name), table_ref) do
-      [{_pid, load}] when is_reference(load) -> load
-      _absent_or_unpublished -> nil
+      [{_pid, load_or_unpublished}] -> load_or_unpublished
+      [] -> nil
     end
   end
 

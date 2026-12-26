@@ -75,12 +75,14 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   @typedoc "An open log. `size` is where its last good record ends."
   @type t :: %__MODULE__{id: String.t(), file: :file.fd(), size: non_neg_integer()}
 
+  @typedoc "What a record holds of a commit. `append/2` leaves out what else the commit has."
   @type logged :: %{
-          schema: Schema.t(),
-          chunks: [{:columns, ColumnarWriter.columns()}],
-          batch_ids: [String.t()],
-          row_count: non_neg_integer(),
-          byte_size: non_neg_integer()
+          :schema => Schema.t(),
+          :chunks => [{:columns, ColumnarWriter.columns()}],
+          :batch_ids => [String.t()],
+          :row_count => non_neg_integer(),
+          :byte_size => non_neg_integer(),
+          optional(atom()) => term()
         }
 
   @doc """
