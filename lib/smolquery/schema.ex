@@ -867,7 +867,7 @@ defmodule Smolquery.Schema do
   A materialized column's expression cast to its type under `TRY`: `NULL`
   where it gives nothing. What `computed_expression/2` wraps, and what a
   check for the rows an insert must refuse counts
-  (`Smolquery.Segments.Writer.ndjson_problem/4`).
+  (`Smolquery.Segments.Writer.ndjson_problem/3`).
   """
   @spec tried_expression(Field.t()) :: String.t()
   def tried_expression(%Field{materialized: %{} = definition} = field) do

@@ -312,17 +312,88 @@ defmodule Smolquery.Segments.WriterNdjsonTest do
       assert Writer.ndjson_problem(@engine, fine, schema()) == :ok
     end
 
-    test "required: true refuses a NULL in a column that must not be null", %{tmp_dir: dir} do
+    test "names the column that must not be null and has no value", %{tmp_dir: dir} do
       schema = Schema.new!([{"id", :int64, nullable: false}, {"tenant", :string}])
-      path = spool(dir, "missing.ndjson", [%{"id" => 1}, %{"tenant" => "a"}, %{"id" => nil}])
 
-      assert Writer.ndjson_problem(@engine, path, schema) == :ok
+      for {name, row} <- [{"missing", %{"tenant" => "a"}}, {"null", %{"id" => nil}}] do
+        path = spool(dir, "#{name}.ndjson", [%{"id" => 1}, row])
 
-      assert {:refused, message} = Writer.ndjson_problem(@engine, path, schema, required: true)
-      assert message =~ "2 row(s) hold NULL"
+        assert Writer.ndjson_problem(@engine, path, schema) ==
+                 {:refused, "column id must not be null"}
+      end
 
       whole = spool(dir, "whole.ndjson", [%{"id" => 1}, %{"id" => 2, "tenant" => nil}])
-      assert Writer.ndjson_problem(@engine, whole, schema, required: true) == :ok
+      assert Writer.ndjson_problem(@engine, whole, schema) == :ok
+    end
+  end
+
+  describe "a column that must not be null" do
+    @valued [
+      {:int64, 1},
+      {:float64, 1.5},
+      {:string, "x"},
+      {:bool, false},
+      {:timestamp, "2026-01-01T00:00:00"},
+      {:timestamp_ns, "2026-01-01T00:00:00"},
+      {:date, "2026-01-01"},
+      {{:numeric, 38, 2}, "1.50"},
+      {{:map, :string, :string}, %{"a" => nil}},
+      {{:array, :int64}, [nil, 1]},
+      {:variant, %{"a" => nil}}
+    ]
+
+    for {type, value} <- @valued do
+      test "of type #{inspect(type)} fails the write when a row has no value for it, and no file stays",
+           %{tmp_dir: dir} do
+        schema =
+          Schema.new!([
+            {"id", :int64},
+            {"required", unquote(Macro.escape(type)), nullable: false}
+          ])
+
+        full = %{"id" => 1, "required" => unquote(Macro.escape(value))}
+        good = spool(dir, "good.ndjson", [full, full])
+
+        assert {:ok, %{row_count: 2, stats: %{"required" => %{null_count: 0}}}} =
+                 Writer.write({:ndjson, [good]}, schema,
+                   store: store(Path.join(dir, "good")),
+                   engine: @engine
+                 )
+
+        for {name, lacking} <- [
+              {"missing", %{"id" => 2}},
+              {"null", %{"id" => 2, "required" => nil}}
+            ] do
+          bad = spool(dir, "#{name}.ndjson", [full, lacking])
+
+          assert {:error, {:put_failed, _key, {:ndjson_copy_failed, message}}} =
+                   Writer.write({:ndjson, [good, bad]}, schema,
+                     store: store(Path.join(dir, name)),
+                     engine: @engine
+                   )
+
+          assert message == "column required must not be null"
+
+          assert dir |> Path.join("#{name}/**") |> Path.wildcard() |> Enum.reject(&File.dir?/1) ==
+                   []
+        end
+      end
+    end
+
+    test "every one without a value is named", %{tmp_dir: dir} do
+      schema =
+        Schema.new!([
+          {"id", :int64, nullable: false},
+          {"note", :string},
+          {"day", :date, nullable: false}
+        ])
+
+      path = spool(dir, "two.ndjson", [%{"id" => 1}, %{"day" => "2026-01-01"}])
+
+      assert {:error, {:put_failed, _key, {:ndjson_copy_failed, message}}} =
+               Writer.write({:ndjson, [path]}, schema, store: store(dir), engine: @engine)
+
+      assert message == "column id must not be null, column day must not be null"
     end
   end
 

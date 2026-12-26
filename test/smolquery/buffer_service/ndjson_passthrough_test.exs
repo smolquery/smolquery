@@ -255,12 +255,76 @@ defmodule Smolquery.BufferService.NdjsonPassthroughTest do
       assert {:ok, _ack, [%{index: 0}]} = poisoned
     end
 
+    test "a row without a value for a required column is refused like a wrong type", %{
+      name: name,
+      runtime: runtime
+    } do
+      body = """
+      {"id": 1, "tenant": "a"}
+      {"tenant": "b"}
+      {"id": null, "tenant": "c"}
+      {"id": "nope", "tenant": "d"}
+      {"id": 5}
+      """
+
+      assert {:ok, ack, errors} =
+               Client.write_batch(name, @table, %{raw_batch(body) | row_count: 5})
+
+      assert [
+               %{index: 1, errors: [%{message: "column id must not be null"}]},
+               %{index: 2, errors: [%{message: "column id must not be null"}]},
+               %{index: 3, errors: [%{message: "column id (INT64) cannot accept" <> _value}]}
+             ] = errors
+
+      assert [entry] = HotManifest.entries(runtime.manifest, @table)
+      assert entry.id == ack.segment_id
+      assert entry.row_count == 2
+      assert entry.stats["id"].null_count == 0
+      assert entry.stats["tenant"].null_count == 1
+    end
+
     test "answers a wholly invalid body without acking anything", %{name: name} do
       assert {:invalid, errors} =
                Client.write_batch(name, @table, raw_batch(~s({"id": "nope"}\n)))
 
       assert [%{index: 0}] = errors
     end
+  end
+
+  test "a row without a required column does not fail the body that shares its commit",
+       context do
+    name = :"buffer_required_#{:erlang.unique_integer([:positive])}"
+
+    start_supervised!(
+      {BufferService.Supervisor,
+       name: name,
+       dir: Path.join(context.tmp_dir, "required"),
+       flush_interval_ms: 60_000,
+       flush_max_rows: 5,
+       write_pool_size: 1},
+      id: name
+    )
+
+    on_exit(fn -> Runtime.delete(name) end)
+
+    lacking = raw_batch(~s({"id":1,"tenant":"a"}\n{"tenant":"b"}\n))
+
+    tasks = [
+      Task.async(fn -> Client.write_batch(name, @table, %{lacking | row_count: 2}) end),
+      Task.async(fn -> Client.write_batch(name, @table, ndjson_batch(3..5)) end)
+    ]
+
+    assert [
+             {:ok, ack, [%{index: 1, errors: [%{message: "column id must not be null"}]}]},
+             {:ok, neighbor_ack}
+           ] = Task.await_many(tasks, 15_000)
+
+    assert ack.segment_id == neighbor_ack.segment_id
+
+    {:ok, runtime} = Runtime.fetch(name)
+    assert [entry] = HotManifest.entries(runtime.manifest, @table)
+    assert entry.row_count == 4
+    assert entry.stats["id"].null_count == 0
   end
 
   test "a whole-request batch the flush refuses writes none of its rows and spends no batch id, and its neighbor lands (T-474)",

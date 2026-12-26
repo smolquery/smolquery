@@ -97,6 +97,18 @@ defmodule Smolquery.Segments.Writer do
   dropped (`Smolquery.StorageService.Merge`). A footer DuckDB parses is the
   check that the file is one it can open; the data pages are not read back.
 
+  ## A `NULL` in a column that must not hold one
+
+  DuckDB does not know which columns of a body are required, so the `COPY`
+  writes a `NULL` into any of them. The catalog refuses such a file when it is
+  registered, so a claim that holds it can never be sealed. For a map or an
+  array it does not even refuse. So `write/3` looks at the null counts it
+  already has from the write: a `NULL` in a regular `nullable: false` column
+  fails the write as `:ndjson_copy_failed`, before the store moves the file. A
+  value DuckDB cannot read fails it the same way, and the buffer finds the rows
+  of both with `ndjson_problem/3`. The check is one comparison for each required
+  column and reads no row again.
+
   ## Nanosecond bounds
 
   A `TIMESTAMP_NS` column's bounds keep every digit in the `COPY`'s text
@@ -221,16 +233,17 @@ defmodule Smolquery.Segments.Writer do
   this without the message; the salvage uses the message to tell a caller why
   a row was refused, and stops on an engine failure rather than blame the rows.
 
-  A row for which a `nullable: false` materialized column's expression gives
-  nothing is refused too (T-516), whatever `opts` say: the buffer's `COPY`
-  raises on it (`Smolquery.Schema.computed_expression/2`, `:inserted`), and
-  the salvage can only hand a row back to its caller if this check names the
-  body, and then the row, that caused it. The expression reads the body as
-  the write does, a variant as `VARIANT` (`Smolquery.Schema.queried/2`).
+  A row without a value for a `nullable: false` column is refused too, because
+  `write/3` refuses the file it would be in: the salvage can only hand a row
+  back to its caller if this check names the body, and then the row, that
+  caused it. For a materialized column it is the expression that gives nothing
+  (T-516, `Smolquery.Schema.computed_expression/2`, `:inserted`). The
+  expression reads the body as the write does, a variant as `VARIANT`
+  (`Smolquery.Schema.queried/2`).
   """
-  @spec ndjson_problem(atom(), Path.t(), Schema.t(), keyword()) ::
+  @spec ndjson_problem(atom(), Path.t(), Schema.t()) ::
           :ok | {:refused, String.t()} | {:error, {:engine_failed, String.t()}}
-  def ndjson_problem(engine, path, %Schema{} = schema, opts \\ []) do
+  def ndjson_problem(engine, path, %Schema{} = schema) do
     # `count(*)` is not enough: it needs no column values, so DuckDB is free to
     # skip the casts and answer a row count for a body it could not actually
     # read. Counting every column forces each one to be evaluated, which is the
@@ -247,16 +260,12 @@ defmodule Smolquery.Segments.Writer do
     """
 
     sql =
-      "SELECT #{missing_required(schema, opts)}, #{uncomputed(schema)}, #{counts} " <>
+      "SELECT #{absent_required(schema)}, #{counts} " <>
         "FROM #{Schema.queried(schema, String.trim_trailing(body))}"
 
     case Engine.query(engine, sql, [path]) do
-      {:ok, %{rows: [[missing | _counts] | _rest]}} when is_integer(missing) and missing > 0 ->
-        {:refused, "#{missing} row(s) hold NULL in a column that must not be null"}
-
-      {:ok, %{rows: [[_missing, uncomputed | _counts] | _rest]}}
-      when is_binary(uncomputed) ->
-        {:refused, uncomputed}
+      {:ok, %{rows: [[absent | _counts] | _rest]}} when is_binary(absent) ->
+        {:refused, absent}
 
       {:ok, _result} ->
         :ok
@@ -266,36 +275,36 @@ defmodule Smolquery.Segments.Writer do
     end
   end
 
-  # A `COPY` does not refuse a NULL in a column the schema says must not hold
-  # one, so a body can be readable and still break the schema. `required: true`
-  # counts those rows too, for a caller that promised all or nothing (T-474).
-  defp uncomputed(schema) do
-    case Schema.required_materialized(schema) do
+  @spec absent_required(Schema.t()) :: String.t()
+  defp absent_required(schema) do
+    supplied =
+      for field <- required_regular(schema),
+          do: {Identifier.quote_name!(field.name), null_message(field)}
+
+    computed =
+      for field <- Schema.required_materialized(schema),
+          do: {Schema.tried_expression(field), Schema.no_value_message(field)}
+
+    case supplied ++ computed do
       [] ->
         "NULL"
 
-      fields ->
+      required ->
         whens =
-          Enum.map_join(fields, " ", fn %Field{} = field ->
-            "WHEN #{Schema.tried_expression(field)} IS NULL " <>
-              "THEN #{Identifier.sql_string(Schema.no_value_message(field))}"
+          Enum.map_join(required, " ", fn {value, message} ->
+            "WHEN #{value} IS NULL THEN #{Identifier.sql_string(message)}"
           end)
 
         "min(CASE #{whens} END)"
     end
   end
 
-  defp missing_required(schema, opts) do
-    required =
-      for %Field{nullable: false} = field <- Schema.regular_fields(schema),
-          Keyword.get(opts, :required, false),
-          do: "#{Identifier.quote_name!(field.name)} IS NULL"
+  @spec required_regular(Schema.t()) :: [Field.t()]
+  defp required_regular(schema),
+    do: schema |> Schema.regular_fields() |> Enum.reject(& &1.nullable)
 
-    case required do
-      [] -> "0"
-      checks -> "count(*) FILTER (WHERE #{Enum.join(checks, " OR ")})"
-    end
-  end
+  @spec null_message(Field.t()) :: String.t()
+  defp null_message(%Field{name: name}), do: "column #{name} must not be null"
 
   defp some_paths([]), do: {:error, :no_rows}
   defp some_paths(_paths), do: :ok
@@ -314,8 +323,18 @@ defmodule Smolquery.Segments.Writer do
   defp encode_ndjson(engine, paths, staged, schema, compression) do
     with {:ok, written} <- copy_ndjson(engine, paths, staged, schema, compression),
          :ok <- footer_agrees(engine, staged, written.rows),
-         {:ok, facts} <- written_stats(engine, staged, schema, written) do
+         {:ok, facts} <- written_stats(engine, staged, schema, written),
+         :ok <- required_hold_values(schema, facts.stats) do
       {:ok, Map.put(facts, :row_count, written.rows)}
+    end
+  end
+
+  @spec required_hold_values(Schema.t(), %{String.t() => Segment.column_stats()}) ::
+          :ok | {:error, {:ndjson_copy_failed, String.t()}}
+  defp required_hold_values(schema, stats) do
+    case Enum.filter(required_regular(schema), &(stats[&1.name].null_count > 0)) do
+      [] -> :ok
+      fields -> {:error, {:ndjson_copy_failed, Enum.map_join(fields, ", ", &null_message/1)}}
     end
   end
 
