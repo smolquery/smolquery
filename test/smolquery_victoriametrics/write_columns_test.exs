@@ -297,6 +297,21 @@ defmodule SmolqueryVictoriaMetrics.WriteColumnsTest do
     end
   end
 
+  test "a column added to the points table does not stop the writes", context do
+    stack = VictoriaMetricsStack.start(context, layout: :points, verify_columns: true)
+    :ok = VictoriaMetricsStack.write(stack, [up("a", [@t0_ms])])
+
+    [note] = Schema.new!([{"note", :string}]).fields
+    :ok = Catalog.alter_table(stack.catalog, @points, {:add_column, note})
+    :ok = IngestService.Client.invalidate(stack.runtime.ingest_name, @points)
+
+    :ok = VictoriaMetricsStack.write(stack, [up("b", [@t0_ms])])
+    assert jobs_at(stack, @t0_ms) == ["a", "b"]
+
+    assert rows(stack, "SELECT count(*) AS n, count(note) AS notes FROM metrics.samples_points") ==
+             [%{"n" => 2, "notes" => 0}]
+  end
+
   describe "a table that is gone" do
     setup context do
       %{
