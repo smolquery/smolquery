@@ -78,6 +78,22 @@ defmodule SmolqueryVictoriaMetrics.RuntimeTest do
              99
   end
 
+  test "takes the limits of a table's buffer from the buffer service" do
+    buffer = Application.get_env(:smolquery, Smolquery.BufferService, [])
+
+    on_exit(fn -> Application.put_env(:smolquery, Smolquery.BufferService, buffer) end)
+
+    assert %{max_buffered_rows: 500_000, max_buffered_bytes: 64_000_000} =
+             Runtime.new(password: "p")
+
+    Application.put_env(:smolquery, Smolquery.BufferService,
+      max_buffered_rows: 7,
+      max_buffered_bytes: 8
+    )
+
+    assert %{max_buffered_rows: 7, max_buffered_bytes: 8} = Runtime.new(password: "p")
+  end
+
   test "refuses to boot without a password or an API key" do
     Application.put_env(:smolquery, SmolqueryApi, [])
 

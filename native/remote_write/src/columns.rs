@@ -1,6 +1,7 @@
 //! One walk over a `WriteRequest`, from protobuf bytes to packed columns.
 
 use crate::described_series::{self, Described, DescribedSeries};
+use crate::label_rows::LabelRow;
 use crate::labels::{self, LABEL_KEY, Series};
 use crate::protobuf::{Fault, Reader, Value};
 use crate::refusal::Refused;
@@ -135,12 +136,6 @@ pub struct Undecoded<'a> {
     samples: Vec<UndecodedSamples>,
 }
 
-/// A row of the label table that a body needs: the series and the `until`.
-pub struct LabelRow<'a> {
-    pub until_ms: i64,
-    pub series: &'a Series<'a>,
-}
-
 impl<'a> Undecoded<'a> {
     fn add(&mut self, hash: u64, run: Cow<'a, [u8]>, samples: Range<usize>) {
         let run = self.slot(hash, run);
@@ -170,11 +165,11 @@ impl<'a> Undecoded<'a> {
     /// Decodes the labels of every run, in the order of `runs`, and writes each
     /// id to its samples.
     pub fn resolve(&self, mut columns: Columns) -> Result<(Columns, Vec<Series<'_>>), Refused> {
-        let mut frames = Vec::with_capacity(512);
+        let mut decoder = labels::Decoder::default();
         let resolved = self
             .runs
             .iter()
-            .map(|undecoded| labels::decode(&undecoded.run, &mut frames))
+            .map(|undecoded| decoder.decode(&undecoded.run))
             .collect::<Result<Vec<_>, _>>()?;
 
         for undecoded in &self.samples {

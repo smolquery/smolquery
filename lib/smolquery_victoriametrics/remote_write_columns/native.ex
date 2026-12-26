@@ -29,19 +29,24 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   Decodes one body on a dirty CPU scheduler. A repeated label comes with the name
   of its series and the first labels of it, for `RemoteWriteColumns` to word.
   """
-  @spec decode(reference(), binary(), :snappy | :identity, non_neg_integer()) ::
+  @spec decode(reference(), binary(), :snappy | :identity, %{
+          max_bytes: non_neg_integer(),
+          max_samples: non_neg_integer(),
+          max_label_bytes: non_neg_integer()
+        }) ::
           {:ok, SmolqueryVictoriaMetrics.RemoteWriteColumns.t()}
           | {:error,
              SmolqueryVictoriaMetrics.RemoteWriteColumns.error()
              | {:duplicate_label, String.t(), [{String.t(), String.t()}], String.t()}}
-  def decode(_memory, _body, _encoding, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
+  def decode(_memory, _body, _encoding, _limits), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  Puts label rows, each a series and its `until` in milliseconds, into the
-  described set, unless it was emptied or a check of it began since `epoch`.
+  Puts label rows into the described set, unless it was emptied or a check of it
+  began since `epoch`. They come as two columns of native 64-bit integers, the
+  series and the `until` in milliseconds.
   """
-  @spec describe(reference(), non_neg_integer(), [{integer(), integer()}]) :: :ok
-  def describe(_memory, _epoch, _rows), do: :erlang.nif_error(:nif_not_loaded)
+  @spec describe(reference(), non_neg_integer(), binary(), binary()) :: :ok
+  def describe(_memory, _epoch, _series, _until_ms), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Empties the described set.

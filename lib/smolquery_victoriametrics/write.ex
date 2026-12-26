@@ -55,8 +55,8 @@ defmodule SmolqueryVictoriaMetrics.Write do
       declares it inflates, past `max_decoded_bytes`, as VictoriaMetrics
       answers its `-maxInsertRequestSize`; a series has no `__name__`, or
       repeats a label name; a timestamp is past what a `TIMESTAMP` holds; or
-      the columnar path finds more samples than a body of that size can
-      hold (`SmolqueryVictoriaMetrics.RemoteWriteColumns`);
+      the columnar path finds more samples or more bytes of label rows than
+      one write takes (`SmolqueryVictoriaMetrics.RemoteWriteColumns`);
     * 413 — the body as sent is past `max_ndjson_bytes`. vmagent's
       compressed blocks are far below it, and every other client drops the
       block;
@@ -477,12 +477,17 @@ defmodule SmolqueryVictoriaMetrics.Write do
        "the block inflates past #{max} bytes, the edge's max_decoded_bytes " <>
          "(SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES); it is dropped, send smaller blocks", nil}
 
-  defp describe({:too_many_samples, max}, runtime),
+  defp describe({:too_many_samples, max}, _runtime),
     do:
       {400, "bad_data",
-       "the block holds more than #{max} samples, one for each 8 of the " <>
-         "#{runtime.max_decoded_bytes} bytes it may inflate to; it is dropped, send smaller blocks",
-       nil}
+       "the block holds more than #{max} samples, the most one write takes; it is dropped, " <>
+         "send smaller blocks", nil}
+
+  defp describe({:too_many_label_bytes, max}, _runtime),
+    do:
+      {400, "bad_data",
+       "the labels of the block take more than #{max} bytes, once for each series and each day " <>
+         "it has samples of; it is dropped, send smaller blocks", nil}
 
   defp describe({:decoder_failed, _message}, _runtime),
     do: {500, "internal", "the block was not written: the decoder failed", nil}

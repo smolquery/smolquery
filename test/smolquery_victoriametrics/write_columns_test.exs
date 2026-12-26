@@ -202,6 +202,51 @@ defmodule SmolqueryVictoriaMetrics.WriteColumnsTest do
       assert count(stack, "samples_points") == 100
     end
 
+    test "a body with more samples than the buffer ever takes is a 400, not a 429", context do
+      stack =
+        VictoriaMetricsStack.start(context,
+          layout: :points,
+          max_buffered_rows: 10,
+          buffer_opts: [max_buffered_rows: 10]
+        )
+
+      write = fn count ->
+        samples = for index <- 1..count, do: {@t0_ms + index, 1.0}
+        body = VictoriaMetricsStack.body([{%{"__name__" => "up"}, samples}])
+        response = VictoriaMetricsStack.remote_write(stack, body)
+        {response.status, response.resp_body}
+      end
+
+      assert {204, ""} = write.(10)
+      assert {400, text} = write.(11)
+      assert text =~ "the block holds more than 10 samples"
+    end
+
+    test "a body whose label rows are more than the buffer ever takes is a 400, not a 429",
+         context do
+      stack =
+        VictoriaMetricsStack.start(context,
+          layout: :points,
+          max_buffered_bytes: 10_000,
+          buffer_opts: [max_buffered_bytes: 10_000]
+        )
+
+      big = String.duplicate("x", 900)
+
+      write = fn days ->
+        samples = for day <- 1..days, do: {@t0_ms - day * @day, 1.0}
+        body = VictoriaMetricsStack.body([{%{"__name__" => "up", "big" => big}, samples}])
+        response = VictoriaMetricsStack.remote_write(stack, body)
+        {response.status, response.resp_body}
+      end
+
+      assert {400, text} = write.(30)
+      assert text =~ "the labels of the block take more than 10000 bytes"
+      assert count(stack, "samples_series") == 0
+      assert count(stack, "samples_points") == 0
+      assert {204, ""} = write.(9)
+    end
+
     test "a body reads back as it does from the old table", context do
       old = context |> VictoriaMetricsStack.start(layout: :samples) |> edge(false)
       new = context |> VictoriaMetricsStack.start(layout: :points) |> edge(true)

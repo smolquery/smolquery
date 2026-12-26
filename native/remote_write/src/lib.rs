@@ -3,14 +3,16 @@
 
 mod columns;
 mod described_series;
+mod label_rows;
 mod labels;
 mod protobuf;
 mod refusal;
 mod series_cache;
 mod snappy;
 
-use columns::{Dropped, LabelRow, Walked};
+use columns::{Dropped, Walked};
 use described_series::DescribedSeries;
+use label_rows::LabelRow;
 use refusal::{Refusal, Refused};
 use rustler::{
     Atom, Binary, Encoder, Env, Error, NewBinary, NifMap, NifResult, NifUnitEnum, ResourceArc, Term,
@@ -20,15 +22,6 @@ use series_cache::SeriesCache;
 mod atoms {
     rustler::atoms! { ok }
 }
-
-/// The bytes of a body for each sample it may hold.
-///
-/// A sample takes nine bytes at least when its time is a present one: two for
-/// the key and the length of its message, one for the key of the time and six
-/// for the time. A value of zero is left out. With eight, a sample of January
-/// 1970 fits too. So no body with real samples is refused, and the columns of
-/// any body are at most three times what it may inflate to.
-const BYTES_A_SAMPLE: usize = 8;
 
 /// What a node remembers of the series it writes: which id a run has, and
 /// which series have a durable label row.
@@ -72,8 +65,28 @@ struct DecodedColumns<'a> {
     ts_us: Binary<'a>,
     value: Binary<'a>,
     dropped: DroppedCounts,
-    label_rows: Vec<Term<'a>>,
+    label_rows: LabelRows<'a>,
     epoch: u64,
+}
+
+/// The rows of the label table that a body needs: as NDJSON to insert, the first
+/// one as a term, and the series and the `until` of each as columns for `describe`.
+#[derive(NifMap)]
+struct LabelRows<'a> {
+    count: usize,
+    ndjson: Binary<'a>,
+    first: Option<Term<'a>>,
+    series: Binary<'a>,
+    until_ms: Binary<'a>,
+}
+
+/// What a body may be at most. A body of `max_bytes` can need far more bytes of
+/// label rows, and can hold more samples than one insert may.
+#[derive(NifMap)]
+struct Limits {
+    max_bytes: usize,
+    max_samples: usize,
+    max_label_bytes: usize,
 }
 
 #[derive(NifMap)]
@@ -114,9 +127,10 @@ fn decode<'a>(
     memory: ResourceArc<SeriesMemory>,
     body: Binary<'a>,
     encoding: Encoding,
-    max_bytes: usize,
+    limits: Limits,
 ) -> Term<'a> {
-    let answer = |body: &[u8]| answer(env, &memory, body, max_bytes / BYTES_A_SAMPLE);
+    let max_bytes = limits.max_bytes;
+    let answer = |body: &[u8]| answer(env, &memory, body, &limits);
     let answered = match encoding {
         Encoding::Identity if body.len() > max_bytes => Err(Refusal::TooLarge {
             bytes: body.len(),
@@ -129,17 +143,24 @@ fn decode<'a>(
 }
 
 /// `{:ok, columns}`, or `{:error, reason}` as `refusal` finds it.
-fn answer<'a>(env: Env<'a>, memory: &SeriesMemory, body: &[u8], max_samples: usize) -> Term<'a> {
-    match columns_term(env, memory, body, max_samples) {
+fn answer<'a>(env: Env<'a>, memory: &SeriesMemory, body: &[u8], limits: &Limits) -> Term<'a> {
+    match columns_term(env, memory, body, limits) {
         Ok(columns) => (atoms::ok(), columns).encode(env),
-        Err(Refused) => refusal::of_request(body, max_samples).encode(env),
+        Err(refusal) => refusal.encode(env),
     }
 }
 
+/// `series` and `until_ms` are columns of native 64-bit integers, one of each a
+/// row.
 #[rustler::nif(schedule = "DirtyCpu")]
-fn describe(memory: ResourceArc<SeriesMemory>, epoch: u64, rows: Vec<(i64, i64)>) -> Atom {
-    memory.described.add(epoch, &rows);
-    atoms::ok()
+fn describe(
+    memory: ResourceArc<SeriesMemory>,
+    epoch: u64,
+    series: Binary,
+    until_ms: Binary,
+) -> NifResult<Atom> {
+    memory.described.add(epoch, &rows(&series, &until_ms)?);
+    Ok(atoms::ok())
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -153,8 +174,7 @@ fn abandon_check(memory: ResourceArc<SeriesMemory>, epoch: u64) -> Atom {
     atoms::ok()
 }
 
-/// `series` and `until_ms` are columns of native 64-bit integers, one of each a
-/// row.
+/// `series` and `until_ms` as `describe` takes them.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn finish_check(
     memory: ResourceArc<SeriesMemory>,
@@ -162,6 +182,11 @@ fn finish_check(
     series: Binary,
     until_ms: Binary,
 ) -> NifResult<bool> {
+    let rows = rows(&series, &until_ms)?;
+    Ok(memory.described.finish_check(epoch, &rows))
+}
+
+fn rows(series: &[u8], until_ms: &[u8]) -> NifResult<Vec<(i64, i64)>> {
     let (series, []) = series.as_chunks::<8>() else {
         return Err(Error::BadArg);
     };
@@ -171,12 +196,10 @@ fn finish_check(
     if series.len() != until_ms.len() {
         return Err(Error::BadArg);
     }
-    let rows = series
-        .iter()
-        .zip(until_ms)
+    let rows = series.iter().zip(until_ms);
+    Ok(rows
         .map(|(series, until_ms)| (i64::from_ne_bytes(*series), i64::from_ne_bytes(*until_ms)))
-        .collect::<Vec<_>>();
-    Ok(memory.described.finish_check(epoch, &rows))
+        .collect())
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -185,18 +208,20 @@ fn forget_described(memory: ResourceArc<SeriesMemory>) -> Atom {
     atoms::ok()
 }
 
-fn columns_term<'a>(
+fn columns_term<'a, 'b>(
     env: Env<'a>,
     memory: &SeriesMemory,
-    body: &[u8],
-    max_samples: usize,
-) -> Result<Term<'a>, Refused> {
+    body: &'b [u8],
+    limits: &Limits,
+) -> Result<Term<'a>, Refusal<'b>> {
+    let because = |Refused| refusal::of_request(body, limits.max_samples);
     let Walked {
         columns,
         undecoded,
         epoch,
-    } = columns::walk(body, max_samples, &memory.cache, &memory.described)?;
-    let (columns, resolved) = undecoded.resolve(columns)?;
+    } = columns::walk(body, limits.max_samples, &memory.cache, &memory.described)
+        .map_err(because)?;
+    let (columns, resolved) = undecoded.resolve(columns).map_err(because)?;
     if !resolved.is_empty() {
         let runs = undecoded.runs.iter().zip(&resolved);
         memory
@@ -204,6 +229,7 @@ fn columns_term<'a>(
             .insert(runs.map(|(undecoded, series)| (undecoded.hash, &*undecoded.run, series.id)));
     }
     let label_rows = undecoded.label_rows(&columns, &resolved, &memory.described.read());
+    let label_rows = label_rows_term(env, &label_rows, limits.max_label_bytes)?;
 
     Ok(DecodedColumns {
         count: columns.ts_us.len(),
@@ -211,10 +237,39 @@ fn columns_term<'a>(
         ts_us: binary(env, columns.ts_us.as_flattened()),
         value: binary(env, columns.value.as_flattened()),
         dropped: columns.dropped.into(),
-        label_rows: label_rows.iter().map(|row| row_term(env, row)).collect(),
+        label_rows,
         epoch,
     }
     .encode(env))
+}
+
+fn label_rows_term<'a>(
+    env: Env<'a>,
+    rows: &[LabelRow],
+    max_bytes: usize,
+) -> Result<LabelRows<'a>, Refusal<'static>> {
+    let Some(length) = label_rows::length(rows, max_bytes) else {
+        return Err(Refusal::TooManyLabelBytes { max_bytes });
+    };
+    let mut ndjson = NewBinary::new(env, length);
+    label_rows::write(rows, ndjson.as_mut_slice());
+    Ok(LabelRows {
+        count: rows.len(),
+        ndjson: ndjson.into(),
+        first: rows.first().map(|row| row_term(env, row)),
+        series: integers(env, rows, |row| row.series.id),
+        until_ms: integers(env, rows, |row| row.until_ms),
+    })
+}
+
+/// A column of native 64-bit integers, one for each row.
+fn integers<'a>(env: Env<'a>, rows: &[LabelRow], of: impl Fn(&LabelRow) -> i64) -> Binary<'a> {
+    let mut column = NewBinary::new(env, 8 * rows.len());
+    let (numbers, _) = column.as_mut_slice().as_chunks_mut::<8>();
+    for (number, row) in numbers.iter_mut().zip(rows) {
+        *number = of(row).to_ne_bytes();
+    }
+    column.into()
 }
 
 fn row_term<'a>(env: Env<'a>, row: &LabelRow) -> Term<'a> {

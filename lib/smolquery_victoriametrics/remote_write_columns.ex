@@ -33,6 +33,11 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   `until - 48 h <= ts < until`. Rows of one series and one `until` are listed
   once. A series with no sample left after NaN is dropped has none.
 
+  They come as NDJSON, one line a row, which is what the label table is written
+  with. It is made here because a body can bring any number of new series: as
+  terms, each label a binary of its own, the rows took many times the memory of
+  the text.
+
   The caller writes them and then calls `describe/2`. Until it does, every body
   that needs them lists them again, so a write that failed loses no labels. A
   row can be listed again later: after a restart, when the set is full, or after a
@@ -53,12 +58,20 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   `snap` crate, and a repeated label in a series with more than 100 labels names
   the first 100.
 
-  One reason is this module's own. A sample can be two bytes, an empty message,
-  and becomes 24 bytes of columns, so 32 MiB of them would become 384. A body may
-  hold one sample for each 8 bytes of `:max_bytes`, which makes 96 of them. No
-  real body reaches that. A sample takes 9 bytes or more: 2 for the key and the
-  length of its message, 1 for the key of its time and 6 for a present time in
-  milliseconds. Only its value can be left out, when it is zero.
+  Two reasons are this module's own, because a small body can become a large one:
+
+    * `{:too_many_samples, max}`. A sample can be two bytes, an empty message, and
+      becomes 24 bytes of columns, so 32 MiB of them would become 384. A body may
+      hold one sample for each 8 bytes of `:max_bytes`, which makes 96 of them. No
+      real body reaches that. A sample takes 9 bytes or more: 2 for the key and the
+      length of its message, 1 for the key of its time and 6 for a present time in
+      milliseconds. Only its value can be left out, when it is zero.
+    * `{:too_many_label_bytes, max}`. A series with a sample on each of a hundred
+      days needs a hundred label rows, each with all its labels. They may take four
+      times `:max_bytes`. That is enough wherever each series needs one row: a label
+      takes as many bytes there as in the body, and the shortest series, a name of
+      one byte with a zero, 92 bytes there and 26 in the body. The rows are counted
+      before any of them is built.
 
   When the native call fails, which is a bug and not the body's fault, the answer
   is `{:decoder_failed, message}`. It is logged, and nothing decodes the body
@@ -72,11 +85,27 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns.Native
   alias SmolqueryVictoriaMetrics.Write
 
+  @bytes_a_sample 8
+  @label_bytes_a_byte 4
+
   @typedoc """
   One row of the label table: its `until` in milliseconds, the id of the series,
   its name, and its other labels sorted by name.
   """
   @type label_row :: {integer(), integer(), String.t(), [{String.t(), String.t()}]}
+
+  @typedoc """
+  The rows of the label table that a body needs: how many, as NDJSON, and the first
+  one as a term. `series` and `until_ms` are for `describe/2`, a native 64-bit
+  integer for each row.
+  """
+  @type label_rows :: %{
+          count: non_neg_integer(),
+          ndjson: binary(),
+          first: label_row() | nil,
+          series: binary(),
+          until_ms: binary()
+        }
 
   @typedoc """
   The columns of a body: `count` little-endian 64-bit values each, integers in
@@ -88,7 +117,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
           ts_us: binary(),
           value: binary(),
           dropped: RemoteWrite.dropped(),
-          label_rows: [label_row()],
+          label_rows: label_rows(),
           epoch: non_neg_integer()
         }
 
@@ -96,6 +125,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
           RemoteWrite.error()
           | Write.series_error()
           | {:too_many_samples, non_neg_integer()}
+          | {:too_many_label_bytes, non_neg_integer()}
           | {:decoder_failed, String.t()}
 
   @type memory :: reference()
@@ -145,17 +175,23 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   ## Options
 
-    * `:max_bytes`: required; the most bytes the uncompressed protobuf may be. An
-      eighth of it is the most samples.
+    * `:max_bytes`: required; the most bytes the uncompressed protobuf may be.
+    * `:max_samples`: the most samples, an eighth of `:max_bytes` by default and at
+      most.
+    * `:max_label_bytes`: the most bytes of NDJSON the label rows may take, four
+      times `:max_bytes` by default and at most.
   """
-  @spec decode(memory(), binary(), RemoteWrite.encoding(), max_bytes: non_neg_integer()) ::
-          {:ok, t()} | {:error, error()}
+  @spec decode(memory(), binary(), RemoteWrite.encoding(),
+          max_bytes: non_neg_integer(),
+          max_samples: non_neg_integer(),
+          max_label_bytes: non_neg_integer()
+        ) :: {:ok, t()} | {:error, error()}
   def decode(memory, body, :zstd, opts) do
     with {:ok, protobuf} <- Zstd.decode(body, opts), do: decode(memory, protobuf, :identity, opts)
   end
 
   def decode(memory, body, encoding, opts) do
-    case Native.decode(memory, body, encoding, Keyword.fetch!(opts, :max_bytes)) do
+    case Native.decode(memory, body, encoding, limits(Map.new(opts))) do
       {:error, {:duplicate_label, name, labels, repeated}} ->
         series = Write.describe_series(%{name: name, labels: labels})
         {:error, {:duplicate_label, series, repeated}}
@@ -170,6 +206,18 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
       {:error, {:decoder_failed, message}}
   end
 
+  @spec limits(%{atom() => non_neg_integer()}) :: %{atom() => non_neg_integer()}
+  defp limits(%{max_bytes: max_bytes} = given) do
+    max_samples = div(max_bytes, @bytes_a_sample)
+    max_label_bytes = @label_bytes_a_byte * max_bytes
+
+    %{
+      max_bytes: max_bytes,
+      max_samples: min(Map.get(given, :max_samples, max_samples), max_samples),
+      max_label_bytes: min(Map.get(given, :max_label_bytes, max_label_bytes), max_label_bytes)
+    }
+  end
+
   @doc """
   Puts the label rows of a body into the described set, once they are durable.
 
@@ -178,12 +226,10 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   A later body then lists them again, unless the check has found them.
   """
   @spec describe(memory(), t()) :: :ok
-  def describe(_memory, %{label_rows: []}), do: :ok
+  def describe(_memory, %{label_rows: %{count: 0}}), do: :ok
 
-  def describe(memory, %{label_rows: label_rows, epoch: epoch}) do
-    rows = for {until_ms, series, _name, _labels} <- label_rows, do: {series, until_ms}
-    Native.describe(memory, epoch, rows)
-  end
+  def describe(memory, %{label_rows: label_rows, epoch: epoch}),
+    do: Native.describe(memory, epoch, label_rows.series, label_rows.until_ms)
 
   @doc """
   Empties the described set: no label row is known to be durable any more.

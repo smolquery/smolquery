@@ -31,7 +31,7 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeriesTest do
     body = series([label("__name__", "up"), sample(1_767_225_600_000, 1.0)])
     {:ok, columns} = RemoteWriteColumns.decode(memory, body, :identity, max_bytes: 1_000)
     :ok = RemoteWriteColumns.describe(memory, columns)
-    columns.label_rows
+    columns.label_rows.count
   end
 
   test "runs when writes are columnar only" do
@@ -44,8 +44,8 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeriesTest do
     start_supervised!({DescribedSeries, runtime})
     memory = DescribedSeries.memory!(runtime.name)
 
-    assert [_row] = describe_one(memory)
-    assert [] = describe_one(memory)
+    assert describe_one(memory) == 1
+    assert describe_one(memory) == 0
     assert %{described: 1} = RemoteWriteColumns.memory_stats(memory)
   end
 

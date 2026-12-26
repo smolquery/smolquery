@@ -16,7 +16,7 @@ use rustler::{Encoder, Env, Term};
 mod atoms {
     rustler::atoms! {
         error, too_large, invalid_snappy, invalid_write_request, too_many_samples,
-        unnamed_series, duplicate_label, invalid_timestamp
+        too_many_label_bytes, unnamed_series, duplicate_label, invalid_timestamp
     }
 }
 
@@ -24,7 +24,7 @@ mod atoms {
 /// A series can hold millions.
 const NAMED_LABELS: usize = 100;
 
-/// The body cannot be stored. `of_request` says why.
+/// The walk or the labels of a body were refused. `of_request` says why.
 #[derive(Debug)]
 pub struct Refused;
 
@@ -49,6 +49,9 @@ pub enum Refusal<'a> {
     InvalidWriteRequest(String),
     TooManySamples {
         max_samples: usize,
+    },
+    TooManyLabelBytes {
+        max_bytes: usize,
     },
     UnnamedSeries,
     /// The first `__name__` of the series, its other labels in the order sent,
@@ -85,6 +88,9 @@ impl Encoder for Refusal<'_> {
             }
             Refusal::TooManySamples { max_samples } => {
                 (atoms::too_many_samples(), max_samples).encode(env)
+            }
+            Refusal::TooManyLabelBytes { max_bytes } => {
+                (atoms::too_many_label_bytes(), max_bytes).encode(env)
             }
             Refusal::UnnamedSeries => atoms::unnamed_series().encode(env),
             Refusal::DuplicateLabel {

@@ -8,10 +8,11 @@ use sha2::{Digest, Sha256};
 pub const LABEL_KEY: u8 = 0x0A;
 pub const NAME_LABEL: &str = "__name__";
 
+/// The labels are held without spare room, since a body can bring a million series.
 pub struct Series<'a> {
     pub id: i64,
     pub name: &'a str,
-    pub labels: Vec<(&'a str, &'a str)>,
+    pub labels: Box<[(&'a str, &'a str)]>,
 }
 
 /// The length of the label fields `message` starts with. A field that runs past
@@ -49,26 +50,36 @@ pub fn joined_run(message: &[u8]) -> Result<Vec<u8>, Fault> {
     }
 }
 
-/// Decodes a run as `SmolqueryVictoriaMetrics.Write` does: labels with an empty
-/// value are dropped, then a repeated name or a missing `__name__` is refused.
-pub fn decode<'a>(run: &'a [u8], frames: &mut Vec<u8>) -> Result<Series<'a>, Refused> {
-    let mut labels = Vec::with_capacity(16);
-    let mut reader = Reader::new(run);
-    while let Some(field) = reader.field()? {
-        if let (1, Value::Bytes(message)) = (field.number, field.value) {
-            let (name, value) = label(message)?;
-            if !value.is_empty() {
-                labels.push((name, value));
+/// Decodes runs one after another, in memory it uses again for each.
+#[derive(Default)]
+pub struct Decoder<'a> {
+    labels: Vec<(&'a str, &'a str)>,
+    frames: Vec<u8>,
+}
+
+impl<'a> Decoder<'a> {
+    /// Decodes a run as `SmolqueryVictoriaMetrics.Write` does: labels with an
+    /// empty value are dropped, then a repeated name or a missing `__name__` is
+    /// refused.
+    pub fn decode(&mut self, run: &'a [u8]) -> Result<Series<'a>, Refused> {
+        self.labels.clear();
+        let mut reader = Reader::new(run);
+        while let Some(field) = reader.field()? {
+            if let (1, Value::Bytes(message)) = (field.number, field.value) {
+                let (name, value) = label(message)?;
+                if !value.is_empty() {
+                    self.labels.push((name, value));
+                }
             }
         }
-    }
 
-    let name = take_name(&mut labels).map_err(|_| Refused)?;
-    Ok(Series {
-        id: series_id(name, &labels, frames),
-        name,
-        labels,
-    })
+        let name = take_name(&mut self.labels).map_err(|_| Refused)?;
+        Ok(Series {
+            id: series_id(name, &self.labels, &mut self.frames),
+            name,
+            labels: self.labels.as_slice().into(),
+        })
+    }
 }
 
 /// Why the labels of a series cannot be stored.

@@ -22,6 +22,11 @@ defmodule SmolqueryVictoriaMetrics.WriteColumns do
     4. The samples are inserted, and answered when they are durable.
     5. The client gets its 204.
 
+  Either table's part of a body has to fit into the buffer at once. One that never
+  can, whose samples or label rows are more than an empty buffer of a table takes,
+  is refused for good and not as a buffer that is full: the sender would repeat it
+  forever, with everything it has to send behind it.
+
   A write that ends in between leaves labels without samples, which no query
   shows except the label lists. Its retry starts from the first step.
 
@@ -76,8 +81,13 @@ defmodule SmolqueryVictoriaMetrics.WriteColumns do
   defp write_once(runtime, body, encoding, batch_id) do
     memory = DescribedSeries.memory!(runtime.name)
 
-    with {:ok, columns} <-
-           RemoteWriteColumns.decode(memory, body, encoding, max_bytes: runtime.max_decoded_bytes),
+    limits = [
+      max_bytes: runtime.max_decoded_bytes,
+      max_samples: runtime.max_buffered_rows,
+      max_label_bytes: runtime.max_buffered_bytes
+    ]
+
+    with {:ok, columns} <- RemoteWriteColumns.decode(memory, body, encoding, limits),
          :ok <- write_label_rows(runtime, columns),
          :ok <- RemoteWriteColumns.describe(memory, columns),
          {:ok, written} <- write_points(runtime, columns, batch_id) do
@@ -96,27 +106,25 @@ defmodule SmolqueryVictoriaMetrics.WriteColumns do
   defp missing_table?(_written), do: false
 
   @spec write_label_rows(Runtime.t(), RemoteWriteColumns.t()) :: :ok | {:error, term()}
-  defp write_label_rows(_runtime, %{label_rows: []}), do: :ok
+  defp write_label_rows(_runtime, %{label_rows: %{count: 0}}), do: :ok
 
   defp write_label_rows(runtime, %{label_rows: label_rows, count: count}) do
-    ndjson = label_rows |> Enum.map(&label_line/1) |> IO.iodata_to_binary()
-
     opts = [
       skip_invalid_rows: false,
-      row_count: length(label_rows),
-      first_row: first_row(hd(label_rows))
+      row_count: label_rows.count,
+      first_row: first_row(label_rows.first)
     ]
 
     inserted =
       IngestService.Client.insert_ndjson(
         runtime.ingest_name,
         Runtime.series_table(runtime),
-        ndjson,
+        label_rows.ndjson,
         opts
       )
 
     case inserted do
-      {:ok, %{errors: []}} -> count_label_rows(length(label_rows))
+      {:ok, %{errors: []}} -> count_label_rows(label_rows.count)
       {:ok, %{errors: errors}} -> {:error, {:labels_refused, count, errors}}
       {:error, reason} -> {:error, reason}
     end
@@ -126,37 +134,10 @@ defmodule SmolqueryVictoriaMetrics.WriteColumns do
   defp count_label_rows(count),
     do: :telemetry.execute([:smolquery, :victoriametrics, :label_rows], %{count: count}, %{})
 
-  @spec until(integer()) :: NaiveDateTime.t()
-  defp until(until_ms) do
-    {:ok, until} = Write.timestamp(until_ms)
-    until
-  end
-
   @spec first_row(RemoteWriteColumns.label_row()) :: %{String.t() => term()}
   defp first_row({until_ms, series, name, labels}) do
-    %{
-      "until" => until(until_ms),
-      "series" => series,
-      "name" => name,
-      "labels" => Map.new(labels)
-    }
-  end
-
-  @spec label_line(RemoteWriteColumns.label_row()) :: iodata()
-  defp label_line({until_ms, series, name, labels}) do
-    [
-      ~s({"until":"),
-      until_ms |> until() |> NaiveDateTime.to_iso8601(),
-      ~s(","series":),
-      Integer.to_string(series),
-      ~s(,"name":),
-      JSON.encode_to_iodata!(name),
-      ~s(,"labels":{),
-      Enum.map_intersperse(labels, ?,, fn {label, value} ->
-        [JSON.encode_to_iodata!(label), ?:, JSON.encode_to_iodata!(value)]
-      end),
-      "}}\n"
-    ]
+    {:ok, until} = Write.timestamp(until_ms)
+    %{"until" => until, "series" => series, "name" => name, "labels" => Map.new(labels)}
   end
 
   @spec write_points(Runtime.t(), RemoteWriteColumns.t(), String.t()) ::

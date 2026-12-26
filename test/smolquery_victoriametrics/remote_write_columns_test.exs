@@ -30,8 +30,15 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     |> RemoteWriteColumns.new_memory()
   end
 
-  defp decode(memory, body, encoding \\ :identity),
-    do: RemoteWriteColumns.decode(memory, body, encoding, @limit)
+  defp decode(memory, body, encoding \\ :identity, limits \\ @limit) do
+    with {:ok, decoded} <- RemoteWriteColumns.decode(memory, body, encoding, limits) do
+      rows = RemoteWriteColumnsInElixir.rows(decoded)
+      assert decoded.label_rows.ndjson == RemoteWriteColumnsInElixir.ndjson(rows)
+      assert decoded.label_rows.first == List.first(rows)
+      assert decoded.label_rows.count == length(rows)
+      {:ok, Map.put(decoded, :rows, rows)}
+    end
+  end
 
   defp describe!(memory, body) do
     {:ok, decoded} = decode(memory, body)
@@ -63,8 +70,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
   defp untils({:ok, decoded}), do: untils(decoded)
 
-  defp untils(%{label_rows: label_rows}),
-    do: for({until_ms, _series, _name, _labels} <- label_rows, do: until_ms)
+  defp untils(%{rows: rows}),
+    do: for({until_ms, _series, _name, _labels} <- rows, do: until_ms)
 
   defp row_count(decoded), do: decoded |> untils() |> length()
 
@@ -74,8 +81,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     case decode(memory, body) do
       {:ok, decoded} ->
         assert columns({:ok, decoded}) == columns(expected)
-        {:ok, %{label_rows: every_row}} = expected
-        assert decoded.label_rows -- every_row == []
+        {:ok, %{rows: every_row}} = expected
+        assert decoded.rows -- every_row == []
         decoded
 
       refused ->
@@ -107,7 +114,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       assert floats(decoded.value) == [1.0, -0.5, 1.5, 1.5]
 
-      assert decoded.label_rows == [
+      assert decoded.rows == [
                {SeriesId.until(up, @now_ms), up, "up", [{"job", "api"}, {"zone", "b"}]},
                {SeriesId.until(down, @now_ms), down, "down", [{"job", "api"}]}
              ]
@@ -143,7 +150,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
           ] do
         decoded = assert_same(memory, series(fields))
         RemoteWriteColumns.describe(memory, decoded)
-        assert %{label_rows: []} = assert_same(memory, series(fields))
+        assert %{rows: []} = assert_same(memory, series(fields))
       end
     end
 
@@ -154,7 +161,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       RemoteWriteColumns.describe(memory, assert_same(memory, short <> short))
 
-      assert %{label_rows: [{_until, _id, "m", [{"a", "1"}, {"b", "2"}]}]} =
+      assert %{rows: [{_until, _id, "m", [{"a", "1"}, {"b", "2"}]}]} =
                assert_same(memory, short <> long)
     end
 
@@ -164,7 +171,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       body = one("m", [{"job", long}, {long, "x"}])
 
       RemoteWriteColumns.describe(memory, assert_same(memory, body))
-      assert %{label_rows: [], count: 1} = assert_same(memory, body)
+      assert %{rows: [], count: 1} = assert_same(memory, body)
     end
 
     test "a refusal reads as the Elixir decoder words it" do
@@ -236,8 +243,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         assert {:ok, natively} = decode(memory, body)
         assert {:ok, in_elixir} = RemoteWriteColumnsInElixir.decode(body, :identity, @limit)
         assert integers(natively.series) == [id]
-        assert natively.label_rows == [{SeriesId.until(id, 1), id, name, Enum.sort(others)}]
-        assert natively.label_rows == in_elixir.label_rows
+        assert natively.rows == [{SeriesId.until(id, 1), id, name, Enum.sort(others)}]
+        assert natively.rows == in_elixir.rows
       end
     end
 
@@ -343,6 +350,17 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
             )
     end
 
+    test "are at most as many as the caller takes" do
+      body = series([label("__name__", "m"), :binary.copy(bytes(2, ""), 11)])
+
+      for {most, answer} <- [{10, {:error, {:too_many_samples, 10}}}, {11, :ok}, {5_000, :ok}] do
+        decoded =
+          RemoteWriteColumns.decode(memory(), body, :identity, max_bytes: 800, max_samples: most)
+
+        assert decoded == answer or match?({:ok, %{count: 11}}, decoded)
+      end
+    end
+
     test "do not count when they are NaN" do
       nan = sample(@now_ms, 0x7FF8_0000_0000_0001)
       body = series([label("__name__", "m"), :binary.copy(nan, 50), sample(@now_ms, 1.0)])
@@ -358,6 +376,100 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       assert {:ok, %{count: 10_000}} =
                RemoteWriteColumns.decode(memory(), body, :identity, max_bytes: byte_size(body))
+    end
+  end
+
+  describe "the label rows as NDJSON" do
+    @code_points [0..127, 0x80..0x7FF, 0x800..0xD7FF, 0xE000..0xFFFF, 0x10000..0x10FFFF]
+    @first_ms -377_705_116_800_000
+    @last_ms 253_402_300_799_999
+
+    defp random_unicode do
+      for _character <- 1..:rand.uniform(12),
+          do: <<Enum.random(Enum.random(@code_points))::utf8>>,
+          into: ""
+    end
+
+    test "are what Elixir writes, whatever is in the labels" do
+      :rand.seed(:exsss, 21)
+      every_ascii = for byte <- 0..127, do: <<byte>>, into: ""
+
+      for others <- [
+            [],
+            [{"a", every_ascii}],
+            [{every_ascii, "b"}, {"c", "\u2028\u2029\uFEFF"}]
+            | for(
+                _ <- 1..2_000,
+                do: for(n <- 1..3, do: {"#{n}" <> random_unicode(), random_unicode()})
+              )
+          ] do
+        name = random_unicode()
+
+        assert {:ok, %{rows: [{_until, _id, ^name, sorted}]}} =
+                 decode(memory(), one(name, others))
+
+        assert sorted == Enum.sort(others)
+      end
+    end
+
+    test "are what Elixir writes, whatever the time is" do
+      :rand.seed(:exsss, 22)
+
+      at_borders =
+        for year <- [-9999, -401, -400, -1, 0, 1, 1600, 1900, 1970, 2000, 2100, 9999],
+            {month, day} <- [{1, 1}, {2, 28}, {3, 1}, {12, 31}] do
+          noon = DateTime.new!(Date.new!(year, month, day), ~T[12:00:00.000])
+          DateTime.to_unix(noon, :millisecond)
+        end
+
+      anywhere = for _time <- 1..5_000, do: Enum.random(@first_ms..@last_ms)
+      times = Enum.uniq([@first_ms, @last_ms | at_borders ++ anywhere])
+      assert row_count(decode(memory(), up(times))) >= length(times) - 5
+    end
+
+    test "take no more bytes than they may" do
+      body = up(for day <- 1..10, do: @now_ms - day * @day)
+      {:ok, %{rows: [_ | _], label_rows: %{ndjson: ndjson}}} = decode(memory(), body)
+      exactly = byte_size(ndjson)
+      limited = &decode(memory(), body, :identity, max_bytes: 10_000, max_label_bytes: &1)
+
+      assert {:ok, _decoded} = limited.(exactly)
+
+      for fewer <- [exactly - 1, 1, 0],
+          do: assert(limited.(fewer) == {:error, {:too_many_label_bytes, fewer}})
+
+      memory = memory()
+      too_few = [max_bytes: 10_000, max_label_bytes: exactly - 1]
+      describe!(memory, up([@now_ms - @day]))
+      assert {:ok, _described_in_part} = decode(memory, body, :identity, too_few)
+    end
+
+    test "fit when each series needs one row, down to the shortest series" do
+      for {count, fields} <- [
+            {1, fn _index -> [label("__name__", "m"), bytes(2, integer(2, @now_ms))] end},
+            {500, fn index -> [label("__name__", "m#{index}"), sample(@now_ms, 1.0)] end},
+            {500,
+             fn index ->
+               [
+                 label("__name__", "http_requests_total"),
+                 for(n <- 1..30, do: label("label_#{n}", "value-#{n}-of-#{index}")),
+                 sample(@now_ms, 1.0)
+               ]
+             end}
+          ] do
+        body = for index <- 1..count, into: "", do: series(fields.(index))
+
+        assert {:ok, %{label_rows: %{count: ^count}}} =
+                 decode(memory(), body, :identity, max_bytes: byte_size(body))
+      end
+    end
+
+    test "of a series with a long label and many days are refused before they are all counted" do
+      labels = [{"big", String.duplicate("x", 1_000_000)}]
+      body = up(for(day <- 1..50_000, do: @now_ms - day * @day), labels)
+
+      assert {:error, {:too_many_label_bytes, 64_000_000}} =
+               decode(memory(), body, :identity, @limit ++ [max_label_bytes: 64_000_000])
     end
   end
 
@@ -407,11 +519,11 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     test "are listed until they are described" do
       memory = memory()
       assert {:ok, first} = decode(memory, one("m"))
-      assert {:ok, %{label_rows: [row]}} = decode(memory, one("m"))
-      assert first.label_rows == [row]
+      assert {:ok, %{rows: [row]}} = decode(memory, one("m"))
+      assert first.rows == [row]
 
       assert RemoteWriteColumns.describe(memory, first) == :ok
-      assert {:ok, %{label_rows: []} = again} = decode(memory, one("m"))
+      assert {:ok, %{rows: []} = again} = decode(memory, one("m"))
       assert again.series == first.series
       assert RemoteWriteColumns.describe(memory, again) == :ok
     end
@@ -443,7 +555,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       stale = series([label("__name__", "m"), sample(@now_ms, 0x7FF8_0000_0000_0001)])
       memory = memory()
 
-      assert {:ok, %{count: 0, label_rows: [], dropped: %{nan: 1}}} = decode(memory, stale)
+      assert {:ok, %{count: 0, rows: [], dropped: %{nan: 1}}} = decode(memory, stale)
       assert RemoteWriteColumns.memory_stats(memory).described == 0
     end
 
@@ -547,7 +659,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       body = random_body(now_ms)
       {:ok, decoded} = decode(memory, encoded(body))
       samples = for {id, _labels, times} <- body, time_ms <- times, do: {id, time_ms}
-      listed = for {until_ms, id, _name, _labels} <- decoded.label_rows, do: {id, until_ms}
+      listed = for {until_ms, id, _name, _labels} <- decoded.rows, do: {id, until_ms}
       assert Enum.uniq(listed) == listed
 
       durable = MapSet.union(written, MapSet.new(listed))
@@ -619,8 +731,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       assert RemoteWriteColumns.forget_described(memory) == :ok
       assert %{runs: 1, described: 0} = RemoteWriteColumns.memory_stats(memory)
-      assert {:ok, %{label_rows: rows}} = decode(memory, one("m"))
-      assert rows == first.label_rows
+      assert {:ok, %{rows: rows}} = decode(memory, one("m"))
+      assert rows == first.rows
     end
 
     test "a body decoded before it describes nothing after it" do
@@ -629,7 +741,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       :ok = RemoteWriteColumns.forget_described(memory)
       :ok = RemoteWriteColumns.describe(memory, before)
 
-      assert {:ok, %{label_rows: [_row]}} = decode(memory, one("m"))
+      assert {:ok, %{rows: [_row]}} = decode(memory, one("m"))
     end
   end
 
@@ -641,8 +753,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       RemoteWriteColumns.finish_check(memory, epoch, packed(series), packed(untils))
     end
 
-    defp rows(%{label_rows: label_rows}),
-      do: for({until_ms, series, _name, _labels} <- label_rows, do: {series, until_ms})
+    defp rows(%{rows: rows}),
+      do: for({until_ms, series, _name, _labels} <- rows, do: {series, until_ms})
 
     test "leaves the series of this node that the table holds, and no others" do
       memory = memory()
@@ -654,10 +766,10 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       assert finish(memory, epoch, rows(kept) ++ rows(other))
 
       assert %{described: 1} = RemoteWriteColumns.memory_stats(memory)
-      assert {:ok, %{label_rows: []}} = decode(memory, one("kept"))
+      assert {:ok, %{rows: []}} = decode(memory, one("kept"))
 
       for absent <- ["lost", "of_another_node"],
-          do: assert({:ok, %{label_rows: [{_, _, ^absent, _}]}} = decode(memory, one(absent)))
+          do: assert({:ok, %{rows: [{_, _, ^absent, _}]}} = decode(memory, one(absent)))
     end
 
     test "keeps a row of a body decoded after it began, which the read has missed" do
@@ -670,7 +782,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         assert finish(memory, epoch, [])
         if not described_before_the_end?, do: RemoteWriteColumns.describe(memory, body)
 
-        assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+        assert {:ok, %{rows: []}} = decode(memory, one("m"))
       end
     end
 
@@ -685,7 +797,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         assert finish(memory, epoch, [])
         if not described_before_the_end?, do: RemoteWriteColumns.describe(memory, slow)
 
-        assert {:ok, %{label_rows: [_row]}} = decode(memory, one("m"))
+        assert {:ok, %{rows: [_row]}} = decode(memory, one("m"))
       end
     end
 
@@ -693,12 +805,12 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       memory = memory()
       describe!(memory, one("m"))
       epoch = RemoteWriteColumns.begin_check(memory)
-      assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+      assert {:ok, %{rows: []}} = decode(memory, one("m"))
 
       assert RemoteWriteColumns.abandon_check(memory, epoch) == :ok
-      assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+      assert {:ok, %{rows: []}} = decode(memory, one("m"))
       refute finish(memory, epoch, [])
-      assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+      assert {:ok, %{rows: []}} = decode(memory, one("m"))
     end
 
     test "is over when the set was emptied, or another check began" do
@@ -742,7 +854,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       assert finish(memory, epoch, [])
       assert %{described: 5_000} = RemoteWriteColumns.memory_stats(memory)
-      assert {:ok, %{label_rows: []}} = decode(memory, body)
+      assert {:ok, %{rows: []}} = decode(memory, body)
     end
 
     test "leaves room for new series of this node, however many the other nodes write" do
@@ -757,7 +869,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       all = own <> for index <- 51..100, into: "", do: one("own#{index}")
       describe!(memory, all)
-      assert {:ok, %{label_rows: []}} = decode(memory, all)
+      assert {:ok, %{rows: []}} = decode(memory, all)
     end
 
     test "columns that do not belong together are refused" do
@@ -869,7 +981,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       end
 
       assert %{described: 31} = RemoteWriteColumns.memory_stats(memory)
-      assert {:ok, %{label_rows: []}} = decode(memory, one("stopped"))
+      assert {:ok, %{rows: []}} = decode(memory, one("stopped"))
     end
 
     test "a full described set lists the rows it has no room for with every body" do
@@ -877,7 +989,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       describe!(memory, one("first"))
 
       for _body <- 1..3 do
-        assert %{label_rows: [{_until, _id, "second", _labels}]} =
+        assert %{rows: [{_until, _id, "second", _labels}]} =
                  describe!(memory, one("first") <> one("second"))
       end
 

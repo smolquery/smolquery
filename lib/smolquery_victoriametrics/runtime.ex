@@ -90,10 +90,16 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   `max_decoded_bytes` is the most a remote write block may inflate to
   (`SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES`, `33_554_432`, 32 MiB): four
   times vmagent v1.152.0's largest block, `-remoteWrite.maxBlockSize` 8 MiB of
-  uncompressed protobuf, so its default blocks are always read. With `columnar`
-  an eighth of it is also the most samples a block may hold. A block past
-  either is a 400, which vmagent drops rather than retries
-  (`SmolqueryVictoriaMetrics.Write`).
+  uncompressed protobuf, so its default blocks are always read. A block past it is
+  a 400, which vmagent drops rather than retries (`SmolqueryVictoriaMetrics.Write`).
+
+  With `columnar` a block has two more limits, both answered the same way: its
+  samples, an eighth of `max_decoded_bytes` and `max_buffered_rows` at most, and
+  the bytes of the label rows it needs, four times `max_decoded_bytes` and
+  `max_buffered_bytes` at most. Those two are the buffer service's, `500_000` and
+  `64_000_000` (`SMOLQUERY_MAX_BUFFERED_BYTES`): a table's buffer never takes more
+  at once, so a block past them could only be sent again forever. They are read
+  from the configuration of this node, whether or not it holds a buffer.
 
   `columnar` sends every write through `SmolqueryVictoriaMetrics.WriteColumns`
   (`SMOLQUERY_VICTORIAMETRICS_COLUMNAR`, `false`): packed columns into two
@@ -135,6 +141,8 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     max_ndjson_bytes: 8_000_000,
     max_decoded_bytes: 33_554_432,
     max_query_bytes: 16_384,
+    max_buffered_rows: 500_000,
+    max_buffered_bytes: 64_000_000,
     insert_max_in_flight_bytes: nil,
     lookback_ms: 300_000,
     max_series: 10_000,
@@ -163,6 +171,8 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           max_ndjson_bytes: pos_integer(),
           max_decoded_bytes: pos_integer(),
           max_query_bytes: pos_integer(),
+          max_buffered_rows: pos_integer(),
+          max_buffered_bytes: pos_integer(),
           insert_max_in_flight_bytes: pos_integer() | nil,
           lookback_ms: pos_integer(),
           max_series: pos_integer(),
@@ -181,11 +191,12 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
         }
 
   @api_defaults [:max_ndjson_bytes, :insert_max_in_flight_bytes]
+  @buffer_defaults [:max_buffered_rows, :max_buffered_bytes]
 
   @doc """
   Resolves configuration into a runtime.
 
-  The API's body limits, then application config for
+  The API's body limits and the buffer's, then application config for
   `SmolqueryVictoriaMetrics`, then `opts`, each overriding the last. Raises if
   no non-empty password is present in either, or as the API key, and if
   `table` does not name a dataset and a table.
@@ -193,10 +204,10 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
     api = Application.get_env(:smolquery, SmolqueryApi, [])
+    buffer = Application.get_env(:smolquery, Smolquery.BufferService, [])
 
     config =
-      api
-      |> Keyword.take(@api_defaults)
+      (Keyword.take(api, @api_defaults) ++ Keyword.take(buffer, @buffer_defaults))
       |> Keyword.merge(Application.get_env(:smolquery, SmolqueryVictoriaMetrics, []))
       |> Keyword.merge(opts)
       |> Keyword.put_new_lazy(:password, fn -> Keyword.get(api, :api_key) end)
@@ -238,7 +249,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
         :described_series_entries,
         :label_check_interval_ms,
         :ip,
-        :port | @api_defaults
+        :port | @api_defaults ++ @buffer_defaults
       ])
     )
     |> table(Keyword.get(config, :table))
