@@ -32,6 +32,18 @@ duckdb_drivers =
 config :adbc, :drivers, duckdb_drivers
 config :smolquery, :duckdb_driver_version, duckdb_driver_version
 
+# The image builds the crates of native/ in a Rust stage and copies the libraries
+# to priv/native, so the Elixir stage needs no cargo.
+if System.get_env("SMOLQUERY_PREBUILT_NATIVE") == "true" do
+  for module <- [
+        Smolquery.Segments.PackedColumns,
+        Smolquery.Segments.PackedSeal,
+        SmolqueryVictoriaMetrics.RemoteWriteColumns.Native
+      ] do
+    config :smolquery, module, skip_compilation?: true
+  end
+end
+
 config :smolquery, Smolquery.Cluster, enabled: false
 
 config :gen_rpc,

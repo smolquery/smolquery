@@ -14,3 +14,5 @@ Dockerfile
 README.md
 priv/static/assets/
 assets/node_modules/
+native/*/target/
+priv/native/
