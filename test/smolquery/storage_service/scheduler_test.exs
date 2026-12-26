@@ -947,6 +947,73 @@ defmodule Smolquery.StorageService.SchedulerTest do
     assert Enum.sort(current) == Enum.sort([good.path, bad.path])
   end
 
+  describe "a table of packed columns" do
+    @points {"analytics", "points"}
+
+    setup context do
+      fields = [Field.new!("id", :int64, nullable: false)]
+      :ok = Catalog.create_table(context.catalog, @points, Schema.new!(fields))
+      :ok = Catalog.put_clustering(context.catalog, @points, ["id"])
+      runtime = start_scheduler(context, [])
+
+      paths =
+        for {ids, index} <- [{[3, 1], 1}, {[4, 2], 2}],
+            do: write_points(context, runtime, index, ids)
+
+      %{runtime: runtime, paths: paths}
+    end
+
+    test "is compacted without DuckDB and swapped", context do
+      assert {:ok, %{compacted: [%{table: @points, replaced: 2, key: key}], failed: []}} =
+               Scheduler.sweep(context.storage)
+
+      merged = Store.location(context.runtime.store, key)
+      assert Catalog.segments(context.catalog, @points, :current) == {:ok, [merged]}
+
+      engine = Runtime.engine(context.storage)
+      written_by = "SELECT created_by FROM parquet_file_metadata($1)"
+      assert Engine.query!(engine, written_by, [merged]).rows == [["smolquery packed seal"]]
+
+      lake = Runtime.catalog_engine(context.storage)
+      rows = Engine.query!(lake, ~s|SELECT id FROM lake."analytics"."points"|).rows
+      assert Enum.sort(rows) == [[1], [2], [3], [4]]
+    end
+
+    test "with a damaged page is quarantined, and does not back off before", context do
+      [_good, bad] = paths = context.paths
+      <<"PAR1", _page_header::binary-size(16), rest::binary>> = File.read!(bad)
+      File.write!(bad, ["PAR1", :binary.copy(<<255>>, 16), rest])
+
+      for _sweep <- 1..5 do
+        assert {:ok, %{compacted: [], failed: [failure], cooling: []}} =
+                 Scheduler.sweep(context.storage)
+
+        assert %{reason: {:put_failed, _key, {:packed_input_damaged, ^bad, _message}}} = failure
+      end
+
+      assert {:ok, %{failed: [], quarantined: [quarantined]}} = Scheduler.sweep(context.storage)
+      assert Enum.sort(quarantined) == Enum.sort(paths)
+    end
+
+    defp write_points(context, runtime, index, ids) do
+      {:ok, schema} = Catalog.table_schema(context.catalog, @points)
+      {:ok, prefix} = Store.prefix(@points)
+      spool = Path.join(context.tmp_dir, "points-#{index}.ndjson")
+      File.write!(spool, Enum.map_join(ids, "\n", &JSON.encode!(%{"id" => &1})))
+
+      {:ok, segment} =
+        Writer.write({:ndjson, [spool]}, schema,
+          store: runtime.store,
+          engine: Runtime.engine(runtime.name),
+          prefix: prefix,
+          id: Id.generate(index * 1_000)
+        )
+
+      {:ok, _snapshot} = Catalog.register_segments(context.catalog, @points, [segment])
+      segment.path
+    end
+  end
+
   test "rows cap a group the byte ceiling would admit (T-260)", context do
     runtime = start_scheduler(context, compact_max_rows: 20)
     a = seal(runtime, context.catalog, 1, 1..10)

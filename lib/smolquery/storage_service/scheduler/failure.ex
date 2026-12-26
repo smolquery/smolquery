@@ -52,7 +52,9 @@ defmodule Smolquery.StorageService.Scheduler.Failure do
 
   @doc """
   Whether a failure counts toward quarantine: a DuckDB error reading the
-  inputs during sizing or merging, never a store put failure, a catalog
+  inputs during sizing or merging, or an input that
+  `Smolquery.StorageService.PackedMerge` found damaged, never a store put
+  failure, a catalog
   conflict or an invariant check, and neither an OOM nor an engine call
   exit, which have recoveries of their own and can repeat while those work.
   """
@@ -65,6 +67,8 @@ defmodule Smolquery.StorageService.Scheduler.Failure do
 
   defp corruption_shaped?({step, %Adbc.Error{}}) when step in [:sizing_failed, :merge_failed],
     do: true
+
+  defp corruption_shaped?({:packed_input_damaged, _url, _message}), do: true
 
   defp corruption_shaped?(_environmental_or_invariant), do: false
 

@@ -206,6 +206,8 @@ defmodule Smolquery.StorageService.Runtime do
       and never spills (T-607); see `Smolquery.StorageService.Merge`.
     * `compact_spill_floor_bytes` pauses the span level for a sweep while
       the spill filesystem has less free space than this, 2 GiB by default.
+      A merge by `Smolquery.StorageService.PackedMerge` needs that space for its
+      runs and for the copy of one object.
     * `compact_spill_share` sizes each compaction engine instance's
       `max_temp_directory_size` as this share of the spill filesystem's free
       space when the instance starts, at most the configured

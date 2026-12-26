@@ -1,58 +1,87 @@
 defmodule Smolquery.StorageService.PackedMerge do
   @moduledoc """
-  The merge of a claim whose table has only columns that can be packed, without
-  DuckDB.
+  The merge of files whose table has only columns that can be packed, without
+  DuckDB: a claim of the hot tier, or a group of sealed files that is compacted.
 
-  `Smolquery.StorageService.Merge` sorts a claim in DuckDB, and that sort is
-  the largest use of memory on a node. This module writes the same rows in the
-  same order with `Smolquery.Segments.PackedSeal`. Everything around the file
-  is the same: the claim, the key, the store, the registration, the retirement.
+  `Smolquery.StorageService.Merge` sorts in DuckDB, and that sort is the largest
+  use of memory on a node. This module writes the same rows in the same order
+  with `Smolquery.Segments.PackedSeal`. Everything around the file is the same:
+  the plan or the claim, the key, the store, the catalog, the retirement.
 
-  ## Which claims it takes
+  ## Which inputs it takes
 
-  `takes?/2` decides from the table's schema and the claim's manifest entries,
+  `takes?/3` decides from the table's schema and what is known of the inputs,
   before any work. How the rows arrived does not matter: a table that only ever
-  took JSON goes here too when its columns fit. Schema and entries are the same at
+  took JSON goes here too when its columns fit. Schema and inputs are the same at
   every attempt, so a claim does not change its way after an error.
 
-  | the claim goes to DuckDB when | why |
+  | the inputs go to DuckDB when | why |
   |---|---|
   | a column has a type other than `:int64`, `:timestamp`, `:float64` | not packed |
   | a column is nullable, as every added column is | packed columns hold no nulls |
   | a column is materialized | DuckDB computes it |
   | the table has more than 8 columns | a row group is held in memory, 8 MiB for each column, and nothing here spills it |
   | the clustering key is empty or holds a float | nothing to sort by, or no integer order |
-  | an entry has no field ids, or lacks the id of a column | DuckDB finds columns by name and fills in nulls |
-  | the hot tier is a shared store | the entry names an object, not a URL of a buffer node |
+  | an input has no field ids, or lacks the id of a column | DuckDB finds columns by name and fills in nulls |
+  | the inputs are a claim and the hot tier is a shared store | the entry names an object, not a URL of a buffer node |
 
-  The codec of a segment is not in its entry, so `write/5` finds out: it answers
-  `:unsupported_codec` for a segment that the buffer compressed with `:lz4raw`,
-  and `Smolquery.StorageService.Merge` hands that claim to DuckDB. Any other
-  error here is an error of the seal.
+  It is the table's column that must not be nullable. DuckDB writes every column
+  of a file as one that may be null, and such a file is taken.
+
+  The codec of an input is not known before it is opened, so `write/6` finds out:
+  it answers `:unsupported_codec` for a file compressed with LZ4, and
+  `Smolquery.StorageService.Merge` hands those inputs to DuckDB. Only the buffer
+  writes such files, so for sealed ones it is the exception. Any other error here
+  is an error of the merge.
 
   A dropped column needs no rule. Columns are found by field id, so what an
-  older segment holds under another id is not read. A changed clustering key
+  older file holds under another id is not read. A changed clustering key
   and rows that DuckDB wrote need none either, since every input is sorted here.
+
+  ## Sealed files
+
+  A sealed file is up to 1 GiB large, so it is read by its path and in pieces,
+  see `Smolquery.Segments.PackedSeal`. A file in an object store is copied to
+  local disk first (`Smolquery.Segments.Store.fetch/3`), added to the runs and
+  deleted before the next one is copied. So on disk are the runs, which are about
+  as large as all inputs, one input when they are objects, and the output.
+
+  ## Errors
+
+  A damaged input is `{:packed_input_damaged, url, message}`. It names the input
+  by its URL and not by the copy, so the error of a file is the same at every
+  attempt, which is what `Smolquery.StorageService.Scheduler.Quarantine` counts.
+  Everything else that Rust cannot do, such as a write to a full disk, is
+  `{:packed_seal_failed, message}`. Nothing here spills or has a limit to run
+  into, so no error says how much memory a row takes.
   """
 
   alias Smolquery.BufferService.HotClient
+  alias Smolquery.Engine.CallExited
   alias Smolquery.Schema
   alias Smolquery.Schema.Field
   alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.PackedSeal
+  alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
   alias Smolquery.StorageService.Runtime
 
   @max_columns 8
 
-  @typedoc "One input: the URL of a segment, and its columns' ids by name."
+  @typedoc "One input: where it is, and its columns' ids by name."
   @type source :: %{String.t() => term()}
 
-  @doc "Whether this module merges a claim of `sources` for a table of `schema`."
-  @spec takes?(Schema.t(), [source()]) :: boolean()
-  def takes?(%Schema{fields: fields} = schema, sources) do
+  @typedoc """
+  Where the inputs are read from: over HTTP from the buffer nodes, or from the
+  store of sealed files, with the path at which one of its objects may be copied.
+  """
+  @type origin :: :hot | {:sealed, copy :: Path.t()}
+
+  @doc "Whether this module merges `sources` of the hot or the sealed tier for a table of `schema`."
+  @spec takes?(Schema.t(), :hot | :sealed, [source()]) :: boolean()
+  def takes?(%Schema{fields: fields} = schema, tier, sources) do
     length(fields) <= @max_columns and Enum.all?(fields, &packed?/1) and integer_keys?(schema) and
-      Enum.all?(sources, &holds?(&1, fields))
+      Enum.all?(sources, &(reachable?(tier, &1) and holds?(&1, fields)))
   end
 
   @spec packed?(Field.t()) :: boolean()
@@ -70,8 +99,12 @@ defmodule Smolquery.StorageService.PackedMerge do
       )
   end
 
+  @spec reachable?(:hot | :sealed, source()) :: boolean()
+  defp reachable?(:hot, %{"url" => url}), do: String.starts_with?(url, "http")
+  defp reachable?(:sealed, _source), do: true
+
   @spec holds?(source(), [Field.t()]) :: boolean()
-  defp holds?(%{"url" => "http" <> _rest, "field_ids" => %{} = field_ids}, fields) do
+  defp holds?(%{"field_ids" => %{} = field_ids}, fields) do
     ids = Map.values(field_ids)
     Enum.all?(fields, &(&1.id in ids))
   end
@@ -82,20 +115,37 @@ defmodule Smolquery.StorageService.PackedMerge do
   Writes the rows of `sources`, `row_count` in all, to the file `staged`.
 
   Answers `{:error, :unsupported_codec}` when it cannot read a source. Fails when
-  the inputs hold another number of rows than the manifest says, or when DuckDB does not read the footer of the file, before the store takes it.
+  the inputs hold another number of rows than `row_count`, or when DuckDB does not
+  read the footer of the file, before the store takes it. After an error only
+  `staged` is left, which the store deletes.
   """
-  @spec write(Runtime.t(), Schema.t(), [source()], non_neg_integer(), Path.t()) ::
+  @spec write(Runtime.t(), Schema.t(), origin(), [source()], non_neg_integer(), Path.t()) ::
           :ok | {:error, term()}
-  def write(%Runtime{} = runtime, %Schema{} = schema, sources, row_count, staged) do
+  def write(%Runtime{} = runtime, %Schema{} = schema, origin, sources, row_count, staged) do
     with {:ok, scratch} <- scratch_file(),
-         {:ok, inputs} <- native(PackedSeal.open(columns(schema), keys(schema), scratch)),
-         {:ok, ^row_count} <- add_all(inputs, runtime, schema, sources),
-         {:ok, output} <- native(PackedSeal.create(inputs, staged, options(runtime, schema))),
-         :ok <- write_row_groups(output) do
-      Writer.footer_agrees(Runtime.merge_engine(runtime), staged, row_count)
-    else
-      {:ok, other} -> {:error, {:row_count_mismatch, row_count, other}}
-      {:error, reason} -> {:error, reason}
+         {:ok, inputs} <- native(PackedSeal.open(columns(schema), keys(schema), scratch)) do
+      try do
+        with {:ok, ^row_count} <- add_all(inputs, runtime, schema, origin, sources),
+             {:ok, output} <- native(PackedSeal.create(inputs, staged, options(runtime, schema))),
+             :ok <- write_row_groups(output) do
+          footer_agrees(runtime, staged, row_count)
+        else
+          {:ok, other} -> {:error, {:row_count_mismatch, row_count, other}}
+          {:error, reason} -> {:error, reason}
+        end
+      after
+        PackedSeal.close(inputs)
+      end
+    end
+  end
+
+  @spec footer_agrees(Runtime.t(), Path.t(), non_neg_integer()) :: :ok | {:error, term()}
+  defp footer_agrees(runtime, staged, row_count) do
+    engine = Runtime.merge_engine(runtime)
+
+    case CallExited.catching(fn -> Writer.footer_agrees(engine, staged, row_count) end) do
+      {:error, %CallExited{} = exited} -> {:error, {:merge_failed, exited}}
+      answer -> answer
     end
   end
 
@@ -135,17 +185,38 @@ defmodule Smolquery.StorageService.PackedMerge do
   defp row_group_rows(runtime, row_bytes),
     do: min(runtime.seal_row_group_size, max(div(runtime.seal_row_group_bytes, row_bytes), 1))
 
-  @spec add_all(PackedSeal.inputs(), Runtime.t(), Schema.t(), [source()]) ::
+  @spec add_all(PackedSeal.inputs(), Runtime.t(), Schema.t(), origin(), [source()]) ::
           {:ok, non_neg_integer()} | {:error, term()}
-  defp add_all(inputs, runtime, %Schema{fields: fields}, sources) do
+  defp add_all(inputs, runtime, %Schema{fields: fields}, origin, sources) do
     Enum.reduce_while(sources, {:ok, 0}, fn source, {:ok, total} ->
-      with {:ok, segment} <- HotClient.segment(source["url"], runtime.buffer_timeout_ms),
-           {:ok, rows} <- native(PackedSeal.add(inputs, segment, names(source, fields))) do
-        {:cont, {:ok, total + rows}}
-      else
+      case add(inputs, runtime, origin, source["url"], names(source, fields)) do
+        {:ok, rows} -> {:cont, {:ok, total + rows}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
+  end
+
+  @spec add(PackedSeal.inputs(), Runtime.t(), origin(), String.t(), [String.t()]) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  defp add(inputs, runtime, :hot, url, names) do
+    with {:ok, segment} <- HotClient.segment(url, runtime.buffer_timeout_ms),
+         do: inputs |> PackedSeal.add(segment, names) |> read(url)
+  end
+
+  defp add(inputs, runtime, {:sealed, copy}, url, names) do
+    with {:ok, path} <- Store.fetch(runtime.store, url, copy),
+         {:ok, rows} <- inputs |> PackedSeal.add_file(path, names) |> read(url),
+         {:ok, :done} <- read_runs(inputs, url) do
+      {:ok, rows}
+    end
+  after
+    File.rm(copy)
+  end
+
+  @spec read_runs(PackedSeal.inputs(), String.t()) :: {:ok, :done} | {:error, term()}
+  defp read_runs(inputs, url) do
+    with {:ok, :more} <- inputs |> PackedSeal.read_run() |> read(url),
+         do: read_runs(inputs, url)
   end
 
   @spec names(source(), [Field.t()]) :: [String.t()]
@@ -163,11 +234,19 @@ defmodule Smolquery.StorageService.PackedMerge do
     end
   end
 
-  @spec native({:ok, result} | {:error, PackedSeal.read_error()}) ::
-          {:ok, result} | {:error, {:packed_seal_failed, String.t()} | :unsupported_codec}
+  @spec read({:ok, result} | {:error, PackedSeal.read_error()}, String.t()) ::
+          {:ok, result} | {:error, term()}
+        when result: term()
+  defp read({:error, :unsupported_codec}, _url), do: {:error, :unsupported_codec}
+
+  defp read({:error, {:damaged, message}}, url),
+    do: {:error, {:packed_input_damaged, url, message}}
+
+  defp read(answer, _url), do: native(answer)
+
+  @spec native({:ok, result} | {:error, String.t()}) ::
+          {:ok, result} | {:error, {:packed_seal_failed, String.t()}}
         when result: term()
   defp native({:ok, result}), do: {:ok, result}
-  defp native({:error, :unsupported_codec}), do: {:error, :unsupported_codec}
-  defp native({:error, {:damaged, message}}), do: {:error, {:packed_seal_failed, message}}
   defp native({:error, message}), do: {:error, {:packed_seal_failed, message}}
 end

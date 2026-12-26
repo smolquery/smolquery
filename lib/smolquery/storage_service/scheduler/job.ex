@@ -7,9 +7,10 @@ defmodule Smolquery.StorageService.Scheduler.Job do
   ## Compaction runs on its own engine, and recycles it after a call exit
 
   Sizing and merging go through `Runtime.compact_engine/1`, never the seal
-  merge engine (T-259). An `Adbc.Connection` serializes its queries and a
-  timed-out statement keeps running — adbc exposes no cancel — so one
-  abandoned compaction merge on the shared connection starved every seal and
+  merge engine (T-259). Of a merge by `Smolquery.StorageService.PackedMerge`
+  only the reads of footers go there. An `Adbc.Connection` serializes its
+  queries and a timed-out statement keeps running — adbc exposes no cancel — so
+  one abandoned compaction merge on the shared connection starved every seal and
   every later sizing call, and each sweep stacked another abandoned query on
   top. T-251 rightly refused to kill that connection: healthy in-flight seals
   run there. A dedicated engine removes the conflict, so when a failure

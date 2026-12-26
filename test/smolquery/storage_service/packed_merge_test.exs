@@ -17,11 +17,11 @@ defmodule Smolquery.StorageService.PackedMergeTest do
   @ids %{"series" => 1, "ts" => 2, "value" => 3}
   @source %{"url" => "http://127.0.0.1/a.parquet", "field_ids" => @ids}
 
-  describe "takes?/2" do
+  describe "takes?/3" do
     test "a table of packed columns, also when an input has a column more" do
       wider = put_in(@source, ["field_ids", "dropped"], 9)
 
-      assert PackedMerge.takes?(schema(), [@source, wider])
+      assert PackedMerge.takes?(schema(), :hot, [@source, wider])
     end
 
     test "not a type, a null, an expression or a key that packed columns do not have" do
@@ -31,11 +31,11 @@ defmodule Smolquery.StorageService.PackedMergeTest do
             &%{&1 | materialized: %Materialized{expression: "1", sources: []}}
           ] do
         %Schema{fields: [first | rest]} = schema()
-        refute PackedMerge.takes?(%{schema() | fields: [change.(first) | rest]}, [@source])
+        refute PackedMerge.takes?(%{schema() | fields: [change.(first) | rest]}, :hot, [@source])
       end
 
-      refute PackedMerge.takes?(%{schema() | clustering: []}, [@source])
-      refute PackedMerge.takes?(%{schema() | clustering: ["series", "value"]}, [@source])
+      refute PackedMerge.takes?(%{schema() | clustering: []}, :hot, [@source])
+      refute PackedMerge.takes?(%{schema() | clustering: ["series", "value"]}, :hot, [@source])
     end
 
     test "not a table so wide that its row groups would fill the memory" do
@@ -45,7 +45,8 @@ defmodule Smolquery.StorageService.PackedMergeTest do
 
         source = %{@source | "field_ids" => Map.new(fields, &{&1.name, &1.id})}
 
-        assert PackedMerge.takes?(%Schema{fields: fields, clustering: ["c1"]}, [source]) == taken?
+        assert PackedMerge.takes?(%Schema{fields: fields, clustering: ["c1"]}, :hot, [source]) ==
+                 taken?
       end
     end
 
@@ -56,12 +57,21 @@ defmodule Smolquery.StorageService.PackedMergeTest do
             put_in(@source["field_ids"], nil),
             put_in(@source["url"], "s3://bucket/a.parquet")
           ] do
-        refute PackedMerge.takes?(schema(), [@source, other])
+        refute PackedMerge.takes?(schema(), :hot, [@source, other])
       end
     end
   end
 
-  describe "write/5" do
+  test "takes?/3 takes a sealed file from a disk or an object store, by its column ids" do
+    for url <- ["/sealed/a.parquet", "s3://bucket/a.parquet"] do
+      source = %{@source | "url" => url}
+
+      assert PackedMerge.takes?(schema(), :sealed, [source])
+      refute PackedMerge.takes?(schema(), :sealed, [source, %{source | "field_ids" => nil}])
+    end
+  end
+
+  describe "write/6" do
     setup %{tmp_dir: dir} do
       name = :"packed_merge_#{System.unique_integer([:positive])}"
       start_supervised!({Engine, name: Runtime.engine(name), extensions: []})
@@ -81,7 +91,7 @@ defmodule Smolquery.StorageService.PackedMergeTest do
         source(context, [{1, 3, 2.5}], renamed(schema()))
       ]
 
-      assert PackedMerge.write(context.runtime, schema(), sources, 3, context.staged) == :ok
+      assert PackedMerge.write(context.runtime, schema(), :hot, sources, 3, context.staged) == :ok
 
       sql = "SELECT series, epoch_us(ts), value FROM read_parquet($1)"
       rows = Engine.query!(Runtime.engine(context.runtime.name), sql, [context.staged]).rows
@@ -96,7 +106,7 @@ defmodule Smolquery.StorageService.PackedMergeTest do
             {%{seal_row_group_bytes: 6 * 24}, [6, 4]}
           ] do
         runtime = Map.merge(context.runtime, setting)
-        assert PackedMerge.write(runtime, schema(), sources, 10, context.staged) == :ok
+        assert PackedMerge.write(runtime, schema(), :hot, sources, 10, context.staged) == :ok
 
         sql =
           "SELECT DISTINCT row_group_id, row_group_num_rows FROM parquet_metadata($1) ORDER BY 1"
@@ -110,19 +120,20 @@ defmodule Smolquery.StorageService.PackedMergeTest do
       source = source(context, [{1, 1, 0.5}], schema())
       gone = %{source | "url" => context.base_url <> "/gone.parquet"}
 
-      assert PackedMerge.write(context.runtime, schema(), [source], 2, context.staged) ==
+      assert PackedMerge.write(context.runtime, schema(), :hot, [source], 2, context.staged) ==
                {:error, {:row_count_mismatch, 2, 1}}
 
-      assert PackedMerge.write(context.runtime, schema(), [source, gone], 2, context.staged) ==
+      assert PackedMerge.write(context.runtime, schema(), :hot, [source, gone], 2, context.staged) ==
                {:error, {:segment_status, 404, gone["url"]}}
     end
 
-    test "a segment that is not Parquet is an error", context do
+    test "a segment that is not Parquet is an error with its URL", context do
       File.write!(Path.join(context.tmp_dir, "junk.parquet"), "junk")
-      source = %{@source | "url" => context.base_url <> "/junk.parquet"}
+      url = context.base_url <> "/junk.parquet"
+      source = %{@source | "url" => url}
 
-      assert {:error, {:packed_seal_failed, _message}} =
-               PackedMerge.write(context.runtime, schema(), [source], 1, context.staged)
+      assert {:error, {:packed_input_damaged, ^url, _message}} =
+               PackedMerge.write(context.runtime, schema(), :hot, [source], 1, context.staged)
     end
   end
 

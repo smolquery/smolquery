@@ -23,7 +23,8 @@ defmodule Smolquery.StorageService.Scheduler.Quarantine do
   A failure counts toward quarantine only when all three hold: it carries
   the input paths that failed (the planner's sizing and the job's merge both
   attach them); its reason is corruption-shaped — a DuckDB error reading
-  the inputs during sizing or merging, never a store put failure, a catalog
+  the inputs during sizing or merging, or an input a packed merge found
+  damaged, never a store put failure, a catalog
   conflict, or an invariant check, which say nothing about the input bytes;
   and it is neither an OOM nor an engine call exit — both already have
   their own recovery (`Smolquery.StorageService.Scheduler.Caps.adjusted_row_caps/3`,

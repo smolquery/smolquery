@@ -31,6 +31,47 @@ defmodule Smolquery.StorageService.Scheduler.FailureTest do
     end
   end
 
+  describe "a failure of a merge without DuckDB" do
+    test "teaches no memory, no width and no cap, whatever it says" do
+      message = "Out of Memory Error: failed to offload data block (22.3 GiB/22.3 GiB used)"
+
+      for reason <- [
+            {:packed_input_damaged, "s3://sealed/a.parquet", message},
+            {:packed_seal_failed, message},
+            {:fetch_failed, "s3://sealed/a.parquet", :enospc},
+            {:row_count_mismatch, 2, 1}
+          ],
+          reason <- [reason, {:put_failed, "analytics/events/x.parquet", reason}] do
+        refute Failure.merge_oom?(reason)
+        refute Failure.engine_call_exited?(reason)
+        refute Failure.stops_sweep?(reason)
+        refute Failure.span_shrinks?(reason)
+        assert Failure.temp_cap_bytes(reason) == :error
+      end
+    end
+
+    test "counts toward quarantine only when it names a damaged input" do
+      put_failed = &{:put_failed, "analytics/events/x.parquet", &1}
+      damaged = {:packed_input_damaged, "s3://sealed/a.parquet", "a page that cannot be read"}
+
+      assert Failure.counts_toward_quarantine?(put_failed.(damaged))
+
+      for reason <- [
+            {:packed_seal_failed, "No space left on device (os error 28)"},
+            {:fetch_failed, "s3://sealed/a.parquet", :enospc},
+            {:row_count_mismatch, 2, 1}
+          ] do
+        refute Failure.counts_toward_quarantine?(put_failed.(reason))
+      end
+    end
+
+    test "is still an engine call exit when DuckDB did not answer about the footer" do
+      exited = {:merge_failed, %CallExited{reason: :timeout}}
+
+      assert Failure.engine_call_exited?({:put_failed, "analytics/events/x.parquet", exited})
+    end
+  end
+
   describe "temp_cap_bytes/1 (T-603)" do
     @offload "Out of Memory Error: failed to offload data block of size 256.0 KiB " <>
                "(22.3 GiB/22.3 GiB used)"

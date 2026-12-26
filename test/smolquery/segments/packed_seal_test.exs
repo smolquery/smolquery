@@ -12,6 +12,7 @@ defmodule Smolquery.Segments.PackedSealTest do
   alias Smolquery.Engine
   alias Smolquery.Segments.PackedSeal
   alias Smolquery.Segments.ParquetFile
+  alias Smolquery.Test.PackedSegment
 
   @moduletag :tmp_dir
   @engine __MODULE__.Engine
@@ -338,32 +339,10 @@ defmodule Smolquery.Segments.PackedSealTest do
   defp write_segments(segments, dir) do
     for {rows, index} <- Enum.with_index(segments) do
       path = Path.join(dir, "segment_#{index}.parquet")
-      File.write!(path, segment(rows))
+      File.write!(path, PackedSegment.encode(rows))
       path
     end
   end
-
-  defp segment(rows) do
-    elements = [
-      %{name: "series", type: :int64, converted: :int_64, field_id: 1},
-      %{name: "ts", type: :int64, converted: :timestamp_micros, field_id: 2},
-      %{name: "value", type: :double, converted: nil, field_id: 3}
-    ]
-
-    pages =
-      for {%{name: name, type: type}, index} <- Enum.with_index(elements) do
-        values = for row <- rows, do: <<elem(row, index)::little-64>>
-        {min, max} = Enum.min_max_by(values, &number(type, &1), fn -> {<<>>, <<>>} end)
-        %{name: name, type: type, page: Enum.join(values), min: min, max: max}
-      end
-
-    groups = if rows == [], do: [], else: [{length(rows), pages}]
-    ParquetFile.encode(elements, groups, {:zstd, 1})
-  end
-
-  defp number(:int64, <<integer::signed-little-64>>), do: integer
-  defp number(:double, <<float::float-little-64>>), do: float
-  defp number(:double, _not_finite), do: 0.0
 
   defp assert_as_duckdb(paths, sealed, dir) do
     reference = Path.join(dir, "reference.parquet")

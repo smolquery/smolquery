@@ -785,37 +785,53 @@ TO staged
 
 #### Packed columns, without DuckDB
 
-A table whose columns can all be packed is sealed by
-`Smolquery.StorageService.PackedMerge` instead, however its rows arrived. DuckDB sorts all rows of a claim in memory, and for a claim of many
-large micro-segments that sort sets the peak of the node. The claim, the output
-key, the store, the registration and the retirement are the same for both.
+A table whose columns can all be packed is sealed and compacted by
+`Smolquery.StorageService.PackedMerge` instead, however its rows arrived. The
+sort of a merge in DuckDB sets the peak memory of the node. The claim or the
+plan, the output key, the store, the registration and the retirement are the
+same for both.
 
-- **It is an external sort**, in Rust (`native/packed_seal`). The segments come
-  over HTTP, one after the other. Each time 16 MiB of rows are decoded they are
+- **It is an external sort**, in Rust (`native/packed_seal`). The inputs are
+  read one after the other. Each time 16 MiB of rows are decoded they are
   sorted and written to a scratch file as a run. Then all runs are merged, one
-  row group at a time. So the memory is one run and one segment, then one row
-  group and 192 KiB for each run, which is about 1 % of the decoded rows.
+  row group at a time. So the memory is one run and what an input holds, then one
+  row group and 192 KiB for each run, which is about 1 % of the decoded rows. A
+  micro-segment comes over HTTP and is held whole.
+- **A sealed file is read in pieces.** It is opened by its path and read until
+  one run is full, so of the file only one page of each column is in memory. A
+  file in an object store is copied to local disk first
+  (`Smolquery.Segments.Store.fetch/3`), one at a time, and deleted once its rows
+  are in the runs. A copy that is not as long as the object is an error.
 - **It runs on dirty I/O schedulers**, away from the dirty CPU schedulers on which
   remote write decodes. On a node with two CPUs, two seals would hold both.
-- **The schema and the claim's entries decide, before any work.** There are 8
+- **The schema and the inputs decide, before any work.** There are 8
   columns at most, since a row group is held in memory. Every column
   is `INT64`, `TIMESTAMP` or `FLOAT64`, not nullable and not materialized. The
-  clustering key is not empty and holds no `FLOAT64`. Every entry is a URL of a
-  buffer node and has the field id of every column. Every other claim goes to
-  DuckDB. An added column is nullable, so its table goes to DuckDB from then
-  on.
+  clustering key is not empty and holds no `FLOAT64`. Every input has the field
+  id of every column, and an input of a seal is a URL of a buffer node. All else
+  goes to DuckDB. An added column is nullable, so its table goes to DuckDB from
+  then on. What counts is the table's column: DuckDB marks every column of a
+  file as one that may be null, and such a file is taken.
 - **An error is not a reason to try DuckDB.** It fails the attempt, and the next
-  signal retries it the same way. The one exception is a segment with an LZ4
-  codec. It is found when the segment is read, cannot be read here, and sends the
-  claim to DuckDB, at every attempt.
+  signal or sweep retries it the same way. The one exception is a segment with an
+  LZ4 codec. It is found when the segment is read, cannot be read here, and sends
+  the inputs to DuckDB, at every attempt.
+- **An error teaches the compactor nothing about memory.** This merge has no
+  memory limit to run into and does not spill, so no row cap, span cap or row
+  width follows from it. The table backs off. Only an input whose bytes are wrong
+  counts toward the quarantine, under the input's URL.
 - **Columns are found by field id.** So a dropped column is not read. The
   inputs may be in any order, so a changed clustering key needs no rule.
 - **The scratch file has no name.** It is unlinked when it is opened, and the
   system frees it however the node ends.
 - **DuckDB still reads the footer** of the new file before the store takes it,
-  and the number of rows must be the claim's.
-
-Compaction reads sealed segments, and stays in DuckDB.
+  and the number of rows must be the one the claim or the plan names. A
+  compaction also asks DuckDB for the footers of its inputs, as every compaction
+  does.
+- **The disk it needs** is the runs, one copied object, and the new file. All of
+  it is freed when the merge ends, and the next compaction or start of the node
+  removes a copy that a killed one left. The spill floor of the span level
+  (`compact_spill_floor_bytes`) is checked before a sweep, for this merge too.
 
 ### The handoff
 
