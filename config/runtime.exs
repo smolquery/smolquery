@@ -255,6 +255,16 @@ if victoriametrics_columnar = System.get_env("SMOLQUERY_VICTORIAMETRICS_COLUMNAR
       )
 end
 
+if label_check_interval =
+     System.get_env("SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    label_check_interval_ms:
+      Smolquery.RuntimeConfig.positive_integer!(
+        "SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS",
+        label_check_interval
+      )
+end
+
 if metrics_port = System.get_env("SMOLQUERY_METRICS_PORT") do
   config :smolquery, Smolquery.MetricsServer,
     port: Smolquery.RuntimeConfig.port!("SMOLQUERY_METRICS_PORT", metrics_port)

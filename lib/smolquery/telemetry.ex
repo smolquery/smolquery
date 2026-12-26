@@ -49,6 +49,7 @@ defmodule Smolquery.Telemetry do
                                           conn.private.smolquery_victoriametrics_kind
       [:smolquery, :victoriametrics, :samples] %{count}, meta %{result: "written" | "nan" |
                                           "histogram" | "exemplar" | "refused"}
+      [:smolquery, :victoriametrics, :label_rows] %{count}
       [:smolquery, :victoriametrics, :query] %{series, samples, duration_us, fetch_us}
       [:smolquery, :ingest, :insert]      %{accepted, rejected, parse_us, write_us}
       [:smolquery, :buffer, :commit]      %{rows, bytes, duration_us, accumulate_us,
@@ -315,6 +316,7 @@ defmodule Smolquery.Telemetry do
     [:smolquery, :clickhouse, :catalog_refresh],
     [:smolquery, :victoriametrics, :stop],
     [:smolquery, :victoriametrics, :samples],
+    [:smolquery, :victoriametrics, :label_rows],
     [:smolquery, :victoriametrics, :query],
     [:smolquery, :ingest, :insert],
     [:smolquery, :buffer, :commit],
@@ -395,6 +397,10 @@ defmodule Smolquery.Telemetry do
     "smolquery_victoriametrics_samples_total" =>
       "Remote-write samples by result: written, or dropped as nan, histogram or exemplar, " <>
         "or refused with the block that carried them (PL-70).",
+    "smolquery_victoriametrics_label_rows_total" =>
+      "Rows the VictoriaMetrics edge wrote to the label table: about one a day for each " <>
+        "series, and more after a restart or a loss. A steady rate near the sample rate " <>
+        "is a sender of old samples, or more series than the node can remember.",
     "smolquery_victoriametrics_query_series_total" =>
       "Series the VictoriaMetrics edge's queries matched and read into the node (PL-70); " <>
         "per query against SMOLQUERY_VICTORIAMETRICS_MAX_SERIES.",
@@ -763,8 +769,9 @@ defmodule Smolquery.Telemetry do
   # `Smolquery.MemoryMetrics` on its sampling interval (T-451), and by
   # `Smolquery.BufferService.HotManifest` on every change to the node's
   # unsealed depth (T-457), with the ceiling that depth is refused at written
-  # once by `Smolquery.DeployedShape`. Cardinality is the closed `kind` set
-  # below.
+  # once by `Smolquery.DeployedShape`, and by
+  # `SmolqueryVictoriaMetrics.DescribedSeries` every ten seconds. Cardinality is
+  # the closed `kind` set below.
   # `smolquery_memory_cgroup_events_total` is the kernel's own cumulative
   # counter, set rather than incremented, and rendered as the counter it is.
   @gauges %{
@@ -783,6 +790,15 @@ defmodule Smolquery.Telemetry do
       "Bytes of unsealed micro-segments this buffer node holds across every table (T-457).",
     "smolquery_buffer_unsealed_entries_limit" =>
       "The unsealed entry count at which this buffer node refuses commits (T-457).",
+    "smolquery_victoriametrics_described_series" =>
+      "Series this node knows to have a durable label row.",
+    "smolquery_victoriametrics_label_cache_runs" =>
+      "Label sets whose series id this node remembers.",
+    "smolquery_victoriametrics_label_cache_bytes" =>
+      "Bytes of the label sets whose series id this node remembers, with their index.",
+    "smolquery_victoriametrics_label_check_age_seconds" =>
+      "Time since this node last compared its described series with the label table, or " <>
+        "since it started. Grows while the node writes nothing, and when the check fails.",
     "smolquery_query_file_cache_bytes" =>
       "Bytes in the shared sealed-tier read cache after its last sweep (T-626).",
     "smolquery_compaction_listed_files" =>
@@ -964,6 +980,9 @@ defmodule Smolquery.Telemetry do
       when result in @victoriametrics_sample_results and is_integer(count) do
     bump({"smolquery_victoriametrics_samples_total", [result: result]}, count)
   end
+
+  def handle_event([:smolquery, :victoriametrics, :label_rows], %{count: count}, _meta, nil),
+    do: bump({"smolquery_victoriametrics_label_rows_total", []}, count)
 
   def handle_event([:smolquery, :victoriametrics, :query], measurements, _meta, nil) do
     bump({"smolquery_victoriametrics_query_series_total", []}, Map.get(measurements, :series, 0))

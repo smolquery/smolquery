@@ -512,6 +512,12 @@ defmodule Smolquery.TelemetryTest do
     assert rendered =~ "# HELP smolquery_victoriametrics_samples_total Remote-write samples"
   end
 
+  test "counts the rows written to the label table" do
+    before = value("smolquery_victoriametrics_label_rows_total", "")
+    :telemetry.execute([:smolquery, :victoriametrics, :label_rows], %{count: 3}, %{})
+    assert value("smolquery_victoriametrics_label_rows_total", "") == before + 3
+  end
+
   test "counts the series and samples the VictoriaMetrics edge's queries read (T-564)" do
     before_series = value("smolquery_victoriametrics_query_series_total", "")
     before_samples = value("smolquery_victoriametrics_query_samples_total", "")

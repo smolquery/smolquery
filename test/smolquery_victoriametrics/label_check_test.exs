@@ -1,0 +1,194 @@
+defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
+  @moduledoc """
+  The described set of a node after its label table was dropped, lost a segment
+  or did not answer, over the real write and query paths.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias Smolquery.BufferService
+  alias Smolquery.Catalog
+  alias Smolquery.Catalog.DuckLake
+  alias Smolquery.Engine
+  alias Smolquery.Telemetry
+  alias Smolquery.Test.VictoriaMetricsStack
+  alias SmolqueryVictoriaMetrics.DescribedSeries
+  alias SmolqueryVictoriaMetrics.LabelCheck
+  alias SmolqueryVictoriaMetrics.RemoteWriteColumns
+
+  @moduletag :tmp_dir
+  @moduletag :capture_log
+  @moduletag timeout: 120_000
+
+  @day 86_400_000
+  @series {"metrics", "samples_series"}
+
+  setup context do
+    stack =
+      VictoriaMetricsStack.start(context,
+        layout: :points,
+        verify_columns: true,
+        buffer_opts: [retire_grace_ms: 0]
+      )
+
+    now_ms = System.os_time(:millisecond)
+    %{stack: stack, now_ms: now_ms, memory: DescribedSeries.memory!(stack.columnar)}
+  end
+
+  defp write(stack, jobs, time_ms) do
+    series = for job <- jobs, do: {%{"__name__" => "up", "job" => job}, [{time_ms, 1.0}]}
+    :ok = VictoriaMetricsStack.write(stack, series)
+  end
+
+  defp jobs_at(stack, time_ms) do
+    params = URI.encode_query(query: "up", time: time_ms / 1_000)
+    response = VictoriaMetricsStack.request(stack, :get, "/api/v1/query?" <> params)
+    200 = response.status
+
+    response.resp_body
+    |> JSON.decode!()
+    |> get_in(["data", "result"])
+    |> Enum.map(& &1["metric"]["job"])
+    |> Enum.sort()
+  end
+
+  defp described(memory), do: RemoteWriteColumns.memory_stats(memory).described
+
+  defp hot_ids(stack) do
+    {:ok, entries} = BufferService.Client.hot_manifest(stack.buffer, @series)
+    Enum.map(entries, & &1.id)
+  end
+
+  defp lose(stack, ids) do
+    {:ok, snapshot} = Catalog.current_snapshot(stack.catalog)
+    :ok = BufferService.Client.retire(stack.buffer, @series, ids, snapshot)
+    await(fn -> not Enum.any?(hot_ids(stack), &(&1 in ids)) end, 500)
+  end
+
+  defp await(done?, attempts) when attempts > 0 do
+    if done?.() do
+      :ok
+    else
+      Process.sleep(20)
+      await(done?, attempts - 1)
+    end
+  end
+
+  test "a lost segment: known series write their labels again, and nothing stays hidden",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["a"], now_ms - 180_000)
+    lost = hot_ids(stack)
+    write(stack, ["b"], now_ms - 180_000)
+    lose(stack, lost)
+
+    write(stack, ["a", "b"], now_ms - 90_000)
+    assert jobs_at(stack, now_ms - 90_000) == ["b"]
+    assert described(memory) == 2
+
+    assert DescribedSeries.check(stack.columnar) == :ok
+    assert described(memory) == 1
+
+    write(stack, ["a", "b"], now_ms)
+    for ago <- [180_000, 90_000, 0], do: assert(jobs_at(stack, now_ms - ago) == ["a", "b"])
+    assert [_b, _a_again] = hot_ids(stack)
+  end
+
+  test "a dropped table: it is created again, and known series write their labels again",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["a", "b"], now_ms - 180_000)
+    lose(stack, hot_ids(stack))
+    {:ok, _} = Engine.query(stack.catalog.config.engine, "DROP TABLE lake.metrics.samples_series")
+    write(stack, ["a", "b"], now_ms - 90_000)
+
+    assert DescribedSeries.check(stack.columnar) == :ok
+    assert described(memory) == 0
+    assert {:ok, _schema} = Catalog.table_schema(stack.catalog, @series)
+
+    write(stack, ["a", "b"], now_ms)
+    for ago <- [180_000, 90_000, 0], do: assert(jobs_at(stack, now_ms - ago) == ["a", "b"])
+  end
+
+  test "a node learns the rows of others, and forgets what the present does not need",
+       %{stack: stack, now_ms: now_ms} do
+    write(stack, ["a", "b"], now_ms)
+    write(stack, ["late"], now_ms - 3 * @day)
+    write(stack, ["future"], now_ms + 30 * @day)
+    write(stack, ["both"], now_ms + 30 * @day)
+    write(stack, ["both"], now_ms)
+
+    fresh =
+      RemoteWriteColumns.new_memory(max_runs: 10, max_run_bytes: 10_000, max_described: 10)
+
+    assert LabelCheck.run(stack.writer, fresh, now_ms) == :ok
+    assert described(fresh) == 3
+
+    body = VictoriaMetricsStack.body([{%{"__name__" => "up", "job" => "both"}, [{now_ms, 1.0}]}])
+
+    assert {:ok, %{label_rows: []}} =
+             RemoteWriteColumns.decode(fresh, body, :identity, max_bytes: 1_000)
+
+    assert LabelCheck.run(stack.writer, fresh, now_ms + 3 * @day) == :ok
+    assert described(fresh) == 0
+  end
+
+  test "a check that fails keeps the set", %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["a", "b"], now_ms)
+
+    for broken <- [
+          %{stack.writer | query_name: :no_such_query_service},
+          %{stack.writer | catalog: DuckLake.new(engine: :no_such_engine)},
+          %{stack.writer | described_series_entries: 0}
+        ] do
+      assert {:error, _reason} = LabelCheck.run(broken, memory, now_ms)
+      assert described(memory) == 2
+    end
+  end
+
+  test "the owner checks when bodies were decoded since, and publishes sizes and age",
+       %{stack: stack, now_ms: now_ms} do
+    owner = Process.whereis(SmolqueryVictoriaMetrics.Runtime.described_series(stack.columnar))
+    send(owner, :check)
+    started = :sys.get_state(owner)
+    assert started.checking == nil
+
+    write(stack, ["a", "b"], now_ms)
+    send(owner, :check)
+    assert %{checking: {_monitor, 1, []}} = :sys.get_state(owner)
+    assert DescribedSeries.check(stack.columnar) == :ok
+
+    checked = :sys.get_state(owner)
+    assert checked.checked_at > started.checked_at
+    send(owner, :check)
+    assert :sys.get_state(owner) == checked
+
+    send(owner, :measure)
+    :sys.get_state(owner)
+    rendered = Telemetry.render()
+    assert rendered =~ "# TYPE smolquery_victoriametrics_label_check_age_seconds gauge"
+
+    for name <- ["described_series", "label_cache_runs", "label_cache_bytes"],
+        do: assert(rendered =~ "\nsmolquery_victoriametrics_#{name} ")
+  end
+
+  test "the timer starts it", %{stack: stack, now_ms: now_ms} do
+    write(stack, ["a"], now_ms)
+    often = %{stack.writer | name: :"#{stack.columnar}_often", label_check_interval_ms: 20}
+    owner = start_supervised!({DescribedSeries, often}, id: :often)
+    memory = DescribedSeries.memory!(often.name)
+    body = VictoriaMetricsStack.body([{%{"__name__" => "up", "job" => "b"}, [{now_ms, 1.0}]}])
+    {:ok, _columns} = RemoteWriteColumns.decode(memory, body, :identity, max_bytes: 1_000)
+
+    await(fn -> :sys.get_state(owner).decoded == 1 end, 500)
+    assert described(memory) == 1
+  end
+
+  test "a check that fails leaves the age of the last good one", %{stack: stack, now_ms: now_ms} do
+    write(stack, ["a"], now_ms)
+    broken = %{stack.writer | name: :"#{stack.columnar}_broken", query_name: :no_such_service}
+    owner = start_supervised!({DescribedSeries, broken}, id: :broken)
+    before = :sys.get_state(owner)
+
+    assert {:error, _reason} = DescribedSeries.check(broken.name)
+    assert :sys.get_state(owner) == before
+  end
+end

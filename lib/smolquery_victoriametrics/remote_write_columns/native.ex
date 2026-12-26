@@ -20,7 +20,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   @spec memory_stats(reference()) :: %{
           runs: non_neg_integer(),
           run_bytes: non_neg_integer(),
-          described: non_neg_integer()
+          described: non_neg_integer(),
+          bodies: non_neg_integer()
         }
   def memory_stats(_memory), do: :erlang.nif_error(:nif_not_loaded)
 
@@ -33,7 +34,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
 
   @doc """
   Puts label rows, each a series and its `until` in milliseconds, into the
-  described set, unless it was emptied since `epoch`.
+  described set, unless it was emptied or a check of it began since `epoch`.
   """
   @spec describe(reference(), non_neg_integer(), [{integer(), integer()}]) :: :ok
   def describe(_memory, _epoch, _rows), do: :erlang.nif_error(:nif_not_loaded)
@@ -43,4 +44,24 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   """
   @spec forget_described(reference()) :: :ok
   def forget_described(_memory), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Begins a check of the described set and answers its epoch.
+  """
+  @spec begin_check(reference()) :: non_neg_integer()
+  def begin_check(_memory), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Ends the check of `epoch` and keeps the set.
+  """
+  @spec abandon_check(reference(), non_neg_integer()) :: :ok
+  def abandon_check(_memory, _epoch), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Ends the check of `epoch` with the rows of the table, as two columns of native
+  64-bit integers. False when the set was emptied since, or another check began.
+  """
+  @spec finish_check(reference(), non_neg_integer(), binary(), binary()) :: boolean()
+  def finish_check(_memory, _epoch, _series, _until_ms),
+    do: :erlang.nif_error(:nif_not_loaded)
 end

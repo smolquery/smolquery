@@ -20,7 +20,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
     * the *described set* maps an id to the latest `until`
       (`SmolqueryVictoriaMetrics.SeriesId.until/2`) for which this node knows a
       durable label row. That is a claim about a table, and it becomes false when
-      the table is dropped. `forget_described/1` empties the set.
+      the table is dropped or loses a segment. `forget_described/1` empties the
+      set, and `SmolqueryVictoriaMetrics.LabelCheck` compares it with the table.
 
   ## Label rows
 
@@ -105,12 +106,14 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   end
 
   @doc """
-  The label runs and their bytes, and the described series, that a memory holds.
+  The label runs and their bytes, and the described series, that a memory holds,
+  and how many bodies were decoded with it.
   """
   @spec memory_stats(memory()) :: %{
           runs: non_neg_integer(),
           run_bytes: non_neg_integer(),
-          described: non_neg_integer()
+          described: non_neg_integer(),
+          bodies: non_neg_integer()
         }
   def memory_stats(memory), do: Native.memory_stats(memory)
 
@@ -137,9 +140,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   @doc """
   Puts the label rows of a body into the described set, once they are durable.
 
-  Does nothing when the set was emptied after the body was decoded, because the
-  rows may have gone to the table that is no longer there. A later body then
-  lists them again.
+  Does nothing when the set was emptied, or a check of it began, after the body
+  was decoded, because the rows may have gone to a table that is no longer there.
+  A later body then lists them again, unless the check has found them.
   """
   @spec describe(memory(), t()) :: :ok
   def describe(_memory, %{label_rows: []}), do: :ok
@@ -155,6 +158,32 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   """
   @spec forget_described(memory()) :: :ok
   def forget_described(memory), do: Native.forget_described(memory)
+
+  @doc """
+  Begins a check of the described set against the label table, to be called
+  before the table is read. Answers the epoch that ends it. A check that another
+  one follows is over.
+  """
+  @spec begin_check(memory()) :: non_neg_integer()
+  def begin_check(memory), do: Native.begin_check(memory)
+
+  @doc """
+  Ends the check of `epoch` when the table did not answer. The set stays.
+  """
+  @spec abandon_check(memory(), non_neg_integer()) :: :ok
+  def abandon_check(memory, epoch), do: Native.abandon_check(memory, epoch)
+
+  @doc """
+  Ends the check of `epoch`: the described set becomes what the table held, one
+  native 64-bit integer a row in `series` and in `until_ms`, and what
+  `describe/2` added since `begin_check/1`.
+
+  Answers false, and leaves the set alone, when it was emptied in between.
+  Writers are held up for the exchange only, not while the new set is built.
+  """
+  @spec finish_check(memory(), non_neg_integer(), binary(), binary()) :: boolean()
+  def finish_check(memory, epoch, series, until_ms),
+    do: Native.finish_check(memory, epoch, series, until_ms)
 
   @spec native(memory(), binary(), :snappy | :identity, non_neg_integer()) ::
           {:ok, t()} | :refused

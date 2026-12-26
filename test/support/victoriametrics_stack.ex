@@ -143,6 +143,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
     %{
       name: name,
       columnar: columnar.name,
+      writer: columnar,
       runtime: runtime,
       buffer: buffer,
       query: query,

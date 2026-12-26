@@ -41,7 +41,7 @@ defmodule SmolqueryVictoriaMetrics.WriteColumns do
 
   Only a write that reaches the table can find it missing. A body whose series are
   all described writes no label rows, so it does not notice that the label table
-  is gone.
+  is gone. `SmolqueryVictoriaMetrics.LabelCheck` does, within a minute.
   """
 
   alias Smolquery.IngestService
@@ -116,11 +116,15 @@ defmodule SmolqueryVictoriaMetrics.WriteColumns do
       )
 
     case inserted do
-      {:ok, %{errors: []}} -> :ok
+      {:ok, %{errors: []}} -> count_label_rows(length(label_rows))
       {:ok, %{errors: errors}} -> {:error, {:labels_refused, count, errors}}
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @spec count_label_rows(pos_integer()) :: :ok
+  defp count_label_rows(count),
+    do: :telemetry.execute([:smolquery, :victoriametrics, :label_rows], %{count: count}, %{})
 
   @spec until(integer()) :: NaiveDateTime.t()
   defp until(until_ms) do

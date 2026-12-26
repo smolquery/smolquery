@@ -102,7 +102,10 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   and `series_cache_bytes` bound the cache of label sets it decodes with
   (`1_000_000` and 512 MiB), and `described_series_entries` the series it knows
   to have a durable label row (`1_000_000`, about 40 MB). A series past that
-  bound writes its labels with every body.
+  bound writes its labels with every body. `label_check_interval_ms` is how often
+  a node that writes compares what it knows with the label table
+  (`SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS`, `60_000`,
+  `SmolqueryVictoriaMetrics.LabelCheck`).
 
   `catalog` is what the edge creates its table through: a `Smolquery.Catalog`
   given outright, or the options of a lake the edge reads through its own
@@ -141,6 +144,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     series_cache_entries: 1_000_000,
     series_cache_bytes: 536_870_912,
     described_series_entries: 1_000_000,
+    label_check_interval_ms: 60_000,
     ip: {127, 0, 0, 1},
     port: 8428
   ]
@@ -168,6 +172,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           series_cache_entries: pos_integer(),
           series_cache_bytes: pos_integer(),
           described_series_entries: pos_integer(),
+          label_check_interval_ms: pos_integer(),
           ip: :inet.ip_address(),
           port: :inet.port_number()
         }
@@ -228,6 +233,7 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
         :series_cache_entries,
         :series_cache_bytes,
         :described_series_entries,
+        :label_check_interval_ms,
         :ip,
         :port | @api_defaults
       ])

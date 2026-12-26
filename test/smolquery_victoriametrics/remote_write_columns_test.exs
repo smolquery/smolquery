@@ -431,10 +431,203 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     end
   end
 
+  describe "a check of the described set" do
+    defp packed(integers), do: for(value <- integers, into: "", do: <<value::native-signed-64>>)
+
+    defp finish(memory, epoch, rows) do
+      {series, untils} = Enum.unzip(rows)
+      RemoteWriteColumns.finish_check(memory, epoch, packed(series), packed(untils))
+    end
+
+    defp rows(%{label_rows: label_rows}),
+      do: for({until_ms, series, _name, _labels} <- label_rows, do: {series, until_ms})
+
+    test "replaces the set by what the table holds" do
+      memory = memory()
+      kept = describe!(memory, one("kept"))
+      describe!(memory, one("lost"))
+      {:ok, other} = decode(memory, one("of_another_node"))
+
+      epoch = RemoteWriteColumns.begin_check(memory)
+      assert finish(memory, epoch, rows(kept) ++ rows(other))
+
+      assert %{described: 2} = RemoteWriteColumns.memory_stats(memory)
+      assert %{label_rows: []} = elem(decode(memory, one("kept") <> one("of_another_node")), 1)
+      assert %{label_rows: [{_until, _id, "lost", _}]} = elem(decode(memory, one("lost")), 1)
+    end
+
+    test "keeps a row of a body decoded after it began, which the read has missed" do
+      for described_before_the_end? <- [true, false] do
+        memory = memory()
+        epoch = RemoteWriteColumns.begin_check(memory)
+        {:ok, body} = decode(memory, one("m"))
+
+        if described_before_the_end?, do: RemoteWriteColumns.describe(memory, body)
+        assert finish(memory, epoch, [])
+        if not described_before_the_end?, do: RemoteWriteColumns.describe(memory, body)
+
+        assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+      end
+    end
+
+    test "takes no claim of a body decoded before it began, during it or after it" do
+      for described_before_the_end? <- [true, false] do
+        memory = memory()
+        {:ok, slow} = decode(memory, one("m"))
+        describe!(memory, one("m"))
+        epoch = RemoteWriteColumns.begin_check(memory)
+
+        if described_before_the_end?, do: RemoteWriteColumns.describe(memory, slow)
+        assert finish(memory, epoch, [])
+        if not described_before_the_end?, do: RemoteWriteColumns.describe(memory, slow)
+
+        assert {:ok, %{label_rows: [_row]}} = decode(memory, one("m"))
+      end
+    end
+
+    test "leaves the set alone when the table did not answer, and while it is read" do
+      memory = memory()
+      describe!(memory, one("m"))
+      epoch = RemoteWriteColumns.begin_check(memory)
+      assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+
+      assert RemoteWriteColumns.abandon_check(memory, epoch) == :ok
+      assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+      refute finish(memory, epoch, [])
+      assert {:ok, %{label_rows: []}} = decode(memory, one("m"))
+    end
+
+    test "is over when the set was emptied, or another check began" do
+      memory = memory()
+      {:ok, body} = decode(memory, one("m"))
+      emptied = RemoteWriteColumns.begin_check(memory)
+      :ok = RemoteWriteColumns.forget_described(memory)
+      refute finish(memory, emptied, rows(body))
+      assert %{described: 0} = RemoteWriteColumns.memory_stats(memory)
+
+      first = RemoteWriteColumns.begin_check(memory)
+      second = RemoteWriteColumns.begin_check(memory)
+      refute finish(memory, first, rows(body))
+      assert RemoteWriteColumns.abandon_check(memory, first) == :ok
+      assert finish(memory, second, rows(body))
+      assert %{described: 1} = RemoteWriteColumns.memory_stats(memory)
+    end
+
+    test "keeps many rows that arrive while it runs" do
+      memory = memory()
+      epoch = RemoteWriteColumns.begin_check(memory)
+      body = for index <- 1..5_000, into: "", do: one("m#{index}")
+      describe!(memory, body)
+
+      assert finish(memory, epoch, [])
+      assert %{described: 5_000} = RemoteWriteColumns.memory_stats(memory)
+      assert {:ok, %{label_rows: []}} = decode(memory, body)
+    end
+
+    test "prefers the series of this node when the table holds more than the set can" do
+      memory = memory(max_described: 100)
+      own = for index <- 1..50, into: "", do: one("own#{index}")
+      written = describe!(memory, own)
+      others = for series <- 1..10_000, do: {series, @now_ms + @hour}
+
+      epoch = RemoteWriteColumns.begin_check(memory)
+      assert finish(memory, epoch, others ++ rows(written))
+      assert %{described: 100} = RemoteWriteColumns.memory_stats(memory)
+      assert {:ok, %{label_rows: []}} = decode(memory, own)
+    end
+
+    test "columns that do not belong together are refused" do
+      memory = memory()
+      epoch = RemoteWriteColumns.begin_check(memory)
+
+      for {series, untils} <- [{packed([1]), ""}, {"1", "1"}],
+          do:
+            assert_raise(ArgumentError, fn ->
+              RemoteWriteColumns.finish_check(memory, epoch, series, untils)
+            end)
+    end
+
+    defp latest_rows(table), do: table |> Enum.reduce(%{}, &latest/2) |> Map.to_list()
+
+    defp event(model, :decode, now_ms) do
+      body = random_body(now_ms)
+      {:ok, decoded} = decode(model.memory, encoded(body))
+      listed = MapSet.new(rows(decoded))
+
+      if not model.lost? do
+        rows = MapSet.union(model.table, listed)
+
+        for {id, _labels, times} <- body,
+            time_ms <- times,
+            do: assert(described?(rows, {id, time_ms}))
+      end
+
+      %{model | in_flight: [{:decoded, decoded} | model.in_flight]}
+    end
+
+    defp event(%{in_flight: []} = model, :advance, _now_ms), do: model
+
+    defp event(model, :advance, _now_ms) do
+      {body, others} = List.pop_at(model.in_flight, :rand.uniform(length(model.in_flight)) - 1)
+
+      case body do
+        {:decoded, decoded} ->
+          table = MapSet.union(model.table, MapSet.new(rows(decoded)))
+          %{model | table: table, in_flight: [{:written, decoded} | others]}
+
+        {:written, decoded} ->
+          :ok = RemoteWriteColumns.describe(model.memory, decoded)
+          %{model | in_flight: others}
+      end
+    end
+
+    defp event(model, :lose, _now_ms) do
+      table = MapSet.filter(model.table, fn _row -> :rand.uniform(3) == 1 end)
+      %{model | table: table, lost?: true, lost_since_begin?: true}
+    end
+
+    defp event(%{check: nil} = model, :check, _now_ms) do
+      epoch = RemoteWriteColumns.begin_check(model.memory)
+      %{model | check: {epoch, latest_rows(model.table)}, lost_since_begin?: false}
+    end
+
+    defp event(%{check: {epoch, at_the_start}} = model, :check, _now_ms) do
+      read = if :rand.uniform(2) == 1, do: at_the_start, else: latest_rows(model.table)
+      assert finish(model.memory, epoch, read)
+      %{model | check: nil, lost?: model.lost_since_begin?}
+    end
+
+    test "after it, no sample is taken for described that is not, whatever was lost before" do
+      :rand.seed(:exsss, 4)
+
+      events =
+        List.duplicate(:decode, 6) ++ List.duplicate(:advance, 12) ++ [:lose, :check, :check]
+
+      model = %{
+        memory: memory(),
+        table: MapSet.new(),
+        in_flight: [],
+        check: nil,
+        lost?: false,
+        lost_since_begin?: false
+      }
+
+      Enum.reduce(1..30_000, model, fn step, model ->
+        event(model, Enum.random(events), @now_ms + step * div(@hour, 40))
+      end)
+    end
+  end
+
   describe "memory_stats/1" do
     test "counts runs and holds their bytes under the limit" do
       memory = memory(max_run_bytes: 4_000)
-      assert RemoteWriteColumns.memory_stats(memory) == %{runs: 0, run_bytes: 0, described: 0}
+
+      assert RemoteWriteColumns.memory_stats(memory) == %{
+               runs: 0,
+               run_bytes: 0,
+               described: 0,
+               bodies: 0
+             }
 
       for index <- 1..100 do
         describe!(memory, one("m#{index}"))
@@ -451,7 +644,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         assert RemoteWriteColumns.memory_stats(memory).runs <= 10
       end
 
-      assert RemoteWriteColumns.memory_stats(memory).described == 31
+      assert %{described: 31, bodies: 31} = RemoteWriteColumns.memory_stats(memory)
       assert {:ok, %{label_rows: []}} = decode(memory, one("stopped"))
     end
 

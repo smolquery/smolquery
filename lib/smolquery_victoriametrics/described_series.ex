@@ -24,15 +24,45 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
   2.8 CPU seconds, against 0.19 s for one writer. A caller that missed the tables
   before they were created is answered without another look at the catalog, and
   the set stays as it is.
+
+  ## The check
+
+  Every `label_check_interval_ms` the described set is compared with the label
+  table (`SmolqueryVictoriaMetrics.LabelCheck`), in a process of its own, so a
+  slow read holds up no writer that misses a table. A node that has decoded
+  nothing since the last one leaves it out. A check that finds no label table is
+  answered as a write that finds none. One that fails keeps the set and is logged,
+  and the next one is an interval away.
+
+  Every ten seconds this process publishes the size of the memory and the age of
+  the last check that succeeded (`Smolquery.Telemetry`).
   """
 
   use GenServer
 
+  require Logger
+
+  alias Smolquery.Telemetry
+  alias SmolqueryVictoriaMetrics.LabelCheck
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns
   alias SmolqueryVictoriaMetrics.Runtime
   alias SmolqueryVictoriaMetrics.Tables
 
   @timeout_ms 60_000
+  @measure_interval_ms 10_000
+
+  @typedoc """
+  `decoded` is how many bodies had been decoded when the last good check began,
+  `checking` the check that runs: its process, that number and who waits for it.
+  """
+  @type state :: %{
+          runtime: Runtime.t(),
+          memory: RemoteWriteColumns.memory(),
+          created_at: integer() | nil,
+          checked_at: integer(),
+          decoded: non_neg_integer(),
+          checking: {reference(), non_neg_integer(), [GenServer.from()]} | nil
+        }
 
   @doc """
   The child specs of `runtime`: this process when its writes are columnar, and
@@ -62,6 +92,13 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
     GenServer.call(Runtime.described_series(name), call, @timeout_ms)
   end
 
+  @doc """
+  Checks the described set of the instance `name` against the label table now,
+  whether or not anything was written, and answers when it is done.
+  """
+  @spec check(atom()) :: LabelCheck.outcome()
+  def check(name), do: GenServer.call(Runtime.described_series(name), :check, 2 * @timeout_ms)
+
   @impl GenServer
   def init(runtime) do
     memory =
@@ -73,7 +110,19 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
 
     :persistent_term.put({__MODULE__, runtime.name}, memory)
 
-    {:ok, %{runtime: runtime, memory: memory, created_at: nil}}
+    state = %{
+      runtime: runtime,
+      memory: memory,
+      created_at: nil,
+      checked_at: System.monotonic_time(),
+      decoded: 0,
+      checking: nil
+    }
+
+    publish(state)
+    Process.send_after(self(), :check, runtime.label_check_interval_ms)
+    Process.send_after(self(), :measure, @measure_interval_ms)
+    {:ok, state}
   end
 
   @impl GenServer
@@ -82,11 +131,101 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
       do: {:reply, :ok, state}
 
   def handle_call({:tables_missing, _asked_at}, _from, state) do
+    {created, state} = create_missing(state)
+    {:reply, created, state}
+  end
+
+  def handle_call(:check, from, state), do: {:noreply, start_check(state, [from])}
+
+  @impl GenServer
+  def handle_info(:check, state) do
+    Process.send_after(self(), :check, state.runtime.label_check_interval_ms)
+    decoded = RemoteWriteColumns.memory_stats(state.memory).bodies
+    idle? = state.checking == nil and decoded == state.decoded
+    {:noreply, if(idle?, do: state, else: start_check(state, []))}
+  end
+
+  def handle_info(:measure, state) do
+    Process.send_after(self(), :measure, @measure_interval_ms)
+    publish(state)
+    {:noreply, state}
+  end
+
+  def handle_info(
+        {:DOWN, monitor, :process, _pid, reason},
+        %{checking: {monitor, decoded, waiting}} = state
+      ) do
+    {outcome, state} = checked(outcome(reason), %{state | checking: nil}, decoded)
+    Enum.each(waiting, &GenServer.reply(&1, outcome))
+    publish(state)
+    {:noreply, state}
+  end
+
+  @spec start_check(state(), [GenServer.from()]) :: state()
+  defp start_check(%{checking: {monitor, decoded, waiting}} = state, more),
+    do: %{state | checking: {monitor, decoded, more ++ waiting}}
+
+  defp start_check(%{runtime: runtime, memory: memory} = state, waiting) do
+    decoded = RemoteWriteColumns.memory_stats(memory).bodies
+
+    {_pid, monitor} =
+      spawn_monitor(fn ->
+        exit(
+          {:shutdown, {:checked, LabelCheck.run(runtime, memory, System.os_time(:millisecond))}}
+        )
+      end)
+
+    %{state | checking: {monitor, decoded, waiting}}
+  end
+
+  @spec outcome(term()) :: LabelCheck.outcome()
+  defp outcome({:shutdown, {:checked, outcome}}), do: outcome
+  defp outcome(reason), do: {:error, {:crashed, reason}}
+
+  @spec checked(LabelCheck.outcome(), state(), non_neg_integer()) ::
+          {LabelCheck.outcome(), state()}
+  defp checked(:ok, state, decoded),
+    do: {:ok, %{state | checked_at: System.monotonic_time(), decoded: decoded}}
+
+  defp checked(:missing, state, decoded) do
+    case create_missing(state) do
+      {:ok, state} -> checked(:ok, state, decoded)
+      {{:error, reason}, state} -> checked({:error, {:create_failed, reason}}, state, decoded)
+    end
+  end
+
+  defp checked(:superseded, state, _decoded), do: {:superseded, state}
+
+  defp checked({:error, reason}, state, _decoded) do
+    Logger.warning(
+      "the described series were not checked against the label table: #{inspect(reason)}. " <>
+        "They stay as they are, next attempt in #{state.runtime.label_check_interval_ms} ms"
+    )
+
+    {{:error, reason}, state}
+  end
+
+  @spec create_missing(state()) :: {:ok | {:error, term()}, state()}
+  defp create_missing(state) do
     :ok = RemoteWriteColumns.forget_described(state.memory)
 
     case Tables.create(state.runtime, :points) do
-      :ok -> {:reply, :ok, %{state | created_at: System.monotonic_time()}}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      :ok -> {:ok, %{state | created_at: System.monotonic_time()}}
+      {:error, reason} -> {{:error, reason}, state}
     end
+  end
+
+  @spec publish(state()) :: :ok
+  defp publish(state) do
+    %{runs: runs, run_bytes: bytes, described: described} =
+      RemoteWriteColumns.memory_stats(state.memory)
+
+    age = System.monotonic_time() - state.checked_at
+    seconds = System.convert_time_unit(age, :native, :second)
+
+    Telemetry.put_gauge("smolquery_victoriametrics_described_series", [], described)
+    Telemetry.put_gauge("smolquery_victoriametrics_label_cache_runs", [], runs)
+    Telemetry.put_gauge("smolquery_victoriametrics_label_cache_bytes", [], bytes)
+    Telemetry.put_gauge("smolquery_victoriametrics_label_check_age_seconds", [], seconds)
   end
 end

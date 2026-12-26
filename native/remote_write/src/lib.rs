@@ -10,9 +10,12 @@ mod series_cache;
 use columns::{Dropped, LabelRow, Walked};
 use described_series::DescribedSeries;
 use protobuf::Refused;
-use rustler::{Atom, Binary, Encoder, Env, NewBinary, NifMap, NifUnitEnum, ResourceArc, Term};
+use rustler::{
+    Atom, Binary, Encoder, Env, Error, NewBinary, NifMap, NifResult, NifUnitEnum, ResourceArc, Term,
+};
 use series_cache::SeriesCache;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod atoms {
     rustler::atoms! { ok, refused }
@@ -30,6 +33,7 @@ thread_local! {
 struct SeriesMemory {
     cache: SeriesCache,
     described: DescribedSeries,
+    bodies: AtomicU64,
 }
 
 #[rustler::resource_impl]
@@ -76,6 +80,7 @@ struct MemoryStats {
     runs: usize,
     run_bytes: usize,
     described: usize,
+    bodies: u64,
 }
 
 #[rustler::nif]
@@ -87,6 +92,7 @@ fn new_memory(
     ResourceArc::new(SeriesMemory {
         cache: SeriesCache::new(max_runs, max_run_bytes),
         described: DescribedSeries::new(max_described),
+        bodies: AtomicU64::new(0),
     })
 }
 
@@ -97,6 +103,7 @@ fn memory_stats(memory: ResourceArc<SeriesMemory>) -> MemoryStats {
         runs: cached.entries,
         run_bytes: cached.bytes,
         described: memory.described.len(),
+        bodies: memory.bodies.load(Ordering::Relaxed),
     }
 }
 
@@ -122,15 +129,55 @@ fn decode<'a>(
     };
 
     match decoded {
-        Ok(columns) => (atoms::ok(), columns).encode(env),
+        Ok(columns) => {
+            memory.bodies.fetch_add(1, Ordering::Relaxed);
+            (atoms::ok(), columns).encode(env)
+        }
         Err(Refused) => atoms::refused().encode(env),
     }
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn describe(memory: ResourceArc<SeriesMemory>, epoch: u64, rows: Vec<(i64, i64)>) -> Atom {
-    memory.described.add(epoch, rows.into_iter());
+    memory.described.add(epoch, &rows);
     atoms::ok()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn begin_check(memory: ResourceArc<SeriesMemory>) -> u64 {
+    memory.described.begin_check()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn abandon_check(memory: ResourceArc<SeriesMemory>, epoch: u64) -> Atom {
+    memory.described.abandon_check(epoch);
+    atoms::ok()
+}
+
+/// `series` and `until_ms` are columns of native 64-bit integers, one of each a
+/// row.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn finish_check(
+    memory: ResourceArc<SeriesMemory>,
+    epoch: u64,
+    series: Binary,
+    until_ms: Binary,
+) -> NifResult<bool> {
+    let (series, []) = series.as_chunks::<8>() else {
+        return Err(Error::BadArg);
+    };
+    let (until_ms, []) = until_ms.as_chunks::<8>() else {
+        return Err(Error::BadArg);
+    };
+    if series.len() != until_ms.len() {
+        return Err(Error::BadArg);
+    }
+    let rows = series
+        .iter()
+        .zip(until_ms)
+        .map(|(series, until_ms)| (i64::from_ne_bytes(*series), i64::from_ne_bytes(*until_ms)))
+        .collect::<Vec<_>>();
+    Ok(memory.described.finish_check(epoch, &rows))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]

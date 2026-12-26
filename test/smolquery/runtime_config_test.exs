@@ -215,6 +215,22 @@ defmodule Smolquery.RuntimeConfigTest do
     end)
   end
 
+  test "SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS sets how often the labels are checked" do
+    read = fn ->
+      "config/runtime.exs"
+      |> Config.Reader.read!(env: :prod, target: :host)
+      |> get_in([:smolquery, SmolqueryVictoriaMetrics, :label_check_interval_ms])
+    end
+
+    with_env(%{"SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS" => "5000"}, fn ->
+      assert read.() == 5_000
+    end)
+
+    with_env(%{"SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS" => "0"}, fn ->
+      assert_raise ArgumentError, ~r/LABEL_CHECK_INTERVAL_MS/, read
+    end)
+  end
+
   test "SMOLQUERY_FEDERATION_LOCAL_ROOTS names the local DuckLake data roots (T-650)" do
     read = fn ->
       "config/runtime.exs"
