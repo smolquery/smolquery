@@ -70,6 +70,14 @@ defmodule Smolquery.BufferService.ForceSealTest do
     end
   end
 
+  defp drop_repeats(table_ref, ids) do
+    receive do
+      {:seal_ready, ^table_ref, %{ids: ^ids}} -> drop_repeats(table_ref, ids)
+    after
+      0 -> :ok
+    end
+  end
+
   defp force(name, table_ref, opts \\ []) do
     Task.async(fn ->
       Client.force_seal(name, table_ref, Keyword.merge([poll_ms: 10, timeout_ms: 2_000], opts))
@@ -149,6 +157,7 @@ defmodule Smolquery.BufferService.ForceSealTest do
       assert_receive {:seal_ready, @table_a, claim}, 2_000
       assert other_claims(@table_a, claim.ids, 150) == []
       :ok = Client.retire(name, @table_a, claim.ids, 1)
+      drop_repeats(@table_a, claim.ids)
     end
 
     assert {:ok, %{after: %{entries: 0}}} = Task.await(sealing)
