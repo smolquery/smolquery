@@ -105,10 +105,9 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   (`SMOLQUERY_VICTORIAMETRICS_COLUMNAR`, `false`): packed columns into two
   tables named after `table`, `points_table/1` and `series_table/1`, instead of
   one row with all labels per sample into `table`. Queries read every one of
-  them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_entries`
-  and `series_cache_bytes` bound the cache of label sets it decodes with. The
-  first is `1_000_000`. The second (`SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES`)
-  derives from the memory limit of the container when it is not set
+  them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_bytes`
+  (`SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES`) bounds the cache of label sets
+  it decodes with. It derives from the memory limit of the container when it is not set
   (`series_cache_bytes/2`). `described_series_entries` bounds the series it knows
   to have a durable label row (`SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES`,
   `1_000_000`, about 40 MB). A series past that bound writes its labels with every
@@ -154,7 +153,6 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     max_query_duration_ms: 30_000,
     max_concurrent_fetches: 4,
     columnar: false,
-    series_cache_entries: 1_000_000,
     series_cache_bytes: nil,
     described_series_entries: 1_000_000,
     label_check_interval_ms: 60_000,
@@ -184,7 +182,6 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           max_query_duration_ms: pos_integer(),
           max_concurrent_fetches: pos_integer(),
           columnar: boolean(),
-          series_cache_entries: pos_integer(),
           series_cache_bytes: pos_integer() | nil,
           described_series_entries: pos_integer(),
           label_check_interval_ms: pos_integer(),
@@ -246,7 +243,6 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
         :max_decoded_bytes,
         :max_query_bytes,
         :columnar,
-        :series_cache_entries,
         :series_cache_bytes,
         :described_series_entries,
         :label_check_interval_ms,

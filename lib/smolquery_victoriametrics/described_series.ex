@@ -108,7 +108,6 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
   def init(runtime) do
     memory =
       RemoteWriteColumns.new_memory(
-        max_runs: runtime.series_cache_entries,
         max_run_bytes: Runtime.series_cache_bytes(runtime),
         max_described: runtime.described_series_entries
       )

@@ -135,24 +135,18 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   ## Options
 
-    * `:max_runs`: required; the most label runs the cache holds.
-    * `:max_run_bytes`: required; the most bytes of runs and their index it holds.
+    * `:max_run_bytes`: required; the most bytes of label runs and their index
+      that the cache holds.
     * `:max_described`: required; the most series the described set holds, about
       40 bytes each. A full set takes no more. It is also the most past rows, of
       about the same size. When there are more, all of them are dropped.
 
-  Half of either limit of the cache starts a new generation and frees the one
-  before the last, so it holds between half and all of a limit once it has filled
-  up.
+  Half of the limit of the cache starts a new generation and frees the one before
+  the last, so it holds between half and all of the limit once it has filled up.
   """
-  @spec new_memory(
-          max_runs: pos_integer(),
-          max_run_bytes: pos_integer(),
-          max_described: pos_integer()
-        ) :: memory()
+  @spec new_memory(max_run_bytes: pos_integer(), max_described: pos_integer()) :: memory()
   def new_memory(opts) do
     Native.new_memory(
-      Keyword.fetch!(opts, :max_runs),
       Keyword.fetch!(opts, :max_run_bytes),
       Keyword.fetch!(opts, :max_described)
     )

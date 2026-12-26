@@ -5,7 +5,7 @@
 //! (`described_series`).
 //!
 //! Two generations bound it. A run goes into the current one; when that holds
-//! half of either limit it becomes the previous one, and the generation before
+//! half of the limit it becomes the previous one, and the generation before
 //! it is freed whole. A run found in the previous generation is copied into the
 //! current one, so a series that is still written stays and one that stopped is
 //! gone after two turns, with no clock and no scan.
@@ -28,6 +28,8 @@ use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const CHUNK_BYTES: usize = 1 << 20;
 const SLOT_BYTES: usize = 9;
+/// What the number of an entry has room for.
+const GENERATION_ENTRIES: usize = u32::MAX as usize - 1;
 
 /// The part of the seeds that `foldhash` wants to live as long as the node.
 static SHARED_SEED: LazyLock<SharedSeed> = LazyLock::new(|| SharedSeed::from_u64(random()));
@@ -159,7 +161,6 @@ impl Generations {
 pub struct SeriesCache {
     hasher: SeedableRandomState,
     generations: RwLock<Generations>,
-    generation_entries: usize,
     generation_bytes: usize,
 }
 
@@ -169,11 +170,10 @@ pub struct Stats {
 }
 
 impl SeriesCache {
-    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+    pub fn new(max_bytes: usize) -> Self {
         SeriesCache {
             hasher: SeedableRandomState::with_seed(random(), &SHARED_SEED),
             generations: RwLock::default(),
-            generation_entries: (max_entries / 2).clamp(1, u32::MAX as usize - 1),
             generation_bytes: max_bytes / 2,
         }
     }
@@ -216,8 +216,7 @@ impl SeriesCache {
         let mut generations = self.write();
         for (hash, run, series) in runs {
             let current = &generations.current;
-            if current.entries.len() >= self.generation_entries
-                || current.bytes >= self.generation_bytes
+            if current.entries.len() >= GENERATION_ENTRIES || current.bytes >= self.generation_bytes
             {
                 let full = std::mem::take(&mut generations.current);
                 expired.push(std::mem::replace(&mut generations.previous, full));

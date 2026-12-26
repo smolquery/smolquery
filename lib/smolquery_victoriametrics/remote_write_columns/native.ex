@@ -7,12 +7,11 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   use Rustler, otp_app: :smolquery, crate: "remote_write", mode: :release
 
   @doc """
-  An empty memory: a cache bounded by runs and by bytes, and a described set
-  bounded by series.
+  An empty memory: a cache bounded by bytes, and a described set bounded by
+  series.
   """
-  @spec new_memory(pos_integer(), pos_integer(), pos_integer()) :: reference()
-  def new_memory(_max_runs, _max_run_bytes, _max_described),
-    do: :erlang.nif_error(:nif_not_loaded)
+  @spec new_memory(pos_integer(), pos_integer()) :: reference()
+  def new_memory(_max_run_bytes, _max_described), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   What a memory holds.

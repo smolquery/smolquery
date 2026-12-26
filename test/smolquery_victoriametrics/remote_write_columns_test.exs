@@ -25,7 +25,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
   @max_double 1.797_693_134_862_315_7e308
 
   defp memory(opts \\ []) do
-    [max_runs: 10_000, max_run_bytes: 10_000_000, max_described: 10_000]
+    [max_run_bytes: 10_000_000, max_described: 10_000]
     |> Keyword.merge(opts)
     |> RemoteWriteColumns.new_memory()
   end
@@ -211,7 +211,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     test "random bodies, ordinary, odd and damaged, decode as in Elixir" do
       :rand.seed(:exsss, 1)
 
-      for opts <- [[], [max_runs: 6], [max_run_bytes: 1_500], [max_described: 3]] do
+      for opts <- [[], [max_run_bytes: 500], [max_run_bytes: 1_500], [max_described: 3]] do
         memory = memory(opts)
 
         for _body <- 1..2_000 do
@@ -254,7 +254,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     end
 
     test "processes that share a cache in constant turnover each get their own rows" do
-      memory = memory(max_runs: 8)
+      memory = memory(max_run_bytes: 700)
 
       1..8
       |> Task.async_stream(fn seed ->
@@ -706,7 +706,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
     for {name, opts} <- [
           {"with room for every series", []},
-          {"with a cache in constant turnover", [max_runs: 4]},
+          {"with a cache in constant turnover", [max_run_bytes: 350]},
           {"with a described set that is full", [max_described: 2]},
           {"with past rows in constant turnover", [max_described: length(@jobs)]}
         ] do
@@ -972,12 +972,12 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     end
 
     test "a series still written keeps its run, and a run that is gone needs no label row" do
-      memory = memory(max_runs: 10)
+      memory = memory(max_run_bytes: 1_000)
       describe!(memory, one("stopped"))
 
       for index <- 1..30 do
         describe!(memory, one("short_lived_#{index}"))
-        assert RemoteWriteColumns.memory_stats(memory).runs <= 10
+        assert RemoteWriteColumns.memory_stats(memory).runs < 20
       end
 
       assert %{described: 31} = RemoteWriteColumns.memory_stats(memory)

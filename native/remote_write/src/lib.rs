@@ -98,13 +98,9 @@ struct MemoryStats {
 }
 
 #[rustler::nif]
-fn new_memory(
-    max_runs: usize,
-    max_run_bytes: usize,
-    max_described: usize,
-) -> ResourceArc<SeriesMemory> {
+fn new_memory(max_run_bytes: usize, max_described: usize) -> ResourceArc<SeriesMemory> {
     ResourceArc::new(SeriesMemory {
-        cache: SeriesCache::new(max_runs, max_run_bytes),
+        cache: SeriesCache::new(max_run_bytes),
         described: DescribedSeries::new(max_described),
     })
 }
