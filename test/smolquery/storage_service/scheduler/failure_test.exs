@@ -39,6 +39,7 @@ defmodule Smolquery.StorageService.Scheduler.FailureTest do
             {:packed_input_damaged, "s3://sealed/a.parquet", message},
             {:packed_seal_failed, message},
             {:fetch_failed, "s3://sealed/a.parquet", :enospc},
+            {:merge_timed_out, :copy_input, 300_000},
             {:row_count_mismatch, 2, 1}
           ],
           reason <- [reason, {:put_failed, "analytics/events/x.parquet", reason}] do
@@ -59,6 +60,7 @@ defmodule Smolquery.StorageService.Scheduler.FailureTest do
       for reason <- [
             {:packed_seal_failed, "No space left on device (os error 28)"},
             {:fetch_failed, "s3://sealed/a.parquet", :enospc},
+            {:merge_timed_out, :copy_input, 300_000},
             {:row_count_mismatch, 2, 1}
           ] do
         refute Failure.counts_toward_quarantine?(put_failed.(reason))

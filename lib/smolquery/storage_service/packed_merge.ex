@@ -59,6 +59,16 @@ defmodule Smolquery.StorageService.PackedMerge do
   Everything else that Rust cannot do, such as a write to a full disk, is
   `{:packed_seal_failed, message}`. Nothing here spills or has a limit to run
   into, so no error says how much memory a row takes.
+
+  ## Time
+
+  One budget covers a whole merge, from its start to the last row group: the
+  runtime's `merge_copy_timeout_ms`, see
+  `Smolquery.StorageService.PackedMerge.Budget`. It is looked at between two
+  inputs, two runs and two row groups, and it ends the copy of an input at once.
+  A merge that runs out of it is `{:merge_timed_out, step, ms}`. Not in it are the
+  look of DuckDB at the footer, which has the engine's own timeout, and the upload
+  of the file, which is the store's.
   """
 
   alias Smolquery.BufferService.HotClient
@@ -69,6 +79,7 @@ defmodule Smolquery.StorageService.PackedMerge do
   alias Smolquery.Segments.PackedSeal
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
+  alias Smolquery.StorageService.PackedMerge.Budget
   alias Smolquery.StorageService.Runtime
 
   @max_columns 8
@@ -127,12 +138,14 @@ defmodule Smolquery.StorageService.PackedMerge do
   @spec write(Runtime.t(), Schema.t(), origin(), [source()], non_neg_integer(), Path.t()) ::
           :ok | {:error, term()}
   def write(%Runtime{} = runtime, %Schema{} = schema, origin, sources, row_count, staged) do
+    budget = Budget.start(runtime.merge_copy_timeout_ms)
+
     with {:ok, scratch} <- scratch_file(),
          {:ok, inputs} <- native(PackedSeal.open(columns(schema), keys(schema), scratch)) do
       try do
-        with {:ok, ^row_count} <- add_all(inputs, runtime, schema, origin, sources),
+        with {:ok, ^row_count} <- add_all(inputs, budget, runtime, schema, origin, sources),
              {:ok, output} <- native(PackedSeal.create(inputs, staged, options(runtime, schema))),
-             :ok <- write_row_groups(output) do
+             :ok <- write_output(output, budget) do
           footer_agrees(runtime, staged, row_count)
         else
           {:ok, other} -> {:error, {:row_count_mismatch, row_count, other}}
@@ -190,38 +203,50 @@ defmodule Smolquery.StorageService.PackedMerge do
   defp row_group_rows(runtime, row_bytes),
     do: min(runtime.seal_row_group_size, max(div(runtime.seal_row_group_bytes, row_bytes), 1))
 
-  @spec add_all(PackedSeal.inputs(), Runtime.t(), Schema.t(), origin(), [source()]) ::
-          {:ok, non_neg_integer()} | {:error, term()}
-  defp add_all(inputs, runtime, %Schema{fields: fields}, origin, sources) do
+  @spec add_all(
+          PackedSeal.inputs(),
+          Budget.t(),
+          Runtime.t(),
+          Schema.t(),
+          origin(),
+          [source()]
+        ) :: {:ok, non_neg_integer()} | {:error, term()}
+  defp add_all(inputs, budget, runtime, %Schema{fields: fields}, origin, sources) do
     Enum.reduce_while(sources, {:ok, 0}, fn source, {:ok, total} ->
-      case add(inputs, runtime, origin, source["url"], names(source, fields)) do
+      case add(inputs, budget, runtime, origin, source["url"], names(source, fields)) do
         {:ok, rows} -> {:cont, {:ok, total + rows}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
   end
 
-  @spec add(PackedSeal.inputs(), Runtime.t(), origin(), String.t(), [String.t()]) ::
+  @spec add(PackedSeal.inputs(), Budget.t(), Runtime.t(), origin(), String.t(), [String.t()]) ::
           {:ok, non_neg_integer()} | {:error, term()}
-  defp add(inputs, runtime, :hot, url, names) do
-    with {:ok, segment} <- HotClient.segment(url, runtime.buffer_timeout_ms),
+  defp add(inputs, budget, runtime, :hot, url, names) do
+    copy = fn -> HotClient.segment(url, runtime.buffer_timeout_ms) end
+
+    with {:ok, segment} <- Budget.call(budget, :copy_input, copy),
          do: inputs |> PackedSeal.add(segment, names) |> read(url)
   end
 
-  defp add(inputs, runtime, {:sealed, copy}, url, names) do
-    with {:ok, path} <- Store.fetch(runtime.store, url, copy),
+  defp add(inputs, budget, runtime, {:sealed, into}, url, names) do
+    copy = fn -> Store.fetch(runtime.store, url, into) end
+
+    with {:ok, path} <- Budget.call(budget, :copy_input, copy),
          {:ok, rows} <- inputs |> PackedSeal.add_file(path, names) |> read(url),
-         {:ok, :done} <- read_runs(inputs, url) do
+         {:ok, :done} <- read_runs(inputs, budget, url) do
       {:ok, rows}
     end
   after
-    File.rm(copy)
+    File.rm(into)
   end
 
-  @spec read_runs(PackedSeal.inputs(), String.t()) :: {:ok, :done} | {:error, term()}
-  defp read_runs(inputs, url) do
-    with {:ok, :more} <- inputs |> PackedSeal.read_run() |> read(url),
-         do: read_runs(inputs, url)
+  @spec read_runs(PackedSeal.inputs(), Budget.t(), String.t()) ::
+          {:ok, :done} | {:error, term()}
+  defp read_runs(inputs, budget, url) do
+    with :ok <- Budget.check(budget, :read_input),
+         {:ok, :more} <- inputs |> PackedSeal.read_run() |> read(url),
+         do: read_runs(inputs, budget, url)
   end
 
   @spec names(source(), [Field.t()]) :: [String.t()]
@@ -230,12 +255,18 @@ defmodule Smolquery.StorageService.PackedMerge do
     Enum.map(fields, &Map.fetch!(by_id, &1.id))
   end
 
-  @spec write_row_groups(PackedSeal.output()) :: :ok | {:error, term()}
-  defp write_row_groups(output) do
-    case native(PackedSeal.write_row_group(output)) do
-      {:ok, :more} -> write_row_groups(output)
-      {:ok, :done} -> :ok
-      {:error, reason} -> {:error, reason}
+  @spec write_output(PackedSeal.output(), Budget.t()) :: :ok | {:error, term()}
+  defp write_output(output, budget) do
+    write_row_groups(output, budget)
+  after
+    PackedSeal.close(output)
+  end
+
+  @spec write_row_groups(PackedSeal.output(), Budget.t()) :: :ok | {:error, term()}
+  defp write_row_groups(output, budget) do
+    with :ok <- Budget.check(budget, :write_output),
+         {:ok, progress} <- native(PackedSeal.write_row_group(output)) do
+      if progress == :more, do: write_row_groups(output, budget), else: :ok
     end
   end
 

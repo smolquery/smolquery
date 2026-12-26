@@ -7,9 +7,11 @@ defmodule Smolquery.StorageService.PackedMergeTest do
   alias Smolquery.Schema.Materialized
   alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Store
+  alias Smolquery.Segments.Store.S3
   alias Smolquery.StorageService.PackedMerge
   alias Smolquery.StorageService.Runtime
   alias Smolquery.Test.MapCatalog
+  alias Smolquery.Test.OpenFiles
   alias Smolquery.Test.SegmentServer
 
   @moduletag :tmp_dir
@@ -134,6 +136,146 @@ defmodule Smolquery.StorageService.PackedMergeTest do
 
       assert {:error, {:packed_input_damaged, ^url, _message}} =
                PackedMerge.write(context.runtime, schema(), :hot, [source], 1, context.staged)
+    end
+  end
+
+  describe "write/6 with a budget that is too short" do
+    setup %{tmp_dir: dir} do
+      runtime = Runtime.new(name: :no_engine, dir: dir, catalog: MapCatalog.new())
+      %{runtime: runtime, copy: Path.join(dir, "copy.parquet"), staged: Path.join(dir, "staged")}
+    end
+
+    test "ends the copy of an object that stays silent or comes in drops", context do
+      for wait_ms <- [60_000, 20] do
+        port = serve(&drip(&1, wait_ms))
+
+        assert_timed_out(context, port, 500)
+        assert_receive {:answered, ^port}, 5_000
+      end
+    end
+
+    test "gives a retry of the copy no time of its own", context do
+      busy = "HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+      port = serve(&:gen_tcp.send(&1, busy))
+
+      assert_timed_out(context, port, 1_500)
+      assert_received {:answered, ^port}
+      assert_received {:answered, ^port}
+    end
+
+    test "ends a hot segment that comes in drops", context do
+      port = serve(&drip(&1, 20))
+      source = %{@source | "url" => "http://127.0.0.1:#{port}/a.parquet"}
+      runtime = %{context.runtime | merge_copy_timeout_ms: 500}
+
+      assert PackedMerge.write(runtime, schema(), :hot, [source], 1, context.staged) ==
+               {:error, {:merge_timed_out, :copy_input, 500}}
+    end
+
+    test "is one for all inputs", context do
+      rows = [{1, 1, 0.5}]
+      %{"url" => url} = source(Map.put(context, :base_url, context.tmp_dir), rows, schema())
+      segment = File.read!(url)
+      head = "HTTP/1.1 200 OK\r\ncontent-length: #{byte_size(segment)}\r\n\r\n"
+
+      port =
+        serve(fn socket ->
+          Process.sleep(200)
+          :gen_tcp.send(socket, [head, segment])
+        end)
+
+      source = %{@source | "url" => "http://127.0.0.1:#{port}/a.parquet"}
+      runtime = %{context.runtime | merge_copy_timeout_ms: 500}
+      sources = List.duplicate(source, 5)
+
+      assert PackedMerge.write(runtime, schema(), :hot, sources, 5, context.staged) ==
+               {:error, {:merge_timed_out, :copy_input, 500}}
+
+      assert_received {:answered, ^port}
+      assert_received {:answered, ^port}
+    end
+
+    test "stops between two runs and between two row groups, and holds no file", context do
+      start_supervised!({Engine, name: :budget_inputs, extensions: []})
+
+      for {rows, changes, step} <- [
+            {5_000_000, %{merge_copy_timeout_ms: 50}, :read_input},
+            {30_000, %{merge_copy_timeout_ms: 300, seal_row_group_size: 1}, :write_output}
+          ] do
+        path = Path.join(context.tmp_dir, "#{rows}.parquet")
+
+        Engine.query!(
+          :budget_inputs,
+          "COPY (SELECT i AS series, make_timestamp(i) AS ts, i::DOUBLE AS value " <>
+            "FROM range(#{rows}) t(i)) TO '#{path}' (FORMAT PARQUET)",
+          []
+        )
+
+        runtime = Map.merge(context.runtime, changes)
+        source = %{@source | "url" => path}
+        origin = {:sealed, context.copy}
+
+        assert PackedMerge.write(runtime, schema(), origin, [source], rows, context.staged) ==
+                 {:error, {:merge_timed_out, step, changes.merge_copy_timeout_ms}}
+
+        assert OpenFiles.containing(context.tmp_dir) == []
+        assert OpenFiles.containing("packed_seal_runs") == []
+      end
+    end
+
+    defp assert_timed_out(context, port, budget_ms) do
+      store =
+        S3.new(
+          bucket: "sealed",
+          access_key_id: "test",
+          secret_access_key: "test-secret",
+          staging_dir: context.tmp_dir,
+          endpoint: "http://127.0.0.1:#{port}"
+        )
+
+      runtime = %{context.runtime | store: store, merge_copy_timeout_ms: budget_ms}
+      source = %{@source | "url" => "s3://sealed/a.parquet"}
+      origin = {:sealed, context.copy}
+
+      {microseconds, answer} =
+        :timer.tc(fn ->
+          PackedMerge.write(runtime, schema(), origin, [source], 1, context.staged)
+        end)
+
+      assert answer == {:error, {:merge_timed_out, :copy_input, budget_ms}}
+      assert div(microseconds, 1_000) in budget_ms..(budget_ms + 2_000)
+      refute File.exists?(context.copy)
+      assert OpenFiles.containing(context.tmp_dir) == []
+      assert OpenFiles.containing("packed_seal_runs") == []
+    end
+  end
+
+  defp serve(answer) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listener)
+    test = self()
+    start_supervised!({Task, fn -> accept(listener, port, test, answer) end}, id: port)
+    port
+  end
+
+  defp accept(listener, port, test, answer) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    {:ok, _request} = :gen_tcp.recv(socket, 0)
+    answer.(socket)
+    :gen_tcp.close(socket)
+    send(test, {:answered, port})
+    accept(listener, port, test, answer)
+  end
+
+  defp drip(socket, wait_ms) do
+    :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n")
+    drip_until_closed(socket, wait_ms)
+  end
+
+  defp drip_until_closed(socket, wait_ms) do
+    with {:error, :timeout} <- :gen_tcp.recv(socket, 0, wait_ms) do
+      :gen_tcp.send(socket, "drop")
+      drip_until_closed(socket, wait_ms)
     end
   end
 

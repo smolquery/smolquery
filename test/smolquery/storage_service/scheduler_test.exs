@@ -995,6 +995,32 @@ defmodule Smolquery.StorageService.SchedulerTest do
       assert Enum.sort(quarantined) == Enum.sort(paths)
     end
 
+    test "backs off when a merge is out of time, with its engine and its files left alone",
+         context do
+      stop_supervised!({:scheduler, context.storage})
+      settings = [merge_copy_timeout_ms: 300, seal_row_group_size: 1]
+      runtime = start_scheduler(context, [compact_backoff_base_ms: 60_000] ++ settings)
+      paths = [write_points(context, runtime, 3, 1..30_000) | context.paths]
+      engine = Process.whereis(Engine.database_name(Runtime.compact_engine(context.storage)))
+
+      log =
+        capture_log(fn ->
+          assert {:ok, %{compacted: [], failed: [failure], quarantined: []}} =
+                   Scheduler.sweep(context.storage)
+
+          assert %{reason: {:put_failed, _key, {:merge_timed_out, :write_output, 300}}} = failure
+        end)
+
+      assert log =~ "merge_timed_out"
+      assert {:ok, %{failed: [], cooling: [@points]}} = Scheduler.sweep(context.storage)
+
+      assert Process.whereis(Engine.database_name(Runtime.compact_engine(context.storage))) ==
+               engine
+
+      assert {:ok, listed} = Catalog.segments(context.catalog, @points, :current)
+      assert Enum.sort(listed) == Enum.sort(paths)
+    end
+
     defp write_points(context, runtime, index, ids) do
       {:ok, schema} = Catalog.table_schema(context.catalog, @points)
       {:ok, prefix} = Store.prefix(@points)

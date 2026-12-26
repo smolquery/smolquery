@@ -12,6 +12,7 @@ defmodule Smolquery.Segments.PackedSealTest do
   alias Smolquery.Engine
   alias Smolquery.Segments.PackedSeal
   alias Smolquery.Segments.ParquetFile
+  alias Smolquery.Test.OpenFiles
   alias Smolquery.Test.PackedSegment
 
   @moduletag :tmp_dir
@@ -270,12 +271,28 @@ defmodule Smolquery.Segments.PackedSealTest do
       [path] = write_segments([[{1, 1, 1}]], dir)
       {:ok, inputs} = open(dir)
       {:ok, 1} = PackedSeal.add_file(inputs, path, @names)
-      assert open_files(dir) != []
+      assert OpenFiles.containing(dir) != []
 
       assert PackedSeal.close(inputs) == :ok
-      assert open_files(dir) == []
+      assert OpenFiles.containing(dir) == []
       assert PackedSeal.close(inputs) == :ok
       assert PackedSeal.read_run(inputs) == {:error, "this seal has ended"}
+    end
+
+    test "gives up an output between two row groups, and leaves what was written", %{tmp_dir: dir} do
+      [path] = write_segments([[{1, 1, 1}, {2, 2, 2}]], dir)
+      sealed = Path.join(dir, "sealed.parquet")
+      {:ok, inputs} = open(dir)
+      {:ok, 2} = PackedSeal.add(inputs, File.read!(path), @names)
+      {:ok, output} = PackedSeal.create(inputs, sealed, %{@options | row_group_rows: 1})
+      assert PackedSeal.write_row_group(output) == {:ok, :more}
+      assert OpenFiles.containing(dir) != []
+
+      assert PackedSeal.close(output) == :ok
+      assert OpenFiles.containing(dir) == []
+      assert File.exists?(sealed)
+      assert PackedSeal.close(output) == :ok
+      assert PackedSeal.write_row_group(output) == {:error, "this seal has ended"}
     end
   end
 
@@ -314,20 +331,6 @@ defmodule Smolquery.Segments.PackedSealTest do
     case PackedSeal.read_run(inputs) do
       {:ok, :more} -> read_runs(inputs, full + 1)
       {:ok, :done} -> full
-    end
-  end
-
-  defp open_files(dir) do
-    case File.ls("/proc/self/fd") do
-      {:ok, descriptors} ->
-        for descriptor <- descriptors,
-            {:ok, path} <- [File.read_link("/proc/self/fd/#{descriptor}")],
-            String.contains?(path, dir),
-            do: path
-
-      {:error, :enoent} ->
-        {listed, _status} = System.cmd("lsof", ["-p", System.pid(), "-Fn"])
-        for "n" <> path <- String.split(listed, "\n"), String.contains?(path, dir), do: path
     end
   end
 

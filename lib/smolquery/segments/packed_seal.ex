@@ -45,8 +45,8 @@ defmodule Smolquery.Segments.PackedSeal do
   of the pages panics on them. An error of the system, such as a full disk, is a
   message alone, because it says nothing about the segment.
 
-  The files stay open as long as someone holds the inputs. A process that gives
-  up between two calls and lives on has to call `close/1`.
+  The files stay open as long as someone holds the inputs or the output. A process
+  that gives up between two calls and lives on has to call `close/1`.
   """
 
   use Rustler, otp_app: :smolquery, crate: "packed_seal", mode: :release
@@ -103,11 +103,12 @@ defmodule Smolquery.Segments.PackedSeal do
   def read_run(_inputs), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  Gives up the inputs: closes their files and frees the scratch file. Does
-  nothing when the seal has ended or its output was created.
+  Gives up the inputs or the output: closes their files and frees the scratch
+  file. Does nothing when the seal has ended, or for the inputs when the output
+  was created. What was written of the output stays, for the caller to delete.
   """
-  @spec close(inputs()) :: :ok
-  def close(_inputs), do: :erlang.nif_error(:nif_not_loaded)
+  @spec close(inputs() | output()) :: :ok
+  def close(_started), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "Ends the inputs and creates the output at `path`."
   @spec create(inputs(), Path.t(), options()) :: {:ok, output()} | {:error, String.t()}

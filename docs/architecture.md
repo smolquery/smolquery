@@ -629,7 +629,9 @@ config :smolquery, Smolquery.BufferService, seal_consumer: {MyApp.Sealer, []}
   `read_parquet` call is unbounded. Each of those calls has its own budget —
   `merge_staging_timeout_ms` per chunk, `merge_describe_timeout_ms` per schema
   read, and `merge_copy_timeout_ms` for the final `COPY`. A merge that outruns
-  one re-stages its whole claim on the next attempt. All three print on the
+  one re-stages its whole claim on the next attempt. A merge without DuckDB, of
+  packed columns, makes no such calls and has `merge_copy_timeout_ms` for all of
+  it. All three print on the
   `storage shape:` line at boot, beside the merge engine's resolved memory
   limit and the seal concurrency. A backlog past either valve retires in
   valve-sized claims, back to back. A table under sustained ingest therefore
@@ -820,6 +822,12 @@ same for both.
   memory limit to run into and does not spill, so no row cap, span cap or row
   width follows from it. The table backs off. Only an input whose bytes are wrong
   counts toward the quarantine, under the input's URL.
+- **One budget covers the whole merge.** It is `merge_copy_timeout_ms`, from the
+  start to the last row group, for a seal and for a compaction. It is looked at
+  between two inputs, two runs and two row groups. The copy of an input ends when
+  it does, also when the store is silent, sends in drops or is asked again. The
+  merge then fails with the step it was at, and its table backs off. No engine is
+  recycled, since none is busy.
 - **Columns are found by field id.** So a dropped column is not read. The
   inputs may be in any order, so a changed clustering key needs no rule.
 - **The scratch file has no name.** It is unlinked when it is opened, and the

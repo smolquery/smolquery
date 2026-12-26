@@ -241,6 +241,8 @@ defmodule Smolquery.StorageService.Runtime do
   memory, then spill, and then this budget — `%Smolquery.Engine.CallExited{}`
   with 625 MB of a 32 GiB spill in use and 89 GB of disk free. That last
   failure is not a resource limit at all, and no configuration could move it.
+  A merge by `Smolquery.StorageService.PackedMerge` makes none of these calls.
+  `merge_copy_timeout_ms` is there the budget for the whole merge.
 
   A merge that times out re-stages its whole claim on the next attempt, so a
   budget below what the claim needs never completes and never shrinks. Raise

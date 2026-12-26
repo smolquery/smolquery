@@ -16,7 +16,7 @@ use input::{ReadError, Segment};
 use output::{Options, Output};
 use parquet::file::reader::ChunkReader;
 use runs::{Merge, Runs};
-use rustler::{Atom, Binary, NifUnitEnum, ResourceArc};
+use rustler::{Atom, Binary, NifUnitEnum, NifUntaggedEnum, ResourceArc};
 use std::fmt::Display;
 use std::fs::File;
 use std::path::Path;
@@ -57,6 +57,13 @@ impl rustler::Resource for Inputs {}
 
 #[rustler::resource_impl]
 impl rustler::Resource for Sealed {}
+
+/// What `open` or `create` answered.
+#[derive(NifUntaggedEnum)]
+enum Started {
+    Inputs(ResourceArc<Inputs>),
+    Sealed(ResourceArc<Sealed>),
+}
 
 #[derive(PartialEq, NifUnitEnum)]
 enum Progress {
@@ -167,8 +174,11 @@ fn read_run(inputs: ResourceArc<Inputs>) -> Result<Progress, ReadError> {
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn close(inputs: ResourceArc<Inputs>) -> Atom {
-    drop(inputs.take());
+fn close(started: Started) -> Atom {
+    match started {
+        Started::Inputs(inputs) => drop(inputs.take()),
+        Started::Sealed(sealed) => drop(sealed.take()),
+    }
     rustler::types::atom::ok()
 }
 
