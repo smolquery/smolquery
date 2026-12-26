@@ -201,6 +201,7 @@ builds with the Rust version `rust-toolchain.toml` pins.
 
 ```sh
 mise install      # or asdf install
+rustup toolchain install   # the pinned Rust; before the first compile
 mix deps.get
 mix assets.setup  # once — the web UI asset toolchain (tailwind + esbuild)
 iex -S mix

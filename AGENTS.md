@@ -13,6 +13,9 @@ project tracker (see below), not in local markdown.
   non-mutating superset CI runs (adds format/unused-deps checks, `deps.audit`,
   `hex.audit`, and structural checks via `reach.check --arch --smells`); it
   must pass before a PR is green. `mix dialyzer` runs as its own CI job.
+- `native/` holds the Rust crates that `mix compile` builds through Rustler. In
+  each crate you touch, run `cargo fmt --check`, `cargo clippy --all-targets --
+  -D warnings` and `cargo test`; CI runs them after `mix ci`.
 - Plans and tasks live in the **smolquery-pm tracker** (a smolsqls database) —
   use the `smolquery-pm` skill. Don't create `.plans/*.md` files here.
 - Services talk only through client modules; never reach into another

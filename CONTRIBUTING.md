@@ -17,8 +17,11 @@ mix test        # fast suite; add --include integration for everything
 ```
 
 `mix compile` also builds the Rust crates in `native/`. Install
-[rustup](https://rustup.rs) for that: it takes the version from
-[`rust-toolchain.toml`](rust-toolchain.toml), here and in CI.
+[rustup](https://rustup.rs) for that, and run `rustup toolchain install` once
+before the first compile. It takes the version from
+[`rust-toolchain.toml`](rust-toolchain.toml), here and in CI. Without that step
+the crates are built at once and each build installs the same version, which
+fails; compiling again then works.
 
 Pin the toolchain rather than relying on a system Erlang: a Homebrew `erl` ahead
 of mise's on `PATH` builds against a different OTP than CI, and the failures that
