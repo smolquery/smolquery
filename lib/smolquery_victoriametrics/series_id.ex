@@ -24,7 +24,7 @@ defmodule SmolqueryVictoriaMetrics.SeriesId do
   the id modulo 24. The label row that `until` stands in speaks for the
   48 hours before it, so a series writes its labels about once a day, and the
   series of a node do it in 24 groups instead of all at midnight.
-  `described/2` and `listed/2` are the bounds on `until` for a time range.
+  `described/2` gives the bounds on `until` for a time range.
   """
 
   alias SmolqueryVictoriaMetrics.Write
@@ -99,15 +99,6 @@ defmodule SmolqueryVictoriaMetrics.SeriesId do
   """
   @spec described(integer(), integer()) :: {integer(), integer()}
   def described(from_ms, to_ms), do: {from_ms, min(to_ms + 2 * @day_ms, @last_ms)}
-
-  @doc """
-  The bounds on `until` of the label rows written for samples in
-  `[from_ms, to_ms]`, for a list of labels or series: greater than the first,
-  at most the second. A sample more than a day older than the row that
-  describes it is not found by them.
-  """
-  @spec listed(integer(), integer()) :: {integer(), integer()}
-  def listed(from_ms, to_ms), do: {from_ms, min(to_ms + @day_ms, @last_ms)}
 
   @spec prefix(String.t()) :: bitstring()
   defp prefix(name) do

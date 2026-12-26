@@ -82,18 +82,15 @@ defmodule SmolqueryVictoriaMetrics.SeriesIdTest do
     end
   end
 
-  test "described/2 and listed/2 hold the row of every sample in the range" do
+  test "described/2 holds the row of every sample in the range, and the one a day later" do
     for id <- 0..23, ts <- [@t0, @t0 + 30 * 60_000, @t0 + 2 * @hour] do
       until = SeriesId.until(id, ts)
 
-      for bounds <- [SeriesId.described(@t0, ts), SeriesId.listed(@t0, ts)] do
-        {after_ms, up_to_ms} = bounds
-        assert until > after_ms and until <= up_to_ms
-      end
+      {after_ms, up_to_ms} = SeriesId.described(@t0, ts)
+      assert until > after_ms and until + @day <= up_to_ms
     end
 
     assert {@t0, last} = SeriesId.described(@t0, 253_402_300_799_999)
     assert last == 253_402_300_799_999
-    assert SeriesId.listed(@t0, last) == {@t0, last}
   end
 end

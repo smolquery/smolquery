@@ -30,11 +30,13 @@ defmodule SmolqueryVictoriaMetrics.Labels do
   Where the labels are stored once for each series
   (`SmolqueryVictoriaMetrics.Tables`), the same statements read
   `metrics.samples_series` alone, with `until` in the place of `ts`
-  (`SmolqueryVictoriaMetrics.SeriesId.listed/2`), and a list reads both tables
-  while both exist. A label row speaks for a day, so such a list names every
-  series with a sample in the range, and also those whose last sample is less
-  than a day older than the range, or whose first one is less than a day
-  younger. VictoriaMetrics answers by the UTC day too.
+  (`SmolqueryVictoriaMetrics.SeriesId.described/2`), and a list reads both tables
+  while both exist. The rows are those that a query for the same range finds its
+  samples by, so a list names every series that the query finds. A row speaks for
+  48 hours and does not say when in them the samples are, so the list also names
+  a series whose last sample is up to a day older than the range, or whose first
+  one is up to two days younger. VictoriaMetrics is no more exact than a day
+  either.
 
   ## Cost and bounds
 
@@ -84,7 +86,7 @@ defmodule SmolqueryVictoriaMetrics.Labels do
     bounds =
       case source do
         :samples -> Samples.between("ts", from_ms, to_ms)
-        :points -> Samples.until(:listed, range)
+        :points -> Samples.until(range)
       end
 
     with {:ok, bounds} <- bounds, do: Samples.matching(selector, params, bounds)

@@ -113,7 +113,7 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
       assert listed(stack, {boundary, boundary}) == {:ok, ["a"]}
     end
 
-    test "a row speaks for the 48 hours before it, and is listed for 24", context do
+    test "a row speaks for the 48 hours before it, for a query and for a list", context do
       %{stack: stack, id: id, labels: labels, boundary: boundary} = context
       row = VictoriaMetricsStack.described(id, "up", labels, boundary)
       :ok = VictoriaMetricsStack.write_label_row(stack, row)
@@ -129,10 +129,21 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
                []
              ]
 
-      assert listed(stack, {first, first}) == {:ok, []}
-      assert listed(stack, {boundary - @day, boundary - @day}) == {:ok, ["a"]}
-      assert listed(stack, {boundary - 1, boundary - 1}) == {:ok, ["a"]}
-      assert listed(stack, {boundary, boundary}) == {:ok, []}
+      assert Enum.map(times, &listed(stack, {&1, &1})) ==
+               [{:ok, []}, {:ok, ["a"]}, {:ok, ["a"]}, {:ok, ["a"]}, {:ok, []}]
+    end
+
+    test "a list names a series whose older samples came after the newer ones", context do
+      %{stack: stack, boundary: boundary} = context
+      up = &[{%{"__name__" => "up", "job" => "late"}, [{&1, 1.0}]}]
+      :ok = VictoriaMetricsStack.write(stack, up.(boundary))
+      :ok = VictoriaMetricsStack.write(stack, up.(boundary - @day))
+      range = {boundary - @day - @hour, boundary - @day + @hour}
+
+      assert {:ok, [_one_series]} = Samples.select(stack.runtime, selector("up"), range)
+      assert listed(stack, range) == {:ok, ["late"]}
+      assert {:ok, series} = Samples.series(stack.runtime, selector("up"), range)
+      assert [%{labels: %{"job" => "late"}}] = Map.values(series)
     end
   end
 

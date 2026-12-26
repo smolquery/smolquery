@@ -229,16 +229,12 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   end
 
   @doc """
-  The bounds on `until` of the label rows for the samples in `[from_ms, to_ms]`:
-  `:described` finds every row that speaks for one of them, `:listed` the rows
-  written for them (`SmolqueryVictoriaMetrics.SeriesId`).
+  The bounds on `until` of the label rows that speak for a sample in
+  `[from_ms, to_ms]` (`SmolqueryVictoriaMetrics.SeriesId.described/2`).
   """
-  @spec until(:described | :listed, {integer(), integer()}) ::
-          {:ok, bounds()} | {:error, reason()}
-  def until(:described, {from_ms, to_ms}), do: until(SeriesId.described(from_ms, to_ms))
-  def until(:listed, {from_ms, to_ms}), do: until(SeriesId.listed(from_ms, to_ms))
-
-  defp until(range), do: range(range, &"until > #{&1} AND until <= #{&2}")
+  @spec until({integer(), integer()}) :: {:ok, bounds()} | {:error, reason()}
+  def until({from_ms, to_ms}),
+    do: range(SeriesId.described(from_ms, to_ms), &"until > #{&1} AND until <= #{&2}")
 
   defp range({from_ms, to_ms}, sql) do
     with {:ok, from} <- time(max(from_ms, 0)),
@@ -256,7 +252,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   @spec described(Runtime.t(), MetricExpr.t(), {integer(), integer()}, [String.t()], [term()]) ::
           {:ok, String.t(), [term()]} | {:error, reason()}
   def described(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}, columns, params) do
-    with {:ok, until} <- until(:described, {from_ms, to_ms}),
+    with {:ok, until} <- until({from_ms, to_ms}),
          {:ok, between} <- between("ts", from_ms, to_ms),
          {:ok, labels, params} <- matching(expr, params, until),
          {:ok, times, params} <- matching(nil, params, between) do
@@ -305,7 +301,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   end
 
   def series_query(%Runtime{} = runtime, %MetricExpr{} = expr, range, [:points]) do
-    with {:ok, until} <- until(:listed, range),
+    with {:ok, until} <- until(range),
          {:ok, predicate, params} <- matching(expr, [], until) do
       {:ok,
        "SELECT series, #{@series_columns} FROM #{Tables.series(runtime)} " <>
@@ -315,7 +311,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
 
   def series_query(runtime, expr, {from_ms, to_ms} = range, [:samples, :points]) do
     with {:ok, old, params} <- where(expr, from_ms, to_ms),
-         {:ok, until} <- until(:listed, range),
+         {:ok, until} <- until(range),
          {:ok, new, params} <- matching(expr, params, until) do
       {:ok,
        "WITH old_series AS (SELECT series AS old, #{@series_columns} " <>
