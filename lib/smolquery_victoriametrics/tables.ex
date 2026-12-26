@@ -17,7 +17,11 @@ defmodule SmolqueryVictoriaMetrics.Tables do
   and the tables are listed again only when it has moved.
 
   `:points` exists when both of its tables do. The writer creates them before
-  the first sample.
+  the first sample, the one with the labels first. So samples without that one
+  mean that somebody dropped it, and they are in no answer without it. An answer
+  that leaves them out looks like a sender that has stopped, so `readable/1` is
+  then an error. A node that writes creates the table again within a minute
+  (`SmolqueryVictoriaMetrics.LabelCheck`).
 
   `definitions/2` is the one place that says what the tables look like. The
   writers create them from it with `create/2`, and the queries rely on it.
@@ -50,14 +54,20 @@ defmodule SmolqueryVictoriaMetrics.Tables do
 
   @type source :: :samples | :points
 
+  @typedoc "Why no query can be answered."
+  @type unreadable ::
+          {:catalog_unavailable, term()} | {:labels_missing, String.t(), String.t()}
+
   @typedoc "A table, its columns, and the columns it is clustered by."
   @type definition :: {Catalog.table_ref(), Schema.t(), [String.t()]}
 
   @doc """
   The sources a query of `runtime` reads: those that exist, the old one first,
   and the old one when none does, which the query service then finds missing.
+  `{:error, {:labels_missing, series, points}}`, with the names of the two tables,
+  when there are samples whose labels are gone.
   """
-  @spec readable(Runtime.t()) :: {:ok, [source(), ...]} | {:error, {:catalog_unavailable, term()}}
+  @spec readable(Runtime.t()) :: {:ok, [source(), ...]} | {:error, unreadable()}
   def readable(%Runtime{name: name, table: table} = runtime) do
     key = {__MODULE__, name, table}
 
@@ -70,21 +80,32 @@ defmodule SmolqueryVictoriaMetrics.Tables do
   end
 
   @spec remember(Runtime.t(), term(), non_neg_integer()) ::
-          {:ok, [source(), ...]} | {:error, {:catalog_unavailable, term()}}
-  defp remember(%Runtime{table: {dataset, table}} = runtime, key, version) do
-    with {:ok, names} <- answered(Catalog.list_tables(runtime.catalog, dataset)) do
-      {_dataset, points} = Runtime.points_table(runtime)
-      {_dataset, series} = Runtime.series_table(runtime)
-
-      sources =
-        case {table in names, points in names and series in names} do
-          {true, true} -> [:samples, :points]
-          {false, true} -> [:points]
-          {_samples?, false} -> [:samples]
-        end
-
+          {:ok, [source(), ...]} | {:error, unreadable()}
+  defp remember(%Runtime{table: {dataset, _table}} = runtime, key, version) do
+    with {:ok, names} <- answered(Catalog.list_tables(runtime.catalog, dataset)),
+         {:ok, sources} <- sources(runtime, names) do
       :persistent_term.put(key, {version, sources})
       {:ok, sources}
+    end
+  end
+
+  @spec sources(Runtime.t(), [String.t()]) :: {:ok, [source(), ...]} | {:error, unreadable()}
+  defp sources(%Runtime{table: {dataset, table}} = runtime, names) do
+    {_dataset, points} = Runtime.points_table(runtime)
+    {_dataset, series} = Runtime.series_table(runtime)
+
+    case {table in names, points in names, series in names} do
+      {_samples?, true, false} ->
+        {:error, {:labels_missing, "#{dataset}.#{series}", "#{dataset}.#{points}"}}
+
+      {true, true, true} ->
+        {:ok, [:samples, :points]}
+
+      {false, true, true} ->
+        {:ok, [:points]}
+
+      {_samples?, false, _series?} ->
+        {:ok, [:samples]}
     end
   end
 

@@ -39,19 +39,48 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
       end
     end
 
-    test "points without their labels are not read, and no table at all is the old one",
+    test "labels without their points are not read, and no table at all is the old one",
          context do
       stack = VictoriaMetricsStack.start(context)
       [series, points] = VictoriaMetricsStack.tables(:points)
-      :ok = VictoriaMetricsStack.create_table(stack.catalog, points)
+      :ok = VictoriaMetricsStack.create_table(stack.catalog, series)
 
       assert Tables.readable(stack.runtime) == {:ok, [:samples]}
 
       assert Tables.readable(%{stack.runtime | table: {"nowhere", "samples"}}) ==
                {:ok, [:samples]}
 
-      :ok = VictoriaMetricsStack.create_table(stack.catalog, series)
+      :ok = VictoriaMetricsStack.create_table(stack.catalog, points)
       assert Tables.readable(stack.runtime) == {:ok, [:samples, :points]}
+    end
+
+    test "points without their labels are an error, until the label table is back", context do
+      for layout <- [:samples, :none] do
+        stack = VictoriaMetricsStack.start(context, layout: layout)
+        [series, points] = VictoriaMetricsStack.tables(:points)
+        if layout == :none, do: :ok = Catalog.create_dataset(stack.catalog, "metrics")
+        :ok = VictoriaMetricsStack.create_table(stack.catalog, points)
+
+        for path <- [
+              "query?query=up",
+              "query?query=sum(rate(up[5m]))",
+              "query_range?query=up&start=#{@t0}&end=#{@t0 + 60}&step=15",
+              "series?match[]=up",
+              "labels",
+              "label/job/values"
+            ] do
+          response = VictoriaMetricsStack.request(stack, :get, "/api/v1/" <> path)
+          assert response.status == 503
+
+          assert %{"errorType" => "unavailable", "error" => text} =
+                   JSON.decode!(response.resp_body)
+
+          assert text =~ "metrics.samples_series is missing"
+        end
+
+        :ok = VictoriaMetricsStack.create_table(stack.catalog, series)
+        assert VictoriaMetricsStack.request(stack, :get, "/api/v1/query?query=up").status == 200
+      end
     end
 
     test "a catalog that does not answer is an error, not an empty answer", context do
