@@ -1,5 +1,6 @@
 //! The columns of a sealed file.
 
+use parquet::basic::Type as PhysicalType;
 use rustler::NifUnitEnum;
 
 /// What a column holds. Every kind is 64 bits wide, and this crate moves the
@@ -9,6 +10,15 @@ pub enum Kind {
     Int64,
     Timestamp,
     Float64,
+}
+
+impl Kind {
+    pub fn physical(self) -> PhysicalType {
+        match self {
+            Kind::Int64 | Kind::Timestamp => PhysicalType::INT64,
+            Kind::Float64 => PhysicalType::DOUBLE,
+        }
+    }
 }
 
 pub struct Column {

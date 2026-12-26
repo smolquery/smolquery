@@ -3,35 +3,50 @@ defmodule Smolquery.Segments.PackedSeal do
   Turns many segments of 64-bit columns into one sorted Parquet file, in Rust
   (`native/packed_seal`), without DuckDB.
 
-  It is an external sort. `add/3` decodes one segment after the other. Each
-  time 16 MiB of rows are decoded they are sorted and written as a *run* to a
-  scratch file. `create/3` starts the merge of all runs, and each
-  `write_row_group/1` writes one row group of the output.
-
-  ## Memory
-
-  First 16 MiB of rows and one segment more, then one row group, which is 8 MiB
-  for each column at 1,048,576 rows, and 192 KiB for each run. The runs are the
-  only part that grows with the claim, by little: 100 million rows of three
-  columns are 143 runs and add 27 MiB. A seal of 5.3 million rows adds 41 MB to
-  the footprint of a node. The crate gives its large buffers back to the system
-  at once, so the seal leaves none behind.
+  It is an external sort. The inputs are decoded one after the other. Each time
+  16 MiB of rows are decoded they are sorted and written as a *run* to a scratch
+  file. `create/3` starts the merge of all runs, and each `write_row_group/1`
+  writes one row group of the output.
 
   ## Inputs
 
-  A segment may be written by `Smolquery.Segments.ColumnarWriter` or by DuckDB,
-  in any order of rows. Its columns must hold no null. A segment that is
+  `add/3` takes a segment as a binary, for the small ones of the hot tier.
+  `add_file/3` takes one by its path, for sealed files of up to a gigabyte. It
+  only opens the file, and then each `read_run/1` reads until one run is full.
+
+  A segment may be written by this module, by
+  `Smolquery.Segments.ColumnarWriter` or by DuckDB, in any order of rows. A
+  column that may be null is taken as long as it holds no null. A segment that is
   compressed with LZ4 is refused as `:unsupported_codec`.
+
+  ## Memory
+
+  First 16 MiB of rows and what an input holds: the whole segment for `add/3`,
+  one page of each column for a file, and never one of its row groups. A page is
+  4 MiB in files of this module and up to a whole column of a row group in files
+  of DuckDB, 8 MiB. Then one row group, which is 8 MiB for each column at
+  1,048,576 rows, and 192 KiB for each run. The runs are the only part that grows
+  with the inputs, by little: 100 million rows of three columns are 143 runs and
+  add 27 MiB. A seal of 5.3 million rows adds 41 MB to the footprint of a node.
+  The crate gives its large buffers back to the system at once, so the seal
+  leaves none behind.
 
   ## Failures
 
   Every function runs on a dirty I/O scheduler, for the time of one run or one
   row group. A node has as many dirty CPU schedulers as CPUs, and remote write
   decodes on them: with two CPUs, two seals there made a decode wait up to 240 ms.
-  One that fails answers `{:error, message}`, and one that panics
+  One that fails answers `{:error, reason}`, and one that panics
   raises. Either ends the seal: its files are closed and a later call answers an
   error. The scratch file loses its name when it is opened, so nothing is left
   of it, also when the node is killed.
+
+  A segment whose bytes are wrong is `{:damaged, message}`, also when the reader
+  of the pages panics on them. An error of the system, such as a full disk, is a
+  message alone, because it says nothing about the segment.
+
+  The files stay open as long as someone holds the inputs. A process that gives
+  up between two calls and lives on has to call `close/1`.
   """
 
   use Rustler, otp_app: :smolquery, crate: "packed_seal", mode: :release
@@ -49,6 +64,9 @@ defmodule Smolquery.Segments.PackedSeal do
           page_bytes: pos_integer() | nil
         }
 
+  @typedoc "Why an input was not read."
+  @type read_error :: :unsupported_codec | {:damaged, String.t()} | String.t()
+
   @opaque inputs :: reference()
   @opaque output :: reference()
 
@@ -65,8 +83,31 @@ defmodule Smolquery.Segments.PackedSeal do
   are the names of the columns in this file, in the order given to `open/3`.
   """
   @spec add(inputs(), binary(), [String.t()]) ::
-          {:ok, non_neg_integer()} | {:error, String.t() | :unsupported_codec}
+          {:ok, non_neg_integer()} | {:error, read_error()}
   def add(_inputs, _segment, _names), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Opens the Parquet file at `path` as the next input and answers the number of
+  its rows. `read_run/1` has to read them before anything else is added. `names`
+  are as for `add/3`.
+  """
+  @spec add_file(inputs(), Path.t(), [String.t()]) ::
+          {:ok, non_neg_integer()} | {:error, read_error()}
+  def add_file(_inputs, _path, _names), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Reads the open file until a run is full. `:done` means that the file has
+  ended and is closed.
+  """
+  @spec read_run(inputs()) :: {:ok, :more | :done} | {:error, read_error()}
+  def read_run(_inputs), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Gives up the inputs: closes their files and frees the scratch file. Does
+  nothing when the seal has ended or its output was created.
+  """
+  @spec close(inputs()) :: :ok
+  def close(_inputs), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "Ends the inputs and creates the output at `path`."
   @spec create(inputs(), Path.t(), options()) :: {:ok, output()} | {:error, String.t()}

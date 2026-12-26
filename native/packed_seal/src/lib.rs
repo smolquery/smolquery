@@ -1,8 +1,8 @@
 //! Turns many Parquet segments of 64-bit columns into one sorted Parquet file,
 //! for `Smolquery.Segments.PackedSeal`.
 //!
-//! An external sort: the rows of a few segments at a time become a sorted run
-//! in a scratch file, then all runs are merged, one row group at a time.
+//! An external sort: 16 MiB of rows at a time become a sorted run in a scratch
+//! file, then all runs are merged, one row group at a time.
 
 mod column;
 mod input;
@@ -12,10 +12,13 @@ mod runs;
 
 use bytes::Bytes;
 use column::{Column, Kind, Rows};
+use input::{ReadError, Segment};
 use output::{Options, Output};
+use parquet::file::reader::ChunkReader;
 use runs::{Merge, Runs};
-use rustler::{Binary, NifUnitEnum, NifUntaggedEnum, ResourceArc};
+use rustler::{Atom, Binary, NifUnitEnum, ResourceArc};
 use std::fmt::Display;
+use std::fs::File;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -32,6 +35,7 @@ struct Gathering {
     run_rows: usize,
     runs: Runs,
     rows: usize,
+    file: Option<Segment<File>>,
 }
 
 struct Writing {
@@ -54,28 +58,10 @@ impl rustler::Resource for Inputs {}
 #[rustler::resource_impl]
 impl rustler::Resource for Sealed {}
 
-#[derive(NifUnitEnum)]
+#[derive(PartialEq, NifUnitEnum)]
 enum Progress {
     More,
     Done,
-}
-
-#[derive(NifUnitEnum)]
-enum Refusal {
-    UnsupportedCodec,
-}
-
-/// Why a segment was not added.
-#[derive(NifUntaggedEnum)]
-enum AddError {
-    Refused(Refusal),
-    Failed(String),
-}
-
-impl From<String> for AddError {
-    fn from(message: String) -> AddError {
-        AddError::Failed(message)
-    }
 }
 
 impl<T> Slot<T> {
@@ -131,28 +117,87 @@ fn open(
         run_rows,
         runs,
         rows: 0,
+        file: None,
     }))
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn add(inputs: ResourceArc<Inputs>, file: Binary, names: Vec<String>) -> Result<usize, AddError> {
+fn add(
+    inputs: ResourceArc<Inputs>,
+    segment: Binary,
+    names: Vec<String>,
+) -> Result<usize, ReadError> {
     let mut state = inputs.take()?;
-    let before = state.waiting[0].len();
-    let file = Bytes::copy_from_slice(&file);
-    if !input::is_readable(&file).map_err(text)? {
-        return Err(AddError::Refused(Refusal::UnsupportedCodec));
-    }
-    let added = input::append(file, &state.columns, &names, &mut state.waiting).map_err(text)?;
-    state.rows += added;
-    state.look_for_nan(before);
-    if state.waiting[0].len() >= state.run_rows {
-        state.write_run()?;
+    let segment = Bytes::copy_from_slice(&segment);
+    let mut segment = Segment::open(segment, &state.columns, &names)?;
+    while state.fill_run(&mut segment)? == Progress::More {}
+    inputs.put_back(state);
+    segment.row_count()
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn add_file(
+    inputs: ResourceArc<Inputs>,
+    path: String,
+    names: Vec<String>,
+) -> Result<usize, ReadError> {
+    let mut state = inputs.take()?;
+    state.expect_no_open_file()?;
+    let file = File::open(&path).map_err(text)?;
+    let segment = Segment::open(file, &state.columns, &names)?;
+    let rows = segment.row_count()?;
+    state.file = Some(segment);
+    inputs.put_back(state);
+    Ok(rows)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn read_run(inputs: ResourceArc<Inputs>) -> Result<Progress, ReadError> {
+    let mut state = inputs.take()?;
+    let mut segment = state
+        .file
+        .take()
+        .ok_or_else(|| "no file is open".to_string())?;
+    let progress = state.fill_run(&mut segment)?;
+    if progress == Progress::More {
+        state.file = Some(segment);
     }
     inputs.put_back(state);
-    Ok(added)
+    Ok(progress)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn close(inputs: ResourceArc<Inputs>) -> Atom {
+    drop(inputs.take());
+    rustler::types::atom::ok()
 }
 
 impl Gathering {
+    /// Reads `segment` until a run is full, and writes that run, or until the
+    /// segment ends. So fewer rows than a run always wait.
+    fn fill_run<F: ChunkReader + 'static>(
+        &mut self,
+        segment: &mut Segment<F>,
+    ) -> Result<Progress, ReadError> {
+        let before = self.waiting[0].len();
+        let room = self.run_rows - before;
+        let read = segment.read(&self.columns, &mut self.waiting, room)?;
+        self.rows += read;
+        self.look_for_nan(before);
+        if read < room {
+            return Ok(Progress::Done);
+        }
+        self.write_run()?;
+        Ok(Progress::More)
+    }
+
+    fn expect_no_open_file(&self) -> Result<(), String> {
+        match self.file {
+            Some(_) => Err("a file was not read to its end".into()),
+            None => Ok(()),
+        }
+    }
+
     fn look_for_nan(&mut self, from: usize) {
         for ((column, has_nan), values) in self
             .columns
@@ -181,6 +226,7 @@ fn create(
     options: Options,
 ) -> Result<ResourceArc<Sealed>, String> {
     let mut state = inputs.take()?;
+    state.expect_no_open_file()?;
     state.write_run()?;
     let Gathering {
         columns,

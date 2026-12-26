@@ -125,14 +125,14 @@ defmodule Smolquery.Segments.PackedSealTest do
       {:ok, inputs} = open(dir)
 
       assert {:error, error} = PackedSeal.add(inputs, File.read!(path), @names)
-      assert error =~ message
+      assert said(error) =~ message
       assert PackedSeal.add(inputs, File.read!(path), @names) == {:error, "this seal has ended"}
     end
 
     [whole] = write_segments([[{1, 1, 1}]], dir)
     {:ok, inputs} = open(dir)
 
-    assert {:error, _message} =
+    assert {:error, {:damaged, _message}} =
              PackedSeal.add(inputs, binary_part(File.read!(whole), 0, 60), @names)
   end
 
@@ -156,8 +156,111 @@ defmodule Smolquery.Segments.PackedSealTest do
     {:ok, inputs} =
       PackedSeal.open([{"value", :float64, 1}, {"id", :int64, 2}], [1], scratch(dir))
 
-    assert {:error, message} = PackedSeal.add(inputs, file, ["value", "id"])
+    assert {:error, {:damaged, message}} = PackedSeal.add(inputs, file, ["value", "id"])
     assert message =~ "in #{2 ** 45} rows"
+  end
+
+  test "a footer that names fewer rows than there are is an error", %{tmp_dir: dir} do
+    ids = <<1::little-64, 2::little-64>>
+    elements = [%{name: "id", type: :int64, converted: :int_64, field_id: 1}]
+    pages = [%{name: "id", type: :int64, page: ids, min: <<1::little-64>>, max: <<2::little-64>>}]
+    path = Path.join(dir, "short.parquet")
+    File.write!(path, footer_names(ParquetFile.encode(elements, [{2, pages}], {:zstd, 1}), 2, 1))
+
+    {:ok, inputs} = PackedSeal.open([{"id", :int64, 1}], [0], scratch(dir))
+    assert PackedSeal.add_file(inputs, path, ["id"]) == {:ok, 1}
+    assert {:error, {:damaged, message}} = PackedSeal.read_run(inputs)
+    assert message =~ "more than 1 values in 1 rows"
+  end
+
+  describe "a file, read by its path" do
+    test "gives the rows of the same segments as binaries, over runs and row groups",
+         %{tmp_dir: dir} do
+      path = Path.join(dir, "large.parquet")
+      other = Path.join(dir, "other.parquet")
+
+      for {file, count, seed, options} <- [
+            {path, 1_000_000, 3, "ROW_GROUP_SIZE 300000, COMPRESSION ZSTD"},
+            {other, 1_200_000, 7, "ROW_GROUP_SIZE 122880, COMPRESSION SNAPPY"}
+          ] do
+        select =
+          "SELECT (i * #{seed}) % 1000 AS series, " <>
+            "'2026-01-01'::TIMESTAMP + to_microseconds(i * #{seed}) AS ts, i / 3 AS value " <>
+            "FROM range(#{count}) t(i)"
+
+        Engine.query!(@engine, "COPY (#{select}) TO '#{file}' (FORMAT PARQUET, #{options})", [])
+      end
+
+      {:ok, inputs} = open(dir)
+      assert PackedSeal.add_file(inputs, path, @names) == {:ok, 1_000_000}
+      assert read_runs(inputs) == 1
+      assert PackedSeal.add_file(inputs, other, @names) == {:ok, 1_200_000}
+      assert read_runs(inputs) == 2
+
+      sealed = Path.join(dir, "sealed.parquet")
+      {:ok, output} = PackedSeal.create(inputs, sealed, @options)
+      write_all(output)
+
+      assert group_rows(sealed) == [1_048_576, 1_048_576, 102_848]
+      assert_as_duckdb([path, other], sealed, dir)
+    end
+
+    test "must be read to its end before anything follows it", %{tmp_dir: dir} do
+      [path] = write_segments([[{1, 1, 1}]], dir)
+      sealed = Path.join(dir, "sealed.parquet")
+
+      for next <- [
+            &PackedSeal.add_file(&1, path, @names),
+            &PackedSeal.create(&1, sealed, @options)
+          ] do
+        {:ok, inputs} = open(dir)
+        {:ok, 1} = PackedSeal.add_file(inputs, path, @names)
+        assert next.(inputs) == {:error, "a file was not read to its end"}
+      end
+
+      {:ok, inputs} = open(dir)
+      assert PackedSeal.read_run(inputs) == {:error, "no file is open"}
+      refute File.exists?(sealed)
+    end
+
+    test "that is cut or has a damaged page is damaged, one that is gone is not",
+         %{tmp_dir: dir} do
+      path = Path.join(dir, "whole.parquet")
+
+      rows =
+        "SELECT i AS series, now()::TIMESTAMP AS ts, random() AS value FROM range(100000) t(i)"
+
+      Engine.query!(@engine, "COPY (#{rows}) TO '#{path}' (FORMAT PARQUET)", [])
+      whole = File.read!(path)
+
+      File.write!(path, binary_part(whole, 0, div(byte_size(whole), 2)))
+      {:ok, inputs} = open(dir)
+      assert {:error, {:damaged, _message}} = PackedSeal.add_file(inputs, path, @names)
+
+      <<"PAR1", _page_header::binary-size(64), pages::binary>> = whole
+      File.write!(path, ["PAR1", :binary.copy(<<255>>, 64), pages])
+      {:ok, inputs} = open(dir)
+      assert {:ok, 100_000} = PackedSeal.add_file(inputs, path, @names)
+      assert {:error, {:damaged, _message}} = PackedSeal.read_run(inputs)
+      assert PackedSeal.read_run(inputs) == {:error, "this seal has ended"}
+
+      File.rm!(path)
+      {:ok, inputs} = open(dir)
+      assert {:error, message} = PackedSeal.add_file(inputs, path, @names)
+      assert message =~ "No such file"
+    end
+
+    test "is closed with the inputs, and closing twice is harmless", %{tmp_dir: dir} do
+      [path] = write_segments([[{1, 1, 1}]], dir)
+      {:ok, inputs} = open(dir)
+      {:ok, 1} = PackedSeal.add_file(inputs, path, @names)
+      assert open_files(dir) != []
+
+      assert PackedSeal.close(inputs) == :ok
+      assert open_files(dir) == []
+      assert PackedSeal.close(inputs) == :ok
+      assert PackedSeal.read_run(inputs) == {:error, "this seal has ended"}
+    end
   end
 
   test "leaves no scratch file, and takes one away that a kill left", %{tmp_dir: dir} do
@@ -186,6 +289,43 @@ defmodule Smolquery.Segments.PackedSealTest do
     {:ok, output} = PackedSeal.create(inputs, sealed, options)
     write_all(output)
     sealed
+  end
+
+  defp said({:damaged, message}), do: message
+  defp said(message), do: message
+
+  defp read_runs(inputs, full \\ 0) do
+    case PackedSeal.read_run(inputs) do
+      {:ok, :more} -> read_runs(inputs, full + 1)
+      {:ok, :done} -> full
+    end
+  end
+
+  defp open_files(dir) do
+    case File.ls("/proc/self/fd") do
+      {:ok, descriptors} ->
+        for descriptor <- descriptors,
+            {:ok, path} <- [File.read_link("/proc/self/fd/#{descriptor}")],
+            String.contains?(path, dir),
+            do: path
+
+      {:error, :enoent} ->
+        {listed, _status} = System.cmd("lsof", ["-p", System.pid(), "-Fn"])
+        for "n" <> path <- String.split(listed, "\n"), String.contains?(path, dir), do: path
+    end
+  end
+
+  defp footer_names(file, rows, claimed) do
+    file = IO.iodata_to_binary(file)
+    footer_at = byte_size(file) - 8 - footer_length(file)
+    <<pages::binary-size(^footer_at), footer::binary>> = file
+
+    [pages, :binary.replace(footer, <<0x16, rows * 2>>, <<0x16, claimed * 2>>, [:global])]
+  end
+
+  defp footer_length(file) do
+    <<length::little-32, "PAR1">> = binary_part(file, byte_size(file), -8)
+    length
   end
 
   defp write_all(output) do

@@ -2,8 +2,7 @@
 
 use crate::column::{Column, Kind, Rows};
 use parquet::basic::{
-    Compression, ConvertedType, GzipLevel, LogicalType, Repetition, TimeUnit, Type as PhysicalType,
-    ZstdLevel,
+    Compression, ConvertedType, GzipLevel, LogicalType, Repetition, TimeUnit, ZstdLevel,
 };
 use parquet::data_type::{DoubleType, Int64Type};
 use parquet::errors::Result;
@@ -126,11 +125,7 @@ fn schema(columns: &[Column]) -> Result<Type> {
 }
 
 fn field(column: &Column) -> Result<Type> {
-    let physical = match column.kind {
-        Kind::Int64 | Kind::Timestamp => PhysicalType::INT64,
-        Kind::Float64 => PhysicalType::DOUBLE,
-    };
-    let field = Type::primitive_type_builder(&column.name, physical)
+    let field = Type::primitive_type_builder(&column.name, column.kind.physical())
         .with_repetition(Repetition::REQUIRED)
         .with_id(column.field_id);
     match column.kind {

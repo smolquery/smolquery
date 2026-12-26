@@ -163,10 +163,11 @@ defmodule Smolquery.StorageService.PackedMerge do
     end
   end
 
-  @spec native({:ok, result} | {:error, String.t() | :unsupported_codec}) ::
+  @spec native({:ok, result} | {:error, PackedSeal.read_error()}) ::
           {:ok, result} | {:error, {:packed_seal_failed, String.t()} | :unsupported_codec}
         when result: term()
   defp native({:ok, result}), do: {:ok, result}
   defp native({:error, :unsupported_codec}), do: {:error, :unsupported_codec}
+  defp native({:error, {:damaged, message}}), do: {:error, {:packed_seal_failed, message}}
   defp native({:error, message}), do: {:error, {:packed_seal_failed, message}}
 end
