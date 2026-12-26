@@ -22,6 +22,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
       durable label row. That is a claim about a table, and it becomes false when
       the table is dropped or loses a segment. `forget_described/1` empties the
       set, and `SmolqueryVictoriaMetrics.LabelCheck` compares it with the table.
+      Rows with another `until` than the latest are in it too, the *past rows*,
+      for a sender of history. A check does not read those and drops them, so
+      each one in use is written again once a check.
 
   ## Label rows
 
@@ -32,9 +35,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   The caller writes them and then calls `describe/2`. Until it does, every body
   that needs them lists them again, so a write that failed loses no labels. A
-  row can be listed again later: after a restart, when the set is full, or for a
-  sample more than 48 hours older than the latest one. A reader of the label
-  table has to take a row it already has.
+  row can be listed again later: after a restart, when the set is full, or after a
+  check when it does not describe the present. A reader of the label table has to
+  take a row it already has.
 
   ## Encodings
 
@@ -105,7 +108,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
     * `:max_runs`: required; the most label runs the cache holds.
     * `:max_run_bytes`: required; the most bytes of runs and their index it holds.
     * `:max_described`: required; the most series the described set holds, about
-      40 bytes each. A full set takes no more.
+      40 bytes each. A full set takes no more. It is also the most past rows, of
+      about the same size. When there are more, all of them are dropped.
 
   Half of either limit of the cache starts a new generation and frees the one
   before the last, so it holds between half and all of a limit once it has filled
@@ -125,13 +129,14 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   end
 
   @doc """
-  The label runs and their bytes, and the described series, that a memory holds,
-  and how many bodies were decoded with it.
+  The label runs and their bytes, the described series and the past rows that a
+  memory holds, and how many bodies were decoded with it.
   """
   @spec memory_stats(memory()) :: %{
           runs: non_neg_integer(),
           run_bytes: non_neg_integer(),
           described: non_neg_integer(),
+          described_past: non_neg_integer(),
           bodies: non_neg_integer()
         }
   def memory_stats(memory), do: Native.memory_stats(memory)
@@ -204,7 +209,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   @doc """
   Ends the check of `epoch`: the described set becomes what the table held, one
   native 64-bit integer a row in `series` and in `until_ms`, and what
-  `describe/2` added since `begin_check/1`.
+  `describe/2` added since `begin_check/1`. Past rows from before are gone.
 
   Answers false, and leaves the set alone, when it was emptied in between.
   Writers are held up for the exchange only, not while the new set is built.

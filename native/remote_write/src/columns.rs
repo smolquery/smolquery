@@ -197,14 +197,14 @@ impl<'a> Undecoded<'a> {
         let mut listed = HashSet::new();
         for undecoded in &self.samples {
             let series = &resolved[undecoded.run];
-            let known_ms = described.until_ms(series.id);
+            let latest_ms = described.latest_ms(series.id);
             let mut last_ms = None;
             for time_ms in columns.times_ms(undecoded.samples.clone()) {
-                let is_described = [known_ms, last_ms]
+                let is_described = [latest_ms, last_ms]
                     .into_iter()
                     .flatten()
                     .any(|until_ms| described_series::speaks_for(until_ms, time_ms));
-                if is_described {
+                if is_described || described.past_speaks_for(series.id, time_ms) {
                     continue;
                 }
 

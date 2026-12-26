@@ -93,6 +93,24 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     assert [_b, _a_again] = hot_ids(stack)
   end
 
+  test "a lost segment with rows of the past: a sender of history writes them again",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["a"], now_ms)
+    write(stack, ["a"], now_ms - 10 * @day)
+    [_present, past] = hot_ids(stack)
+    write(stack, ["a"], now_ms - 10 * @day + 1_000)
+    assert [_, _] = hot_ids(stack)
+    lose(stack, [past])
+    assert jobs_at(stack, now_ms - 10 * @day) == []
+
+    assert DescribedSeries.check(stack.columnar) == :ok
+    assert %{described: 1, described_past: 0} = RemoteWriteColumns.memory_stats(memory)
+
+    write(stack, ["a"], now_ms - 10 * @day + 2_000)
+    assert [_, _] = hot_ids(stack)
+    assert jobs_at(stack, now_ms - 10 * @day) == ["a"]
+  end
+
   test "a dropped table: it is created again, and known series write their labels again",
        %{stack: stack, now_ms: now_ms, memory: memory} do
     write(stack, ["a", "b"], now_ms - 180_000)

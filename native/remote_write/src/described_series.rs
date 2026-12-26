@@ -1,5 +1,13 @@
-//! Series id to the latest `until` for which this node knows a durable label
-//! row, shared by every process of the node.
+//! The label rows that this node knows to be durable, shared by every process of
+//! the node: for each series the latest `until`, and beside it a bounded set of
+//! rows with another `until`.
+//!
+//! The latest one describes every sample of a sender that sends the present. The
+//! *past* rows are for one that sends history, or whose clock ran ahead once. The
+//! `until` of a sample follows from its series and its time, and a row speaks for
+//! 48 hours, so only the row of that `until` and the one a day later can describe
+//! it. Two lookups tell, and only a sample that the latest `until` does not
+//! describe pays for them.
 //!
 //! This is a claim about a table, which a dropped table or a lost disk makes
 //! false. So it can be emptied (`forget`), and it is compared with the table
@@ -13,11 +21,17 @@
 //! read may have missed them. Those are kept in `added` and join what the table
 //! said.
 //!
+//! A check reads the rows that describe the present, so it cannot say anything
+//! about a past row. Its end empties that set, and a past row that was lost is
+//! written again by the next body that needs it. The price is one repeated row
+//! for each past row in use, once a check. When the set is full it is emptied
+//! too, which also only repeats rows.
+//!
 //! A full set takes no more series. Each body then lists the label rows of the
 //! ones it has no room for again, which costs time and loses nothing.
 
 use foldhash::fast::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -48,25 +62,50 @@ pub fn speaks_for(until_ms: i64, sample_ms: i64) -> bool {
 /// A label row: a series and its `until`.
 type Row = (i64, i64);
 
-/// The latest `until` of each series.
-type Untils = HashMap<i64, i64, RandomState>;
+/// Label rows that are durable. `past` holds rows of series in `latest_ms` only.
+#[derive(Default)]
+struct Rows {
+    latest_ms: HashMap<i64, i64, RandomState>,
+    past: HashSet<Row, RandomState>,
+}
 
-/// Takes a row unless the series is new and `untils` is full.
-fn insert_latest(untils: &mut Untils, max_entries: usize, (series, until_ms): Row) {
-    let has_room = untils.len() < max_entries;
-    match untils.get_mut(&series) {
-        Some(known_ms) => *known_ms = until_ms.max(*known_ms),
-        None if has_room => {
-            untils.insert(series, until_ms);
+impl Rows {
+    fn with_capacity(series: usize) -> Self {
+        Rows {
+            latest_ms: HashMap::with_capacity_and_hasher(series, RandomState::default()),
+            past: HashSet::default(),
         }
-        None => {}
+    }
+
+    /// Takes a row unless its series is new and there are `max_entries` of them.
+    fn insert(&mut self, max_entries: usize, (series, until_ms): Row) {
+        let has_room = self.latest_ms.len() < max_entries;
+        match self.latest_ms.get_mut(&series) {
+            Some(latest_ms) if until_ms == *latest_ms => {}
+            Some(latest_ms) => {
+                let past_ms = until_ms.min(*latest_ms);
+                *latest_ms = until_ms.max(*latest_ms);
+                self.insert_past(max_entries, (series, past_ms));
+            }
+            None if has_room => {
+                self.latest_ms.insert(series, until_ms);
+            }
+            None => {}
+        }
+    }
+
+    fn insert_past(&mut self, max_entries: usize, row: Row) {
+        if self.past.len() >= max_entries && !self.past.contains(&row) {
+            self.past.clear();
+        }
+        self.past.insert(row);
     }
 }
 
 #[derive(Default)]
 pub struct Described {
     epoch: u64,
-    until_ms: Untils,
+    rows: Rows,
     /// The rows added since the check that runs began. `None` when none runs.
     added: Option<Vec<Row>>,
 }
@@ -77,18 +116,29 @@ impl Described {
         self.epoch
     }
 
-    pub fn until_ms(&self, series: i64) -> Option<i64> {
-        self.until_ms.get(&series).copied()
+    pub fn latest_ms(&self, series: i64) -> Option<i64> {
+        self.rows.latest_ms.get(&series).copied()
     }
 
-    /// Whether the label row known for `series` describes a sample at each of
+    /// Whether the label rows known for `series` describe a sample at each of
     /// `times_ms`.
     #[inline]
     pub fn speaks_for_all(&self, series: i64, mut times_ms: impl Iterator<Item = i64>) -> bool {
-        match self.until_ms(series) {
-            Some(until_ms) => times_ms.all(|time_ms| speaks_for(until_ms, time_ms)),
+        match self.latest_ms(series) {
+            Some(latest_ms) => times_ms.all(|time_ms| {
+                speaks_for(latest_ms, time_ms) || self.past_speaks_for(series, time_ms)
+            }),
             None => times_ms.next().is_none(),
         }
+    }
+
+    /// Whether a past row of `series` describes a sample at `time_ms`.
+    #[cold]
+    pub fn past_speaks_for(&self, series: i64, time_ms: i64) -> bool {
+        let first_ms = until_ms(series, time_ms);
+        [first_ms, first_ms + DAY_MS]
+            .into_iter()
+            .any(|until_ms| self.rows.past.contains(&(series, until_ms)))
     }
 }
 
@@ -142,7 +192,7 @@ impl DescribedSeries {
             return;
         }
         for row in rows {
-            insert_latest(&mut described.until_ms, self.max_entries, *row);
+            described.rows.insert(self.max_entries, *row);
         }
         if let Some(added) = &mut described.added {
             added.extend_from_slice(rows);
@@ -153,7 +203,7 @@ impl DescribedSeries {
         let mut described = self.write();
         described.epoch += 1;
         described.added = None;
-        let forgotten = std::mem::take(&mut described.until_ms);
+        let forgotten = std::mem::take(&mut described.rows);
         drop(described);
         drop(forgotten);
     }
@@ -175,13 +225,14 @@ impl DescribedSeries {
     }
 
     /// Ends the check of `epoch`: the set becomes `rows`, which the table held,
-    /// and what was added meanwhile. False when the set was emptied since, or
-    /// another check began. It then stays as it is.
+    /// and what was added meanwhile. The past rows from before are gone. False
+    /// when the set was emptied since, or another check began. It then stays as
+    /// it is.
     ///
     /// The new set is built beside the old one, and so are the rows that were
     /// added while it was built. Writers wait for the last few of them only.
     pub fn finish_check(&self, epoch: u64, rows: &[Row]) -> bool {
-        let mut untils = self.untils_of(rows);
+        let mut checked = self.rows_of(rows);
         loop {
             let mut described = self.write();
             if described.epoch != epoch {
@@ -192,9 +243,9 @@ impl DescribedSeries {
             };
             if added.len() <= FEW_ROWS {
                 for row in added {
-                    insert_latest(&mut untils, self.max_entries, row);
+                    checked.insert(self.max_entries, row);
                 }
-                let replaced = std::mem::replace(&mut described.until_ms, untils);
+                let replaced = std::mem::replace(&mut described.rows, checked);
                 drop(described);
                 drop(replaced);
                 return true;
@@ -203,7 +254,7 @@ impl DescribedSeries {
             described.added = Some(Vec::new());
             drop(described);
             for row in added {
-                insert_latest(&mut untils, self.max_entries, row);
+                checked.insert(self.max_entries, row);
             }
         }
     }
@@ -212,26 +263,28 @@ impl DescribedSeries {
     /// it holds now come first: they are the ones this node writes.
     ///
     /// It has room for a quarter more, because it grows while writers wait.
-    fn untils_of(&self, rows: &[Row]) -> Untils {
+    fn rows_of(&self, rows: &[Row]) -> Rows {
         let room = (rows.len() + rows.len() / 4).min(self.max_entries);
-        let mut untils = HashMap::with_capacity_and_hasher(room, RandomState::default());
+        let mut checked = Rows::with_capacity(room);
         if rows.len() > self.max_entries {
             for some in rows.chunks(ROWS_A_LOCK) {
                 let described = self.read();
                 for row in some {
-                    if described.until_ms.contains_key(&row.0) {
-                        insert_latest(&mut untils, self.max_entries, *row);
+                    if described.latest_ms(row.0).is_some() {
+                        checked.insert(self.max_entries, *row);
                     }
                 }
             }
         }
         for row in rows {
-            insert_latest(&mut untils, self.max_entries, *row);
+            checked.insert(self.max_entries, *row);
         }
-        untils
+        checked
     }
 
-    pub fn len(&self) -> usize {
-        self.read().until_ms.len()
+    /// The series with a known label row, and the past rows.
+    pub fn len(&self) -> (usize, usize) {
+        let described = self.read();
+        (described.rows.latest_ms.len(), described.rows.past.len())
     }
 }

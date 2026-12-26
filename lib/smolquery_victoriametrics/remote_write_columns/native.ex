@@ -21,6 +21,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
           runs: non_neg_integer(),
           run_bytes: non_neg_integer(),
           described: non_neg_integer(),
+          described_past: non_neg_integer(),
           bodies: non_neg_integer()
         }
   def memory_stats(_memory), do: :erlang.nif_error(:nif_not_loaded)

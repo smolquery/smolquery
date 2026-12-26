@@ -22,6 +22,12 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   read either, so one wrong clock does not keep the row that the present needs
   out of the set.
 
+  Rows for older samples are not read, because a sender of history is rare and
+  the table can hold any number of them. So the set forgets the ones it knew, and
+  the next body that needs one writes it again. That costs a sender of history one
+  repeated row for each series and day it sends, once a check, and repairs a lost
+  one in the same time.
+
   ## Rows that arrive meanwhile
 
   A check begins in the memory before the table is read, and claims of bodies

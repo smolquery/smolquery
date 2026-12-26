@@ -66,6 +66,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
   defp untils(%{label_rows: label_rows}),
     do: for({until_ms, _series, _name, _labels} <- label_rows, do: until_ms)
 
+  defp row_count(decoded), do: decoded |> untils() |> length()
+
   defp assert_same(memory, body) do
     expected = RemoteWriteColumnsInElixir.decode(body, :identity, @limit)
 
@@ -445,13 +447,69 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       assert RemoteWriteColumns.memory_stats(memory).described == 0
     end
 
-    test "stay few for a late sender, because the latest until is the one kept" do
+    test "of a sender of history are listed once" do
       memory = memory()
       describe!(memory, up([@now_ms]))
-      assert [_row] = untils(describe!(memory, up([@now_ms - 5 * @day])))
+      days = for ago <- 3..7, do: @now_ms - 2 * ago * @day
 
-      assert untils(decode(memory, up([@now_ms]))) == []
-      assert [_row] = untils(decode(memory, up([@now_ms - 5 * @day])))
+      assert row_count(describe!(memory, up(days))) == 5
+      assert %{described: 1, described_past: 5} = RemoteWriteColumns.memory_stats(memory)
+
+      assert untils(decode(memory, up([@now_ms | days]))) == []
+      assert untils(decode(memory, up(days) <> up([@now_ms]))) == []
+      assert untils(decode(memory, up([@now_ms - 7 * @day]))) == []
+      assert [_other] = untils(decode(memory, up([hd(days)], [{"job", "b"}])))
+      assert [_until] = untils(decode(memory, up([@now_ms - 20 * @day | days])))
+    end
+
+    test "are known to be there when a later until of the series follows" do
+      memory = memory()
+      future = @now_ms + 30 * @day
+      describe!(memory, up([@now_ms - 5 * @day]))
+      describe!(memory, up([@now_ms]))
+      describe!(memory, up([future]))
+
+      assert untils(decode(memory, up([@now_ms - 5 * @day, @now_ms, future]))) == []
+    end
+  end
+
+  describe "the past rows" do
+    defp past(memory), do: RemoteWriteColumns.memory_stats(memory).described_past
+
+    defp history(days), do: up(for(ago <- days, do: @now_ms - 2 * ago * @day))
+
+    test "are never more than the described set may hold, and start again when they are" do
+      memory = memory(max_described: 5)
+      describe!(memory, up([@now_ms]))
+      describe!(memory, history(3..7))
+      assert past(memory) == 5
+      assert untils(decode(memory, history(3..7))) == []
+
+      describe!(memory, history([8]))
+      assert past(memory) == 1
+      assert untils(decode(memory, history([8]))) == []
+      assert row_count(describe!(memory, history(3..6))) == 4
+      assert past(memory) == 5
+    end
+
+    test "stay when a full set gets one of them again" do
+      memory = memory(max_described: 5)
+      describe!(memory, up([@now_ms]))
+      {:ok, slow} = decode(memory, history([3]))
+      describe!(memory, history(3..7))
+      :ok = RemoteWriteColumns.describe(memory, slow)
+
+      assert past(memory) == 5
+      assert untils(decode(memory, history(3..7))) == []
+    end
+
+    test "are empty after the set is" do
+      memory = memory()
+      describe!(memory, up([@now_ms]) <> history(3..7))
+      :ok = RemoteWriteColumns.forget_described(memory)
+
+      assert past(memory) == 0
+      assert row_count(decode(memory, history(3..7))) == 5
     end
   end
 
@@ -485,21 +543,21 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     defp encoded(body),
       do: for({_id, labels, times} <- body, into: "", do: up(times, labels))
 
-    defp random_step(memory, now_ms, {known, table}, bounded?) do
+    defp random_step(memory, now_ms, written, bounded?) do
       body = random_body(now_ms)
       {:ok, decoded} = decode(memory, encoded(body))
       samples = for {id, _labels, times} <- body, time_ms <- times, do: {id, time_ms}
       listed = for {until_ms, id, _name, _labels} <- decoded.label_rows, do: {id, until_ms}
       assert Enum.uniq(listed) == listed
 
-      written = MapSet.union(table, MapSet.new(listed))
-      for sample <- samples, do: assert(described?(written, sample))
+      durable = MapSet.union(written, MapSet.new(listed))
+      for sample <- samples, do: assert(described?(durable, sample))
 
-      if not bounded?, do: assert(listed -- due(known, samples) == [])
+      if not bounded?, do: assert(listed -- due(written, samples) == [])
 
       memory
       |> outcome(decoded, :rand.uniform(20))
-      |> model({known, table}, {Enum.reduce(listed, known, &latest/2), written})
+      |> model(written, durable)
     end
 
     defp described?(rows, {id, time_ms}),
@@ -508,9 +566,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
           row_id == id and speaks_for?(until_ms, time_ms)
         end)
 
-    defp due(known, samples) do
-      for {id, time_ms} <- samples,
-          not (is_map_key(known, id) and speaks_for?(known[id], time_ms)),
+    defp due(written, samples) do
+      for {id, time_ms} = sample <- samples,
+          not described?(written, sample),
           uniq: true,
           do: {id, SeriesId.until(id, time_ms)}
     end
@@ -530,14 +588,15 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       :written
     end
 
-    defp model(:table_dropped, _before, _written), do: {%{}, MapSet.new()}
-    defp model(:failed, before, _written), do: before
-    defp model(:written, _before, written), do: written
+    defp model(:table_dropped, _before, _durable), do: MapSet.new()
+    defp model(:failed, before, _durable), do: before
+    defp model(:written, _before, durable), do: durable
 
     for {name, opts} <- [
           {"with room for every series", []},
           {"with a cache in constant turnover", [max_runs: 4]},
-          {"with a described set that is full", [max_described: 2]}
+          {"with a described set that is full", [max_described: 2]},
+          {"with past rows in constant turnover", [max_described: length(@jobs)]}
         ] do
       test "every sample has a row in the table, and no row is listed without need, #{name}" do
         :rand.seed(:exsss, 3)
@@ -545,8 +604,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         memory = memory(opts)
         bounded? = Keyword.has_key?(opts, :max_described)
 
-        Enum.reduce(1..3_000, {%{}, MapSet.new()}, fn step, model ->
-          random_step(memory, @now_ms + step * div(@hour, 10), model, bounded?)
+        Enum.reduce(1..3_000, MapSet.new(), fn step, written ->
+          random_step(memory, @now_ms + step * div(@hour, 10), written, bounded?)
         end)
       end
     end
@@ -654,6 +713,22 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       assert RemoteWriteColumns.abandon_check(memory, first) == :ok
       assert finish(memory, second, rows(body))
       assert %{described: 1} = RemoteWriteColumns.memory_stats(memory)
+    end
+
+    test "drops the past rows, which the read cannot confirm, but not those of a later body" do
+      memory = memory()
+      present = describe!(memory, up([@now_ms]))
+      describe!(memory, history(3..5))
+      {:ok, slow} = decode(memory, history([6]))
+
+      epoch = RemoteWriteColumns.begin_check(memory)
+      assert untils(decode(memory, history(3..5))) == []
+      :ok = RemoteWriteColumns.describe(memory, slow)
+      describe!(memory, history([7]))
+      assert finish(memory, epoch, rows(present))
+
+      assert past(memory) == 1
+      assert row_count(decode(memory, up([@now_ms]) <> history(3..7))) == 4
     end
 
     test "keeps many rows that arrive while it runs" do
@@ -769,6 +844,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
                runs: 0,
                run_bytes: 0,
                described: 0,
+               described_past: 0,
                bodies: 0
              }
 

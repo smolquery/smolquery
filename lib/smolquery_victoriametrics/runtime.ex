@@ -103,7 +103,9 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   and `series_cache_bytes` bound the cache of label sets it decodes with
   (`1_000_000` and 512 MiB), and `described_series_entries` the series it knows
   to have a durable label row (`1_000_000`, about 40 MB). A series past that
-  bound writes its labels with every body. `label_check_interval_ms` is how often
+  bound writes its labels with every body. As many rows again are remembered for
+  samples that the latest row of their series does not describe, which only a
+  sender of history fills. `label_check_interval_ms` is how often
   a node that writes compares what it knows with the label table
   (`SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS`, `60_000`,
   `SmolqueryVictoriaMetrics.LabelCheck`).

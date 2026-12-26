@@ -83,6 +83,7 @@ struct MemoryStats {
     runs: usize,
     run_bytes: usize,
     described: usize,
+    described_past: usize,
     bodies: u64,
 }
 
@@ -102,10 +103,12 @@ fn new_memory(
 #[rustler::nif]
 fn memory_stats(memory: ResourceArc<SeriesMemory>) -> MemoryStats {
     let cached = memory.cache.stats();
+    let (described, described_past) = memory.described.len();
     MemoryStats {
         runs: cached.entries,
         run_bytes: cached.bytes,
-        described: memory.described.len(),
+        described,
+        described_past,
         bodies: memory.bodies.load(Ordering::Relaxed),
     }
 }
