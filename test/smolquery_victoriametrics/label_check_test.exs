@@ -6,6 +6,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
 
   use ExUnit.Case, async: false
 
+  alias Explorer.DataFrame
   alias Smolquery.BufferService
   alias Smolquery.Catalog
   alias Smolquery.Catalog.DuckLake
@@ -15,6 +16,8 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
   alias SmolqueryVictoriaMetrics.DescribedSeries
   alias SmolqueryVictoriaMetrics.LabelCheck
   alias SmolqueryVictoriaMetrics.RemoteWriteColumns
+  alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.Samples
   alias SmolqueryVictoriaMetrics.SeriesId
 
   @moduletag :tmp_dir
@@ -53,10 +56,23 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     |> Enum.sort()
   end
 
+  defp label_rows(stack) do
+    {:ok, frame} =
+      Samples.run(
+        stack.writer,
+        "SELECT labels['job'] AS job, count(*) AS rows FROM metrics.samples_series " <>
+          "WHERE labels['job'] NOT LIKE 'there-%' GROUP BY job",
+        [],
+        []
+      )
+
+    for %{"job" => job, "rows" => rows} <- DataFrame.to_rows(frame), into: %{}, do: {job, rows}
+  end
+
   defp described(memory), do: RemoteWriteColumns.memory_stats(memory).described
 
   defp owner(stack),
-    do: Process.whereis(SmolqueryVictoriaMetrics.Runtime.described_series(stack.columnar))
+    do: Process.whereis(Runtime.described_series(stack.columnar))
 
   defp check_by_timer(stack) do
     owner = owner(stack)
@@ -170,27 +186,44 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     for ago <- [180_000, 90_000, 0], do: assert(jobs_at(stack, now_ms - ago) == ["a", "b"])
   end
 
-  test "a node learns the rows of others, and forgets what the present does not need",
-       %{stack: stack, now_ms: now_ms} do
+  test "a check leaves the series that the present needs", %{
+    stack: stack,
+    now_ms: now_ms,
+    memory: memory
+  } do
     write(stack, ["a", "b"], now_ms)
     write(stack, ["late"], now_ms - 3 * @day)
     write(stack, ["future"], now_ms + 30 * @day)
     write(stack, ["both"], now_ms + 30 * @day)
     write(stack, ["both"], now_ms)
+    assert described(memory) == 5
 
-    fresh =
-      RemoteWriteColumns.new_memory(max_runs: 10, max_run_bytes: 10_000, max_described: 10)
+    assert LabelCheck.run(stack.writer, memory, now_ms) == :ok
+    assert %{described: 3, described_past: 0} = RemoteWriteColumns.memory_stats(memory)
 
-    assert LabelCheck.run(stack.writer, fresh, now_ms) == :ok
-    assert described(fresh) == 3
+    written = length(hot_ids(stack))
+    write(stack, ["a", "b", "both"], now_ms)
+    assert length(hot_ids(stack)) == written
+  end
 
-    body = VictoriaMetricsStack.body([{%{"__name__" => "up", "job" => "both"}, [{now_ms, 1.0}]}])
+  test "each node knows its own series, and writes one label row for each of them",
+       %{stack: stack, now_ms: now_ms} do
+    small = %{stack.writer | name: :"#{stack.columnar}_small", described_series_entries: 4}
+    Runtime.put(small)
+    on_exit(fn -> Runtime.delete(small.name) end)
+    start_supervised!({DescribedSeries, small}, id: :small)
+    here = %{stack | columnar: small.name}
 
-    assert {:ok, %{label_rows: []}} =
-             RemoteWriteColumns.decode(fresh, body, :identity, max_bytes: 1_000)
+    write(stack, ["shared" | for(index <- 1..8, do: "there-#{index}")], now_ms)
+    write(here, ["here"], now_ms)
 
-    assert LabelCheck.run(stack.writer, fresh, now_ms + 3 * @day) == :ok
-    assert described(fresh) == 0
+    for index <- 1..4 do
+      assert DescribedSeries.check(small.name) == :ok
+      write(here, ["here", "new", "shared"], now_ms + index)
+    end
+
+    assert described(DescribedSeries.memory!(small.name)) == 3
+    assert label_rows(stack) == %{"here" => 1, "new" => 1, "shared" => 2}
   end
 
   test "a check that fails keeps the set", %{stack: stack, now_ms: now_ms, memory: memory} do

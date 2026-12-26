@@ -644,7 +644,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
     defp rows(%{label_rows: label_rows}),
       do: for({until_ms, series, _name, _labels} <- label_rows, do: {series, until_ms})
 
-    test "replaces the set by what the table holds" do
+    test "leaves the series of this node that the table holds, and no others" do
       memory = memory()
       kept = describe!(memory, one("kept"))
       describe!(memory, one("lost"))
@@ -653,9 +653,11 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       epoch = RemoteWriteColumns.begin_check(memory)
       assert finish(memory, epoch, rows(kept) ++ rows(other))
 
-      assert %{described: 2} = RemoteWriteColumns.memory_stats(memory)
-      assert %{label_rows: []} = elem(decode(memory, one("kept") <> one("of_another_node")), 1)
-      assert %{label_rows: [{_until, _id, "lost", _}]} = elem(decode(memory, one("lost")), 1)
+      assert %{described: 1} = RemoteWriteColumns.memory_stats(memory)
+      assert {:ok, %{label_rows: []}} = decode(memory, one("kept"))
+
+      for absent <- ["lost", "of_another_node"],
+          do: assert({:ok, %{label_rows: [{_, _, ^absent, _}]}} = decode(memory, one(absent)))
     end
 
     test "keeps a row of a body decoded after it began, which the read has missed" do
@@ -707,6 +709,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       refute finish(memory, emptied, rows(body))
       assert %{described: 0} = RemoteWriteColumns.memory_stats(memory)
 
+      describe!(memory, one("m"))
       first = RemoteWriteColumns.begin_check(memory)
       second = RemoteWriteColumns.begin_check(memory)
       refute finish(memory, first, rows(body))
@@ -742,7 +745,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       assert {:ok, %{label_rows: []}} = decode(memory, body)
     end
 
-    test "prefers the series of this node when the table holds more than the set can" do
+    test "leaves room for new series of this node, however many the other nodes write" do
       memory = memory(max_described: 100)
       own = for index <- 1..50, into: "", do: one("own#{index}")
       written = describe!(memory, own)
@@ -750,8 +753,11 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
       epoch = RemoteWriteColumns.begin_check(memory)
       assert finish(memory, epoch, others ++ rows(written))
-      assert %{described: 100} = RemoteWriteColumns.memory_stats(memory)
-      assert {:ok, %{label_rows: []}} = decode(memory, own)
+      assert %{described: 50} = RemoteWriteColumns.memory_stats(memory)
+
+      all = own <> for index <- 51..100, into: "", do: one("own#{index}")
+      describe!(memory, all)
+      assert {:ok, %{label_rows: []}} = decode(memory, all)
     end
 
     test "columns that do not belong together are refused" do

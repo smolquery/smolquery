@@ -2,7 +2,8 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   @moduledoc """
   Compares the series that this node believes to have a durable label row with
   what `metrics.samples_series` holds. After it, the described set
-  (`SmolqueryVictoriaMetrics.RemoteWriteColumns`) says what the table says.
+  (`SmolqueryVictoriaMetrics.RemoteWriteColumns`) says of each of them what the
+  table says.
 
   Every remote write request carries all labels of its series, and the node
   leaves them out when it believes that they are stored. A dropped table, a lost
@@ -21,6 +22,12 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   none after a day and leaves the set. A row of a sample from the future is not
   read either, so one wrong clock does not keep the row that the present needs
   out of the set.
+
+  The table has the series of all nodes, and those that this node has not written
+  stay out of its set. Taken in, they would fill it, and a new series of this node
+  would find no room and write its labels with every body. So each node writes its
+  own row for a series, once a day: behind a load balancer a series has as many
+  rows a day as there are nodes that got a sample of it in time.
 
   Rows for older samples are not read, because a sender of history is rare and
   the table can hold any number of them. So the set forgets the ones it knew, and

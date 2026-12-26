@@ -21,6 +21,10 @@
 //! read may have missed them. Those are kept in `added` and join what the table
 //! said.
 //!
+//! A check takes over the rows of the series that the set holds already. The
+//! table has those of the other nodes too, and they are none of this node's
+//! business until it writes them itself.
+//!
 //! A check reads the rows that describe the present, so it cannot say anything
 //! about a past row. Its end empties that set, and a past row that was lost is
 //! written again by the next body that needs it. The price is one repeated row
@@ -225,9 +229,9 @@ impl DescribedSeries {
     }
 
     /// Ends the check of `epoch`: the set becomes `rows`, which the table held,
-    /// and what was added meanwhile. The past rows from before are gone. False
-    /// when the set was emptied since, or another check began. It then stays as
-    /// it is.
+    /// of the series it knew, and what was added meanwhile. The past rows from
+    /// before are gone. False when the set was emptied since, or another check
+    /// began. It then stays as it is.
     ///
     /// The new set is built beside the old one, and so are the rows that were
     /// added while it was built. Writers wait for the last few of them only.
@@ -259,25 +263,21 @@ impl DescribedSeries {
         }
     }
 
-    /// `rows` as a set. When there are more than it holds, those of the series
-    /// it holds now come first: they are the ones this node writes.
+    /// The `rows` of the series that the set holds now, as a set. The table has
+    /// the series of every node. Taken in, those of the others would fill the set
+    /// and leave no room for a new series of this one.
     ///
     /// It has room for a quarter more, because it grows while writers wait.
     fn rows_of(&self, rows: &[Row]) -> Rows {
-        let room = (rows.len() + rows.len() / 4).min(self.max_entries);
-        let mut checked = Rows::with_capacity(room);
-        if rows.len() > self.max_entries {
-            for some in rows.chunks(ROWS_A_LOCK) {
-                let described = self.read();
-                for row in some {
-                    if described.latest_ms(row.0).is_some() {
-                        checked.insert(self.max_entries, *row);
-                    }
+        let kept = self.len().0.min(rows.len());
+        let mut checked = Rows::with_capacity((kept + kept / 4).min(self.max_entries));
+        for some in rows.chunks(ROWS_A_LOCK) {
+            let described = self.read();
+            for row in some {
+                if described.latest_ms(row.0).is_some() {
+                    checked.insert(self.max_entries, *row);
                 }
             }
-        }
-        for row in rows {
-            checked.insert(self.max_entries, *row);
         }
         checked
     }
