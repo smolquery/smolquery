@@ -3,13 +3,14 @@ defmodule SmolqueryVictoriaMetrics.Pushdown.Whole do
   The SQL for the rollups that read a window whole (PL-70, T-586):
   `sum2_over_time`, `range_over_time`, `distinct_over_time`,
   `tmin_over_time`, `tmax_over_time`, `timestamp`, `stddev_over_time`,
-  `stdvar_over_time`, `quantile_over_time`, `geomean_over_time`,
-  `rate_over_sum`, `count_eq_over_time`, `count_ne_over_time`,
-  `count_gt_over_time`, `count_le_over_time`, `changes`, `resets`, `lag`,
-  `lifetime` and `scrape_interval`, each a fold over `items`, the window's
-  samples in `(ts, value)` order that `SmolqueryVictoriaMetrics.Pushdown.Windows`
-  carries on every row of its descriptor, with `cnt`, `prev_v`, `prev_ts`,
-  `has_prev`, `f_ts`, `l_ts`, `t` and `win` beside it.
+  `stdvar_over_time`, `quantile_over_time`, `median_over_time`,
+  `geomean_over_time`, `rate_over_sum`, `count_eq_over_time`,
+  `count_ne_over_time`, `count_gt_over_time`, `count_le_over_time`,
+  `changes`, `resets`, `lag`, `lifetime` and `scrape_interval`, each a
+  fold over `items`, the window's samples in `(ts, value)` order that
+  `SmolqueryVictoriaMetrics.Pushdown.Windows` carries on every row of its
+  descriptor, with `cnt`, `prev_v`, `prev_ts`, `has_prev`, `f_ts`, `l_ts`,
+  `t` and `win` beside it.
 
   Each fold adds, multiplies or compares in the order and from the start
   `SmolqueryVictoriaMetrics.Rollup` does, so the doubles come out the same:
@@ -30,9 +31,9 @@ defmodule SmolqueryVictoriaMetrics.Pushdown.Whole do
 
   @functions ~w(
     sum2_over_time range_over_time distinct_over_time tmin_over_time tmax_over_time timestamp
-    stddev_over_time stdvar_over_time quantile_over_time geomean_over_time rate_over_sum
-    count_eq_over_time count_ne_over_time count_gt_over_time count_le_over_time changes resets
-    lag lifetime scrape_interval
+    stddev_over_time stdvar_over_time quantile_over_time median_over_time geomean_over_time
+    rate_over_sum count_eq_over_time count_ne_over_time count_gt_over_time count_le_over_time
+    changes resets lag lifetime scrape_interval
   )
   @with_scalar ~w(quantile_over_time count_eq_over_time count_ne_over_time count_gt_over_time count_le_over_time)
   @reads_prev ~w(changes resets lag lifetime scrape_interval)
@@ -115,6 +116,9 @@ defmodule SmolqueryVictoriaMetrics.Pushdown.Whole do
       "WHEN #{scalar} > 1 THEN 'infinity'::DOUBLE ELSE " <>
       quantile("list_sort(#{@vals})", scalar) <> " END"
   end
+
+  def value("median_over_time", _scalar),
+    do: held(quantile("list_sort(#{@vals})", "0.5::DOUBLE"))
 
   def value("geomean_over_time", _scalar),
     do:

@@ -48,9 +48,9 @@ defmodule SmolqueryVictoriaMetrics.Rollup do
   `+Inf`, `sum_over_time` of `+Inf` and `-Inf` is `nil`, as NaN is in
   VictoriaMetrics, and a division by zero, a quantile past `1` and a sum
   past the largest double answer the infinity, which the response writes
-  as `+Inf` or `-Inf`. `stdvar_over_time`, `stddev_over_time` and `deriv`
-  over a window holding an infinity are `nil`, as their NaN is in Go. Any
-  other intermediate that overflows a double answers `nil`.
+  as `+Inf` or `-Inf`. `stdvar_over_time`, `stddev_over_time`, `deriv` and
+  `predict_linear` over a window holding an infinity are `nil`, as their NaN
+  is in Go. Any other intermediate that overflows a double answers `nil`.
 
   ## Scalar arguments
 
@@ -90,15 +90,15 @@ defmodule SmolqueryVictoriaMetrics.Rollup do
     count_le_over_time count_ne_over_time count_over_time default_rollup delta deriv
     deriv_fast distinct_over_time first_over_time geomean_over_time idelta ideriv increase
     increase_pure
-    irate lag last_over_time lifetime max_over_time min_over_time present_over_time
-    quantile_over_time range_over_time rate rate_over_sum resets scrape_interval
-    stddev_over_time stdvar_over_time sum2_over_time sum_over_time timestamp
-    tmax_over_time tmin_over_time
+    irate lag last_over_time lifetime max_over_time median_over_time min_over_time
+    predict_linear present_over_time quantile_over_time range_over_time rate rate_over_sum
+    resets scrape_interval stddev_over_time stdvar_over_time sum2_over_time sum_over_time
+    timestamp tmax_over_time tmin_over_time
   )
 
   @keep_metric_name ~w(
     avg_over_time default_rollup first_over_time geomean_over_time last_over_time
-    max_over_time min_over_time quantile_over_time
+    max_over_time median_over_time min_over_time predict_linear quantile_over_time
   )
 
   @can_adjust_window ~w(
@@ -464,6 +464,13 @@ defmodule SmolqueryVictoriaMetrics.Rollup do
     end
   end
 
+  defp function("predict_linear", args) do
+    case args do
+      [_secs] -> {:ok, fn window, [secs] -> predict_linear(window, secs) end}
+      _other -> arity("predict_linear", 2, args)
+    end
+  end
+
   defp function(name, []) when name in @functions do
     one = one_arg(name)
     {:ok, fn window, _args -> one.(window) end}
@@ -491,6 +498,7 @@ defmodule SmolqueryVictoriaMetrics.Rollup do
   defp one_arg("changes"), do: &changes/1
   defp one_arg("resets"), do: &resets/1
   defp one_arg("avg_over_time"), do: &avg/1
+  defp one_arg("median_over_time"), do: &median/1
   defp one_arg("min_over_time"), do: &minimum/1
   defp one_arg("max_over_time"), do: &maximum/1
   defp one_arg("sum_over_time"), do: &sum_over_time/1
@@ -536,6 +544,9 @@ defmodule SmolqueryVictoriaMetrics.Rollup do
 
   defp maximum(%Window{first: same, last: same}), do: nil
   defp maximum(window), do: Enum.max(Window.values(window))
+
+  @spec median(Window.t()) :: value()
+  defp median(window), do: quantile(0.5, Window.values(window))
 
   defp range(%Window{first: same, last: same}), do: nil
   defp range(window), do: Value.sub(maximum(window), minimum(window))
@@ -803,14 +814,23 @@ defmodule SmolqueryVictoriaMetrics.Rollup do
   end
 
   defp deriv(window) do
-    {_intercept, slope} =
-      linear_regression(
-        Window.values(window),
-        Window.timestamps(window),
-        window.curr_timestamp
-      )
-
+    {_intercept, slope} = regression(window)
     slope
+  end
+
+  @spec predict_linear(Window.t(), value()) :: value()
+  defp predict_linear(window, secs) do
+    {intercept, slope} = regression(window)
+    Value.add(intercept, Value.mul(slope, secs))
+  end
+
+  @spec regression(Window.t()) :: {value(), value()}
+  defp regression(window) do
+    linear_regression(
+      Window.values(window),
+      Window.timestamps(window),
+      window.curr_timestamp
+    )
   end
 
   @doc """

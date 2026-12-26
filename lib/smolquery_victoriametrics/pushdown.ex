@@ -29,9 +29,10 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
       `range_over_time`, `distinct_over_time`, `tmin_over_time`,
       `tmax_over_time`, `timestamp`, `stddev_over_time`, `stdvar_over_time`,
       `geomean_over_time`, `rate_over_sum`, `changes`, `resets`, `lag`,
-      `lifetime`, `scrape_interval`, and `quantile_over_time` and the
-      `count_*_over_time` family with a number for their argument; over a
-      selector with at most a window and an `offset`: no `@`, no subquery.
+      `lifetime`, `scrape_interval`, `median_over_time`, and
+      `quantile_over_time` and the `count_*_over_time` family with a number
+      for their argument; over a selector with at most a window and an
+      `offset`: no `@`, no subquery.
 
   Anything else, `topk`, `count_values`, an argument that is not a number
   literal, an aggregate over an expression, evaluates in Elixir as before.

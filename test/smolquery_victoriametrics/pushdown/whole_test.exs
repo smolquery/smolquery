@@ -50,6 +50,7 @@ defmodule SmolqueryVictoriaMetrics.Pushdown.WholeTest do
                "list_filter(list_transform(items, lambda x: x.v), lambda x: x > $9)"
 
       assert Whole.value("quantile_over_time", "$9") =~ "WHEN $9 < 0 THEN '-infinity'::DOUBLE"
+      assert Whole.value("median_over_time", nil) =~ "0.5::DOUBLE * (len(q) - 1) AS rank"
     end
 
     test "changes and resets start from the sample before the window when there is one" do

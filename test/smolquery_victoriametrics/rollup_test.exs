@@ -84,6 +84,7 @@ defmodule SmolqueryVictoriaMetrics.RollupTest do
             {"sum2_over_time", 37_951},
             {"geomean_over_time", 39.33466603189148},
             {"count_over_time", 12},
+            {"median_over_time", 34},
             {"stddev_over_time", 30.752935722554287},
             {"stdvar_over_time", 945.7430555555555},
             {"first_over_time", 123},
@@ -171,6 +172,29 @@ defmodule SmolqueryVictoriaMetrics.RollupTest do
     assert rollup_func("quantile_over_time", [nil]) == nil
   end
 
+  test "TestRollupPredictLinear" do
+    for {secs, expected} <- [
+          {0, 65.07405077267295},
+          {50.0e-3, 51.7311206569699},
+          {100.0e-3, 38.38819054126685},
+          {200.0e-3, 11.702330309860756}
+        ] do
+      assert_close(rollup_func("predict_linear", [secs * 1.0]), expected, "secs #{secs}")
+    end
+
+    assert rollup_func("predict_linear", [nil]) == nil
+  end
+
+  test "predict_linear and median_over_time over an empty and a one-sample window" do
+    empty = Window.new([], [])
+    one = Window.new([7.0], [10], curr_timestamp: 20)
+
+    assert Rollup.evaluate("predict_linear", [60.0], empty) == {:ok, nil}
+    assert Rollup.evaluate("predict_linear", [60.0], one) == {:ok, 7.0}
+    assert Rollup.evaluate("median_over_time", [], empty) == {:ok, nil}
+    assert Rollup.evaluate("median_over_time", [], one) == {:ok, 7.0}
+  end
+
   test "TestLinearRegression" do
     for {values, timestamps, {value, slope}} <- [
           {[1.0, 2.0], [100, 300], {1.5, 5}},
@@ -191,6 +215,8 @@ defmodule SmolqueryVictoriaMetrics.RollupTest do
 
     assert {:error, {:arity, _message}} = Rollup.evaluate("default_rollup", [1.0], window)
     assert {:error, {:arity, _message}} = Rollup.evaluate("quantile_over_time", [], window)
+    assert {:error, {:arity, _message}} = Rollup.evaluate("predict_linear", [], window)
+    assert {:error, {:arity, _message}} = Rollup.evaluate("median_over_time", [0.5], window)
 
     assert {:error, {:unsupported, "rollup function holt_winters()"}} =
              Rollup.evaluate("holt_winters", [], window)
@@ -613,11 +639,15 @@ defmodule SmolqueryVictoriaMetrics.RollupTest do
     assert Rollup.supported?("Rate")
     refute Rollup.supported?("holt_winters")
     assert Rollup.keeps_metric_name?("max_over_time")
+    assert Rollup.keeps_metric_name?("median_over_time")
+    assert Rollup.keeps_metric_name?("predict_linear")
     refute Rollup.keeps_metric_name?("rate")
     assert Rollup.may_adjust_window?("rate")
     refute Rollup.may_adjust_window?("sum_over_time")
+    refute Rollup.may_adjust_window?("predict_linear")
     assert Rollup.series_arg_index("quantile_over_time") == 1
     assert Rollup.series_arg_index("count_gt_over_time") == 0
+    assert Rollup.series_arg_index("predict_linear") == 0
     assert Rollup.quantile(0.5, [3.0, 1.0, 2.0]) == 2.0
   end
 
@@ -655,6 +685,10 @@ defmodule SmolqueryVictoriaMetrics.RollupTest do
       assert rows("stdvar_over_time", [@inf, 5], [1, 2], @one) == [{2, nil}]
       assert rows("stddev_over_time", [@inf, 5], [1, 2], @one) == [{2, nil}]
       assert rows("deriv", [@inf, 5], [1, 2], @one) == [{2, nil}]
+      assert rows("median_over_time", [-@inf, @inf], [1, 2], @one) == [{2, nil}]
+
+      window = Window.new([@inf, 5.0], [1, 2], curr_timestamp: 2)
+      assert Rollup.evaluate("predict_linear", [60.0], window) == {:ok, nil}
       assert rows("stdvar_over_time", [1, 3], [1, 2], @one) == [{2, 1.0}]
     end
 

@@ -73,9 +73,9 @@ defmodule SmolqueryVictoriaMetrics.EvalExecCorpusTest do
   end
 
   describe "TestExecSuccess" do
-    test "carries every case, 535 of 610 evaluated" do
+    test "carries every case, 538 of 610 evaluated" do
       assert Enum.count(@corpus) == 610
-      assert Enum.count(@carried) == 535
+      assert Enum.count(@carried) == 538
     end
 
     test "evaluates each carried case to VictoriaMetrics' series, in its order" do

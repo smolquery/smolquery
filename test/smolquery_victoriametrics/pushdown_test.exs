@@ -152,6 +152,7 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
             "quantile(time(), m)",
             "sum(count_gt_over_time(m[5m], time()))",
             "sum(quantile_over_time(0.9, m[1d]))",
+            "max(predict_linear(m[5m], 60))",
             "topk(2, m)"
           ] do
         assert plan(query) == :none, query
@@ -460,6 +461,8 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
       "sum by (job) (quantile_over_time(0.5, c[2m]))",
       "sum by (job) (quantile_over_time(0.9, gauge[1m]))",
       "sum by (job) (quantile_over_time(2, c[1m]))",
+      "sum by (job) (median_over_time(c[2m]))",
+      "max by (job) (median_over_time(gauge[1m]))",
       "sum by (job) (geomean_over_time(c[2m]))",
       "sum by (job) (rate_over_sum(c[1m]))",
       "sum by (job) (rate_over_sum(c))",
