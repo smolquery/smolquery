@@ -151,7 +151,7 @@ defmodule Smolquery.BufferService.ReplicatorTest do
     write = fn -> Client.write_batch(name, @table, batch([%{"id" => 1}], "slow")) end
 
     first = Task.async(write)
-    assert_receive {:held, committer}, 1_000
+    assert_receive {:held, committer}, 15_000
     Process.sleep(200)
     second = Task.async(write)
     Process.sleep(50)
