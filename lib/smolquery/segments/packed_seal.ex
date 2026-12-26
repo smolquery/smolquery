@@ -16,8 +16,14 @@ defmodule Smolquery.Segments.PackedSeal do
 
   A segment may be written by this module, by
   `Smolquery.Segments.ColumnarWriter` or by DuckDB, in any order of rows. A
-  column that may be null is taken as long as it holds no null. A segment that is
-  compressed with LZ4 is refused as `:unsupported_codec`.
+  column that may be null is taken as long as it holds no null.
+
+  A segment that needs more than its bits moved is refused as
+  `:unsupported_segment`: one that is compressed with LZ4, or one where a column
+  has another type than here. An `:int64` is an INT64 without a meaning of its own
+  or marked as a signed integer, a `:timestamp` is one marked as microseconds, with
+  the flag for UTC or without it, and a `:float64` is a DOUBLE. So a time in
+  milliseconds, an unsigned integer, a decimal and an INT32 are refused.
 
   ## Memory
 
@@ -65,7 +71,7 @@ defmodule Smolquery.Segments.PackedSeal do
         }
 
   @typedoc "Why an input was not read."
-  @type read_error :: :unsupported_codec | {:damaged, String.t()} | String.t()
+  @type read_error :: :unsupported_segment | {:damaged, String.t()} | String.t()
 
   @opaque inputs :: reference()
   @opaque output :: reference()

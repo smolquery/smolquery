@@ -55,6 +55,8 @@ defmodule Smolquery.StorageService.MergePackedTest do
   alias Smolquery.Engine
   alias Smolquery.Schema
   alias Smolquery.Schema.Field
+  alias Smolquery.Segments.ColumnarWriter
+  alias Smolquery.Segments.Id
   alias Smolquery.Segments.Store
   alias Smolquery.StorageService.Merge
   alias Smolquery.StorageService.MergePackedTest.CopyingStore
@@ -201,6 +203,83 @@ defmodule Smolquery.StorageService.MergePackedTest do
     end
   end
 
+  test "takes the files of every writer that a table can have", context do
+    lake = Runtime.catalog_engine(context.runtime.name)
+    rows = rows(1..100, 3)
+    Engine.query!(lake, ~s|INSERT INTO lake."metrics"."samples_points" #{rows}|, [])
+
+    {:ok, [by_ducklake]} = Catalog.segments(context.runtime.catalog, @packed, :current)
+    by_duckdb = duckdb_file(context, "duckdb", rows)
+
+    with_zone =
+      duckdb_file(context, "zone", "SELECT * REPLACE (ts::TIMESTAMPTZ AS ts) FROM (#{rows})")
+
+    by_test = packed_file(context, "packed", [{1, 2, 3}])
+    by_buffer = columnar_file(context, {4, 5, 6.5})
+    {:ok, sealed} = compact(context.runtime, @packed, @other_key, [by_buffer, by_test])
+    by_seal = location(context, sealed)
+
+    for {input, count} <- [
+          {by_ducklake, 100},
+          {by_duckdb, 100},
+          {with_zone, 100},
+          {by_buffer, 1},
+          {by_seal, 2}
+        ] do
+      key = Id.generate()
+      assert {:ok, merged} = compact(context.runtime, @packed, key, [input])
+      assert {input, writer(context, merged)} == {input, "smolquery packed seal"}
+      assert merged.row_count == count
+
+      if count == 100 do
+        {:ok, reference} = compact(context.runtime, @by_duckdb, key, [by_duckdb])
+        assert missing(context, merged, reference) == 0
+      end
+    end
+  end
+
+  test "gives what DuckDB gives for a column of another type", context do
+    good = duckdb_file(context, "good", rows(1..100, 3))
+    time = "'2025-01-02 03:04:05'"
+
+    for {column, other, expected} <- [
+          {"ts", "#{time}::TIMESTAMP_MS", {:ok, "ts", ~N[2025-01-02 03:04:05.000000]}},
+          {"ts", "#{time}::TIMESTAMP_NS", {:ok, "ts", ~N[2025-01-02 03:04:05.000000]}},
+          {"series", "812.34::DECIMAL(18, 2)", {:ok, "series", 812}},
+          {"series", "807::INTEGER", {:ok, "series", 807}},
+          {"series", "18446744073709551615::UBIGINT", :error},
+          {"ts", "'01:02:03'::TIME", :error}
+        ] do
+      select = "SELECT * REPLACE (#{other} AS #{column}) FROM (#{rows(1..1, 7)})"
+      input = duckdb_file(context, "other", select)
+      key = Id.generate()
+
+      merged = compact(context.runtime, @packed, key, [good, input])
+      reference = compact(context.runtime, @by_duckdb, key, [good, input])
+
+      case expected do
+        {:ok, name, value} ->
+          assert {:ok, merged} = merged
+          assert {:ok, reference} = reference
+          assert writer(context, merged) =~ "DuckDB"
+          assert missing(context, merged, reference) == 0
+          assert missing(context, reference, merged) == 0
+
+          found = "SELECT count(*) FROM read_parquet($1) WHERE #{name} = $2"
+          assert query!(context, found, [location(context, merged), value]) == [[1]]
+
+        :error ->
+          assert {:error, {:put_failed, _key, {:merge_failed, %Adbc.Error{message: message}}}} =
+                   merged
+
+          assert {:error, {:put_failed, _key, {:merge_failed, %Adbc.Error{message: ^message}}}} =
+                   reference
+      end
+
+      assert left_behind(context) == []
+    end
+  end
+
   test "names a damaged input by its URL, the same at every attempt, and leaves nothing",
        context do
     good = duckdb_file(context, "good", rows(1..100, 3))
@@ -335,6 +414,20 @@ defmodule Smolquery.StorageService.MergePackedTest do
     path = Path.join(context.tmp_dir, name <> ".parquet")
     File.write!(path, PackedSegment.encode(rows))
     path
+  end
+
+  defp columnar_file(context, {series, ts, value}) do
+    {:ok, schema} = Catalog.table_schema(context.runtime.catalog, @packed)
+
+    columns = %{
+      "series" => <<series::little-64>>,
+      "ts" => <<ts::little-64>>,
+      "value" => <<value::float-little-64>>
+    }
+
+    store = Store.Local.new(dir: context.tmp_dir)
+    {:ok, segment} = ColumnarWriter.write(%{count: 1, columns: columns}, schema, store: store)
+    segment.path
   end
 
   defp missing(context, segment, other) do

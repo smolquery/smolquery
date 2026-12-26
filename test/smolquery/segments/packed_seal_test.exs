@@ -124,18 +124,79 @@ defmodule Smolquery.Segments.PackedSealTest do
       Engine.query!(@engine, "COPY (SELECT #{select}) TO '#{path}' (#{options})", [])
       {:ok, inputs} = open(dir)
 
-      assert PackedSeal.add(inputs, File.read!(path), @names) == {:error, :unsupported_codec}
+      assert PackedSeal.add(inputs, File.read!(path), @names) == {:error, :unsupported_segment}
     end
   end
 
-  test "a null, a missing column, another type and a broken file are errors that end the seal",
+  test "takes a time with the flag for UTC and without it, as the same number", %{tmp_dir: dir} do
+    for {time, flag} <- [
+          {"make_timestamp(1767225600000001)", "0"},
+          {"to_timestamp(1767225600) + to_microseconds(1)", "1"}
+        ] do
+      path = Path.join(dir, "utc_#{flag}.parquet")
+
+      Engine.query!(
+        @engine,
+        "COPY (SELECT 1::BIGINT AS series, #{time} AS ts, 1.5::DOUBLE AS value) " <>
+          "TO '#{path}' (FORMAT PARQUET)",
+        []
+      )
+
+      assert %{"ts" => {_converted, logical}} = marks(path)
+      assert logical =~ "isAdjustedToUTC=#{flag}"
+
+      sealed = seal!([path], dir, @options)
+      sql = "SELECT epoch_us(ts) FROM read_parquet($1)"
+      assert Engine.query!(@engine, sql, [sealed]).rows == [[1_767_225_600_000_001]]
+    end
+  end
+
+  test "refuses a column whose bits mean something else, or that has other bits", %{tmp_dir: dir} do
+    fitting = %{
+      "series" => "1::BIGINT",
+      "ts" => "'2025-01-02 03:04:05'::TIMESTAMP",
+      "value" => "1.5::DOUBLE"
+    }
+
+    for {column, other} <- [
+          {"series", "18446744073709551615::UBIGINT"},
+          {"series", "12.34::DECIMAL(18, 2)"},
+          {"series", "'01:02:03'::TIME"},
+          {"series", "'2025-01-02'::TIMESTAMP"},
+          {"series", "1::INTEGER"},
+          {"ts", "'2025-01-02 03:04:05'::TIMESTAMP_MS"},
+          {"ts", "'2025-01-02 03:04:05'::TIMESTAMP_NS"},
+          {"ts", "'01:02:03'::TIME"},
+          {"ts", "1::BIGINT"},
+          {"ts", "'2025-01-02'::DATE"},
+          {"value", "1.5::FLOAT"},
+          {"value", "1::BIGINT"}
+        ] do
+      path = Path.join(dir, "other.parquet")
+
+      select =
+        Enum.map_join(%{fitting | column => other}, ", ", fn {name, sql} ->
+          "#{sql} AS #{name}"
+        end)
+
+      Engine.query!(@engine, "COPY (SELECT #{select}) TO '#{path}' (FORMAT PARQUET)", [])
+
+      {:ok, inputs} = open(dir)
+
+      assert {other, PackedSeal.add_file(inputs, path, @names)} ==
+               {other, {:error, :unsupported_segment}}
+
+      {:ok, inputs} = open(dir)
+      assert PackedSeal.add(inputs, File.read!(path), @names) == {:error, :unsupported_segment}
+    end
+  end
+
+  test "a null, a missing column and a broken file are errors that end the seal",
        %{tmp_dir: dir} do
     for {select, message} <- [
           {"NULL::BIGINT AS series, now()::TIMESTAMP AS ts, 1.5::DOUBLE AS value",
            "column series holds 0 values in 1 rows"},
-          {"1::BIGINT AS series, 1.5::DOUBLE AS value", "no column ts in the segment"},
-          {"1::BIGINT AS series, now()::TIMESTAMP AS ts, 1 AS value",
-           "column value has another type in the segment"}
+          {"1::BIGINT AS series, 1.5::DOUBLE AS value", "no column ts in the segment"}
         ] do
       path = Path.join(dir, "refused.parquet")
       Engine.query!(@engine, "COPY (SELECT #{select}) TO '#{path}' (FORMAT PARQUET)", [])
@@ -352,6 +413,15 @@ defmodule Smolquery.Segments.PackedSealTest do
       {:ok, :more} -> write_all(output)
       {:ok, :done} -> :ok
     end
+  end
+
+  defp marks(path) do
+    sql =
+      "SELECT name, converted_type, logical_type FROM parquet_schema($1) WHERE type IS NOT NULL"
+
+    for [name, converted, logical] <- Engine.query!(@engine, sql, [path]).rows,
+        into: %{},
+        do: {name, {converted, logical}}
   end
 
   defp write_segments(segments, dir) do

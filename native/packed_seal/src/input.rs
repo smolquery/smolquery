@@ -18,8 +18,9 @@ const BATCH: usize = 8192;
 /// What is wrong with a segment that cannot be read.
 #[derive(Debug, PartialEq, NifTaggedEnum)]
 pub enum Unreadable {
-    /// This crate lacks the codec of a column.
-    UnsupportedCodec,
+    /// This crate lacks the codec of a column, or a column has another type
+    /// than the table and its values have to be converted.
+    UnsupportedSegment,
     /// The bytes are not what a writer of Parquet leaves.
     Damaged(String),
 }
@@ -96,7 +97,7 @@ impl<F: ChunkReader + 'static> Segment<F> {
         caught(|| {
             let file = SerializedFileReader::new(file)?;
             if !is_readable(&file) {
-                return Err(ReadError::Segment(Unreadable::UnsupportedCodec));
+                return Err(ReadError::Segment(Unreadable::UnsupportedSegment));
             }
             let schema = file.metadata().file_metadata().schema_descr();
             let leaves = columns
@@ -106,16 +107,13 @@ impl<F: ChunkReader + 'static> Segment<F> {
                     let leaf = (0..schema.num_columns())
                         .find(|&leaf| schema.column(leaf).path().parts() == [name.as_str()])
                         .ok_or_else(|| format!("no column {name} in the segment"))?;
-                    if schema.column(leaf).physical_type() == column.kind.physical() {
+                    if column.kind.is_that_of(&schema.column(leaf)) {
                         Ok(leaf)
                     } else {
-                        Err(format!(
-                            "column {} has another type in the segment",
-                            column.name
-                        ))
+                        Err(ReadError::Segment(Unreadable::UnsupportedSegment))
                     }
                 })
-                .collect::<std::result::Result<_, _>>()?;
+                .collect::<Result<_>>()?;
             let segment = Segment {
                 file,
                 leaves,

@@ -28,11 +28,13 @@ defmodule Smolquery.StorageService.PackedMerge do
   It is the table's column that must not be nullable. DuckDB writes every column
   of a file as one that may be null, and such a file is taken.
 
-  The codec of an input is not known before it is opened, so `write/6` finds out:
-  it answers `:unsupported_codec` for a file compressed with LZ4, and
-  `Smolquery.StorageService.Merge` hands those inputs to DuckDB. Only the buffer
-  writes such files, so for sealed ones it is the exception. Any other error here
-  is an error of the merge.
+  The codec of an input and the types of its columns are not known before it is
+  opened, so `write/6` finds out. It answers `:unsupported_segment` for a file
+  compressed with LZ4 and for one where a column has another type than the
+  table's, and `Smolquery.StorageService.Merge` hands those inputs to DuckDB, which
+  converts the values or says why it cannot. Only the buffer writes LZ4, and none
+  of our writers another type, so both are the exception. Any other error here is
+  an error of the merge.
 
   A dropped column needs no rule. Columns are found by field id, so what an
   older file holds under another id is not read. A changed clustering key
@@ -130,7 +132,7 @@ defmodule Smolquery.StorageService.PackedMerge do
   @doc """
   Writes the rows of `sources`, `row_count` in all, to the file `staged`.
 
-  Answers `{:error, :unsupported_codec}` when it cannot read a source. Fails when
+  Answers `{:error, :unsupported_segment}` when DuckDB has to read a source. Fails when
   the inputs hold another number of rows than `row_count`, or when DuckDB does not
   read the footer of the file, before the store takes it. After an error only
   `staged` is left, which the store deletes.
@@ -273,7 +275,7 @@ defmodule Smolquery.StorageService.PackedMerge do
   @spec read({:ok, result} | {:error, PackedSeal.read_error()}, String.t()) ::
           {:ok, result} | {:error, term()}
         when result: term()
-  defp read({:error, :unsupported_codec}, _url), do: {:error, :unsupported_codec}
+  defp read({:error, :unsupported_segment}, _url), do: {:error, :unsupported_segment}
 
   defp read({:error, {:damaged, message}}, url),
     do: {:error, {:packed_input_damaged, url, message}}

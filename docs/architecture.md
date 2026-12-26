@@ -815,9 +815,11 @@ same for both.
   then on. What counts is the table's column: DuckDB marks every column of a
   file as one that may be null, and such a file is taken.
 - **An error is not a reason to try DuckDB.** It fails the attempt, and the next
-  signal or sweep retries it the same way. The one exception is a segment with an
-  LZ4 codec. It is found when the segment is read, cannot be read here, and sends
-  the inputs to DuckDB, at every attempt.
+  signal or sweep retries it the same way. The one exception is a segment that is
+  sound and needs DuckDB: one with an LZ4 codec, or one where a column has another
+  type than the table's, such as a time in milliseconds or an unsigned integer. It
+  is found when the segment is opened, and sends the inputs to DuckDB, at every
+  attempt. None of our writers makes a column of another type.
 - **An error teaches the compactor nothing about memory.** This merge has no
   memory limit to run into and does not spill, so no row cap, span cap or row
   width follows from it. The table backs off. Only an input whose bytes are wrong

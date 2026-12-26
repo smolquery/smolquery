@@ -13,8 +13,9 @@ defmodule Smolquery.StorageService.Merge do
 
   A table of packed columns is the exception, in a seal and in a compaction.
   `Smolquery.StorageService.PackedMerge` merges it without DuckDB, and says
-  which inputs it takes. Inputs with a file whose codec it cannot read come
-  back here. All that follows is about the others.
+  which inputs it takes. Inputs with a file whose codec it cannot read, or with
+  a column of another type than the table's, come back here. All that follows is
+  about the others.
 
   `union_by_name` is what makes additive schema evolution work at the file level:
   micro-segments written before and after a column was added merge into one segment
@@ -364,7 +365,7 @@ defmodule Smolquery.StorageService.Merge do
           {:ok, Segment.t()} | {:error, term()},
           (-> {:ok, Segment.t()} | {:error, term()})
         ) :: {:ok, Segment.t()} | {:error, term()}
-  defp or_merged({:error, {:put_failed, _key, :unsupported_codec}}, merge), do: merge.()
+  defp or_merged({:error, {:put_failed, _key, :unsupported_segment}}, merge), do: merge.()
   defp or_merged(merged, _merge), do: merged
 
   @spec declared_schema(Runtime.t(), Store.table_ref()) :: {:ok, Schema.t()} | {:error, term()}
