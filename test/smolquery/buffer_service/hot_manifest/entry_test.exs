@@ -1,6 +1,7 @@
 defmodule Smolquery.BufferService.HotManifest.EntryTest do
   use ExUnit.Case, async: true
 
+  alias Smolquery.BufferService.HotManifest.BatchIds
   alias Smolquery.BufferService.HotManifest.Entry
   alias Smolquery.Segments.Segment
 
@@ -175,18 +176,41 @@ defmodule Smolquery.BufferService.HotManifest.EntryTest do
   end
 
   describe "batch ids" do
-    test "round-trip through the record" do
-      entry = %Entry{
-        id: "01KYWPEEGAM8FQVQS5S2QF26SV",
-        key: "analytics/events/01KYWPEEGAM8FQVQS5S2QF26SV.parquet",
-        row_count: 3,
-        byte_size: 100,
-        added_at: 1,
-        batch_ids: ["batch-a", "batch-b"]
+    setup do
+      %{
+        entry: %Entry{
+          id: "01KYWPEEGAM8FQVQS5S2QF26SV",
+          key: "analytics/events/01KYWPEEGAM8FQVQS5S2QF26SV.parquet",
+          row_count: 3,
+          byte_size: 100,
+          added_at: 1,
+          batch_ids: ["batch-a", "batch-b"]
+        }
       }
+    end
 
-      assert {:ok, restored} = entry |> Entry.to_record() |> Entry.from_record()
-      assert restored.batch_ids == ["batch-a", "batch-b"]
+    test "round-trip through the log record", %{entry: entry} do
+      line = entry |> Entry.to_record() |> JSON.encode!()
+
+      assert {:ok, restored} = line |> JSON.decode!() |> Entry.from_record()
+      assert restored == Entry.packed(entry)
+      assert BatchIds.to_list(restored.batch_ids) == ["batch-a", "batch-b"]
+    end
+
+    test "are a list of strings in the log, which every version reads", %{entry: entry} do
+      for form <- [entry, Entry.packed(entry)] do
+        record = form |> Entry.to_record() |> JSON.encode!() |> JSON.decode!()
+
+        assert record["batch_ids"] == ["batch-a", "batch-b"]
+      end
+    end
+
+    test "are not sent to the readers of a manifest", %{entry: entry} do
+      refute entry |> Entry.packed() |> Entry.to_manifest() |> Map.has_key?("batch_ids")
+    end
+
+    test "unpack to the entry that another node reads", %{entry: entry} do
+      assert entry |> Entry.packed() |> Entry.unpacked() == entry
     end
 
     test "a record from before batch ids existed restores empty" do
@@ -198,7 +222,7 @@ defmodule Smolquery.BufferService.HotManifest.EntryTest do
       }
 
       assert {:ok, restored} = Entry.from_record(record)
-      assert restored.batch_ids == []
+      assert BatchIds.to_list(restored.batch_ids) == []
     end
   end
 end

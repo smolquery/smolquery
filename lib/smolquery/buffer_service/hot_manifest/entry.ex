@@ -32,6 +32,7 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
   written.
   """
 
+  alias Smolquery.BufferService.HotManifest.BatchIds
   alias Smolquery.Segments.Segment
   alias Smolquery.StatText
 
@@ -47,7 +48,7 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
     :field_ids,
     stats: %{},
     claim_keys: [],
-    batch_ids: []
+    batch_ids: %BatchIds{}
   ]
 
   @type column_stats :: Segment.column_stats()
@@ -72,8 +73,23 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
           field_ids: field_ids(),
           stats: %{optional(String.t()) => column_stats()},
           claim_keys: [String.t()],
-          batch_ids: [String.t()]
+          batch_ids: BatchIds.t() | [String.t()]
         }
+
+  @doc """
+  The entry with its batch ids packed, as `HotManifest` holds it.
+  """
+  @spec packed(t()) :: t()
+  def packed(%__MODULE__{} = entry), do: %{entry | batch_ids: BatchIds.pack(entry.batch_ids)}
+
+  @doc """
+  The entry with its batch ids as a list of strings, for another node.
+
+  A node of a version without `BatchIds` writes the ids to its log and its index
+  from that list.
+  """
+  @spec unpacked(t()) :: t()
+  def unpacked(%__MODULE__{} = entry), do: %{entry | batch_ids: BatchIds.to_list(entry.batch_ids)}
 
   @doc """
   The entry describing a freshly written segment, added at `added_at`.
@@ -93,7 +109,7 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
       added_at: added_at,
       field_ids: segment.field_ids,
       stats: segment.stats,
-      batch_ids: batch_ids
+      batch_ids: BatchIds.pack(batch_ids)
     }
   end
 
@@ -137,12 +153,16 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
   def to_record(%__MODULE__{} = entry) do
     entry
     |> to_manifest()
-    |> Map.merge(%{"op" => "add", "key" => entry.key})
+    |> Map.merge(%{
+      "op" => "add",
+      "key" => entry.key,
+      "batch_ids" => BatchIds.pack(entry.batch_ids)
+    })
   end
 
   @doc """
-  The entry as a manifest reader receives it: the log record without the two
-  fields only the log needs (`"op"`, `"key"`).
+  The entry as a manifest reader receives it: the log record without the three
+  fields only the log needs (`"op"`, `"key"`, `"batch_ids"`).
 
   `stats: false` leaves the flush-time bounds out instead of building them and
   dropping them later. Encoding min, max and null_count for every column is most
@@ -161,7 +181,6 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
       "sealed_at" => entry.sealed_at,
       "retired_at" => entry.retired_at,
       "claim_keys" => entry.claim_keys,
-      "batch_ids" => entry.batch_ids,
       "field_ids" => entry.field_ids
     }
 
@@ -188,7 +207,7 @@ defmodule Smolquery.BufferService.HotManifest.Entry do
        sealed_at: Map.get(record, "sealed_at"),
        retired_at: Map.get(record, "retired_at"),
        claim_keys: Map.get(record, "claim_keys") || [],
-       batch_ids: Map.get(record, "batch_ids") || [],
+       batch_ids: BatchIds.pack(Map.get(record, "batch_ids") || []),
        field_ids: Map.get(record, "field_ids"),
        stats: record |> Map.get("stats", %{}) |> decode_stats()
      }}

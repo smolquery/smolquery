@@ -44,6 +44,13 @@ defmodule Smolquery.BufferService.HotManifestTest do
     entry
   end
 
+  defp index_bytes(manifest),
+    do: :ets.info(batch_index(manifest), :memory) * :erlang.system_info(:wordsize)
+
+  defp index_size(manifest), do: :ets.info(batch_index(manifest), :size)
+
+  defp batch_index(manifest), do: Module.concat(manifest.table, Batches)
+
   setup context do
     %{local: Store.Local.new(dir: Path.join(context.tmp_dir, "segments"))}
   end
@@ -1233,6 +1240,115 @@ defmodule Smolquery.BufferService.HotManifestTest do
 
       assert HotManifest.batch_ack(rebuilt, @table, "batch-a") ==
                {:ok, %{segment_id: entry.id, row_count: 2}}
+    end
+
+    test "a rewrite of the log keeps the ids for the next recovery", context do
+      manifest = context.manifest
+      segment = write(manifest, @table, rows(2))
+      {:ok, entry} = HotManifest.add(manifest, @table, segment, nil, ["batch-a", "batch-b"])
+      :ok = HotManifest.compact(manifest, @table)
+
+      rebuilt = start_manifest(context, context.local)
+      {:ok, _report} = HotManifest.recover(rebuilt, @table)
+
+      for id <- ["batch-a", "batch-b"] do
+        assert HotManifest.batch_ack(rebuilt, @table, id) ==
+                 {:ok, %{segment_id: entry.id, row_count: 2}}
+      end
+    end
+
+    test "a log written before the ids were packed still answers for them", context do
+      manifest = context.manifest
+      segment = write(manifest, @table, rows(2))
+      {:ok, path} = HotManifest.log_path(manifest, @table)
+      File.mkdir_p!(Path.dirname(path))
+
+      File.write!(path, """
+      {"added_at":1,"batch_ids":["batch-a","batch-b"],"byte_size":9,"claim_keys":[],\
+      "field_ids":null,"id":"#{segment.id}","key":"#{segment.key}","op":"add",\
+      "retired_at":null,"row_count":2,"sealed_at":null,"stats":{}}
+      """)
+
+      {:ok, %{entries: 1}} = HotManifest.recover(manifest, @table)
+
+      for id <- ["batch-a", "batch-b"] do
+        assert HotManifest.batch_ack(manifest, @table, id) ==
+                 {:ok, %{segment_id: segment.id, row_count: 2}}
+      end
+    end
+
+    test "recovery in a running node keeps the ids of live entries and forgets the others",
+         context do
+      manifest = context.manifest
+
+      {:ok, gone} =
+        HotManifest.add(manifest, @table, write(manifest, @table, rows(1)), nil, ["a"])
+
+      {:ok, kept} =
+        HotManifest.add(manifest, @table, write(manifest, @table, rows(2)), nil, ["b"])
+
+      {:ok, _} = HotManifest.add(manifest, @other, write(manifest, @other, rows(3)), nil, ["a"])
+
+      :ok = Store.delete(manifest.store, gone.key)
+      {:ok, %{missing: [_gone]}} = HotManifest.recover(manifest, @table)
+
+      assert HotManifest.batch_ack(manifest, @table, "a") == :error
+      assert {:ok, %{row_count: 3}} = HotManifest.batch_ack(manifest, @other, "a")
+
+      assert HotManifest.batch_ack(manifest, @table, "b") ==
+               {:ok, %{segment_id: kept.id, row_count: 2}}
+
+      :ok = HotManifest.drop(manifest, @table, [kept.id])
+      assert index_size(manifest) == 1
+    end
+
+    test "dropping a failed copy of a batch keeps the id of the copy that landed", %{
+      manifest: manifest
+    } do
+      {:ok, failed} =
+        HotManifest.add(manifest, @table, write(manifest, @table, rows(1)), nil, ["a"])
+
+      {:ok, landed} =
+        HotManifest.add(manifest, @table, write(manifest, @table, rows(1)), nil, ["a"])
+
+      :ok = HotManifest.drop(manifest, @table, [failed.id])
+
+      assert HotManifest.batch_ack(manifest, @table, "a") ==
+               {:ok, %{segment_id: landed.id, row_count: 1}}
+    end
+
+    test "an entry from another node answers for its ids, packed or not", context do
+      owner = context.manifest
+      segment = write(owner, @table, rows(2))
+      {:ok, entry} = HotManifest.add(owner, @table, segment, nil, ["batch-a", "batch-b"])
+
+      for received <- [entry, Entry.unpacked(entry)] do
+        replica = start_manifest(context, context.local)
+
+        assert HotManifest.put_entry(replica, @table, received) == {:ok, entry}
+        assert HotManifest.entry(replica, @table, entry.id) == {:ok, entry}
+
+        assert HotManifest.batch_ack(replica, @table, "batch-b") ==
+                 {:ok, %{segment_id: entry.id, row_count: 2}}
+      end
+    end
+
+    test "an id costs at most 150 bytes, and a read of its entry does not copy it", %{
+      manifest: manifest
+    } do
+      ids =
+        for n <- 1..2_000, do: :sha256 |> :crypto.hash(<<n::32>>) |> Base.encode16(case: :lower)
+
+      empty = index_bytes(manifest)
+      {:ok, _} = HotManifest.add(manifest, @table, write(manifest, @table, rows(1)), nil, ids)
+
+      {:ok, entry} =
+        HotManifest.entry(manifest, @table, hd(HotManifest.entries(manifest, @table)).id)
+
+      packed = entry.batch_ids |> :erlang.term_to_binary() |> byte_size()
+
+      assert (index_bytes(manifest) - empty + packed) / 2_000 <= 150
+      assert :erts_debug.flat_size(entry) < 500
     end
 
     test "batch index rows never pollute the entry listing", %{manifest: manifest} do

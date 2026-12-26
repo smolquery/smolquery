@@ -174,7 +174,8 @@ defmodule Smolquery.BufferService.Replicator.SegmentShipping do
   def commit(config, commit) do
     with {:ok, targets} <- targets(config, commit.name, commit.table_ref),
          {:ok, bytes} <- segment_bytes(commit.store, commit.segment.key) do
-      args = [commit.table_ref, commit.entry, bytes, RingEpoch.current_epoch(commit.name)]
+      entry = Entry.unpacked(commit.entry)
+      args = [commit.table_ref, entry, bytes, RingEpoch.current_epoch(commit.name)]
 
       case ship(targets, commit.name, :accept_replica, args) do
         :ok -> :ok
@@ -417,7 +418,9 @@ defmodule Smolquery.BufferService.Replicator.SegmentShipping do
   defp reship_entry({_transport, node, _instance} = target, mutation, epoch, id) do
     with {:ok, entry} <- owner_entry(node, mutation, id),
          {:ok, bytes} <- reshippable_bytes(node, mutation.store, id, entry.key) do
-      ship([target], mutation.name, :accept_replica, [mutation.table_ref, entry, bytes, epoch])
+      args = [mutation.table_ref, Entry.unpacked(entry), bytes, epoch]
+
+      ship([target], mutation.name, :accept_replica, args)
     end
   end
 

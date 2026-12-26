@@ -106,7 +106,7 @@ defmodule Smolquery.BufferService.HotManifest do
   unsealed backlog depth; the same ratio at `op="live_claim"` is the mean claim
   size.
 
-  `entry/3`, `batch_ack/3` and `live_claim/2` are single-key lookups and are not
+  `entry/3`, `batch_ack/3` and `live_claim/2` look up full keys and are not
   instrumented — they run per segment request or per maintenance tick, and a
   counter per lookup would cost more than the lookup.
 
@@ -161,6 +161,18 @@ defmodule Smolquery.BufferService.HotManifest do
   and `Smolquery.BufferService.Backlog` refuses a commit once the node's
   count reaches `backlog_max_entries`, which is derived from the container's
   memory limit so a node can always adopt what it holds after a restart.
+
+  ## What the ids of the batches cost
+
+  Every batch with an id adds a row to the batch index, `{key, segment}` with
+  two 128-bit integers, which is 112 bytes, and its id to the packed
+  `batch_ids` of the entry, which is 35 bytes for 64 hex characters
+  (`Smolquery.BufferService.HotManifest.BatchIds`). Both stay until the entry is
+  reaped, so a node holds about `batches a second x (seconds until the seal +
+  retire_grace_ms / 1000) x 150` bytes. The row does not name the table or the
+  text of the id, so it can only be found through its entry. That is why an entry
+  leaves the entries table after its rows have left the batch index, never
+  before.
 
   ## How the *log* shrinks, which is a different question (T-319)
 
@@ -240,7 +252,9 @@ defmodule Smolquery.BufferService.HotManifest do
 
   use GenServer
 
+  alias Smolquery.BufferService.HotManifest.BatchIds
   alias Smolquery.BufferService.HotManifest.Entry
+  alias Smolquery.Segments.Id
   alias Smolquery.Segments.Segment
   alias Smolquery.Segments.Store
   alias Smolquery.Telemetry
@@ -410,6 +424,8 @@ defmodule Smolquery.BufferService.HotManifest do
   @spec put_entry(t(), Store.table_ref(), Entry.t(), log() | nil) ::
           {:ok, Entry.t()} | {:error, term()}
   def put_entry(%__MODULE__{} = manifest, table_ref, %Entry{} = entry, log \\ nil) do
+    entry = Entry.packed(entry)
+
     with :ok <- append(manifest, table_ref, Entry.to_record(entry), log) do
       held = entry(manifest, table_ref, entry.id)
 
@@ -454,13 +470,17 @@ defmodule Smolquery.BufferService.HotManifest do
   idempotency key and gets the original commit's ack instead of a second
   write. The index is rebuilt from the manifest log on recovery and an id
   lives exactly as long as its entry, so the window stays closed across a
-  restart and the index is bounded by the grace-period reaper.
+  restart and the index is bounded by the grace-period reaper. The index names
+  the segment, and the `row_count` comes from its entry.
   """
   @spec batch_ack(t(), Store.table_ref(), String.t()) ::
           {:ok, %{segment_id: String.t(), row_count: non_neg_integer()}} | :error
   def batch_ack(%__MODULE__{table: table}, table_ref, batch_id) do
-    case :ets.lookup(batches(table), {table_ref, batch_id}) do
-      [{_key, ack}] -> {:ok, ack}
+    with [{_key, segment}] <- :ets.lookup(batches(table), BatchIds.key(table_ref, batch_id)),
+         segment_id = Id.from_integer(segment),
+         [row_count] <- :ets.select(table, row_count_spec(table_ref, segment_id)) do
+      {:ok, %{segment_id: segment_id, row_count: row_count}}
+    else
       [] -> :error
     end
   end
@@ -1418,6 +1438,9 @@ defmodule Smolquery.BufferService.HotManifest do
   defp newest_spec(table_ref, before, stats),
     do: [{{{table_ref, :"$2"}, :"$1"}, [{:<, :"$2", before}], [entry_body(stats)]}]
 
+  defp row_count_spec(table_ref, id),
+    do: [{{{table_ref, id}, %{row_count: :"$1"}}, [], [:"$1"]}]
+
   defp settled_spec(table_ref, snapshot) do
     [
       {{{table_ref, :_}, %{id: :"$1", sealed_at: :"$2", claim_keys: :"$3"}},
@@ -1560,20 +1583,28 @@ defmodule Smolquery.BufferService.HotManifest do
   defp read_entries(_raised), do: 0
 
   defp index_batches(%__MODULE__{table: table}, table_ref, %Entry{} = entry) do
-    ack = %{segment_id: entry.id, row_count: entry.row_count}
-
-    Enum.each(entry.batch_ids, &:ets.insert(batches(table), {{table_ref, &1}, ack}))
+    table_ref |> batch_rows(entry) |> Enum.each(&:ets.insert(batches(table), &1))
   end
 
   defp forget(%__MODULE__{} = manifest, table_ref, %Entry{} = entry) do
+    forget_batches(manifest, table_ref, entry)
     :ets.delete(manifest.table, {table_ref, entry.id})
     unindex_retired(manifest, table_ref, {:ok, entry})
-    forget_batches(manifest, table_ref, entry)
     track_depth(manifest, table_ref, {0, 0}, weight(entry))
   end
 
-  defp forget_batches(%__MODULE__{table: table}, table_ref, %Entry{} = entry),
-    do: Enum.each(entry.batch_ids, &:ets.delete(batches(table), {table_ref, &1}))
+  # Deletes the whole row, not whatever the key holds: a batch that failed to
+  # replicate and was sent again has its id in two entries, and the drop of the
+  # first must not forget the second.
+  defp forget_batches(%__MODULE__{table: table}, table_ref, %Entry{} = entry) do
+    table_ref |> batch_rows(entry) |> Enum.each(&:ets.delete_object(batches(table), &1))
+  end
+
+  defp batch_rows(table_ref, %Entry{id: id, batch_ids: batch_ids}) do
+    {:ok, segment} = Id.to_integer(id)
+
+    for key <- BatchIds.keys(batch_ids, table_ref), do: {key, segment}
+  end
 
   defp replace(%__MODULE__{table: table} = manifest, table_ref, entries) do
     keep = MapSet.new(entries, & &1.id)
@@ -1586,9 +1617,11 @@ defmodule Smolquery.BufferService.HotManifest do
       |> :ets.select(entry_spec(table_ref, true))
       |> Enum.reject(&MapSet.member?(keep, &1.id))
 
-    Enum.each(removed, &:ets.delete(table, {table_ref, &1.id}))
+    Enum.each(removed, fn entry ->
+      forget_batches(manifest, table_ref, entry)
+      :ets.delete(table, {table_ref, entry.id})
+    end)
 
-    :ets.match_delete(batches(table), {{table_ref, :_}, :_})
     :ets.match_delete(retired(table), {{table_ref, :_, :_}, :_})
     Enum.each(entries, &index_batches(manifest, table_ref, &1))
     Enum.each(entries, &index_retired(manifest, table_ref, &1))

@@ -57,6 +57,18 @@ defmodule Smolquery.BufferService.AdopterTest do
     assert Registry.lookup(Runtime.registry(restarted), @other) != []
   end
 
+  test "an adopted table answers a repeated batch with the ack of the first", context do
+    name = start_buffer_service(context)
+    batch = Map.put(batch(), :batch_id, "once")
+
+    {:ok, ack} = Client.write_batch(name, @table, batch)
+    stop_supervised!(name)
+    restarted = start_buffer_service(context, name: name)
+
+    assert Client.write_batch(restarted, @table, batch) == {:ok, ack}
+    assert {:ok, [_only_the_first]} = Client.hot_manifest(restarted, @table)
+  end
+
   test "an adopted table seals its stranded tail without any further write", context do
     name = start_buffer_service(context)
 
