@@ -28,8 +28,10 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   fsynced, so no caller was answered for it. Nothing is ever appended behind
   such a record, because a failed append closes the file for good.
 
-  The term is decoded without `:safe`: at boot the modules whose names the
-  schema holds may not be loaded yet, and only this node writes these files.
+  The term is decoded with `:safe`, which refuses an atom the node does not know
+  yet. The atoms of a schema come from `Smolquery.Schema` and
+  `Smolquery.Schema.Field`. Recovery runs at boot, before anything else needs
+  those modules, so it loads them first.
 
   The fsync covers the contents of the file and not its directory entry, the
   same accepted window as in `Smolquery.Segments.Store.Local`.
@@ -161,7 +163,11 @@ defmodule Smolquery.BufferService.TableBuffer.CommitLog do
   defp parse(_torn_or_empty, records), do: Enum.reverse(records)
 
   @spec decode(iodata()) :: logged()
-  defp decode(term), do: term |> IO.iodata_to_binary() |> :erlang.binary_to_term()
+  defp decode(term) do
+    Enum.each([Schema, Schema.Field], &Code.ensure_loaded!/1)
+
+    term |> IO.iodata_to_binary() |> :erlang.binary_to_term([:safe])
+  end
 
   @spec ids(Runtime.t(), Store.table_ref()) :: [String.t()]
   defp ids(runtime, table_ref) do
