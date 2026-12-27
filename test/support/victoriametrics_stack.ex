@@ -159,8 +159,11 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
   end
 
   @doc "The tables of a source: each one's name, schema and clustering."
-  def tables(source),
-    do: Tables.definitions(%Runtime{name: __MODULE__, password: @password, table: @table}, source)
+  def tables(source) do
+    catalog = DuckLake.new(engine: __MODULE__)
+    runtime = %Runtime{name: __MODULE__, password: @password, catalog: catalog, table: @table}
+    Tables.definitions(runtime, source)
+  end
 
   defp sources(:split), do: [:samples, :points]
   defp sources(:none), do: []
