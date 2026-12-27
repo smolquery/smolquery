@@ -15,6 +15,8 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
   @from_time ~N[2026-09-19 10:00:00.000000]
   @to_time ~N[2026-09-19 11:00:00.000000]
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   defp selector(text) do
     {:ok, expr} = MetricsQL.parse(text)
     expr

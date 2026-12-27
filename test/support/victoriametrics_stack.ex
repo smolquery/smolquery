@@ -109,7 +109,7 @@ defmodule Smolquery.Test.VictoriaMetricsStack do
        catalog: catalog,
        buffer_name: buffer,
        buffer_base_url: HotServer.base_url(buffer),
-       engine_extensions: [:httpfs],
+       engine_extensions: [:httpfs | DuckLake.metadata_extensions(metadata)],
        allowed_directories: [context.tmp_dir],
        job_bootstrap: [DuckLake.attach_statement(DuckLake.default_catalog(), metadata, data_path)]}
       |> then(fn {supervisor, base} -> {supervisor, Keyword.merge(base, query_opts)} end),

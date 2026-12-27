@@ -13,6 +13,8 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
   @t0_ms 1_789_812_000_000
   @range {@t0_ms, @t0_ms + 60_000}
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   defp runtime, do: Runtime.new(name: :labels_test, password: "p")
 
   defp selector(text) do

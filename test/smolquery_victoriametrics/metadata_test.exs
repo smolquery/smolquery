@@ -14,6 +14,8 @@ defmodule SmolqueryVictoriaMetrics.MetadataTest do
   @t0 1_789_812_000
   @t0_ms @t0 * 1000
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   describe "range/2, as getCommonParamsForLabelsAPI has it" do
     test "no start or end is the 5 minutes before now, now rounded to the second" do
       assert Metadata.range(%{}, 1_000_000_123) == {:ok, {999_700_000, 1_000_000_000}}

@@ -35,6 +35,8 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
     timestamps: [0, 30_000, 60_000]
   }
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   defp plan(query) do
     {:ok, expr} = MetricsQL.parse(query)
     Pushdown.plan(Constants.prepare(expr), @context)

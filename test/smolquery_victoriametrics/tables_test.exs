@@ -25,6 +25,8 @@ defmodule SmolqueryVictoriaMetrics.TablesTest do
   @t0 1_789_812_000
   @t0_ms @t0 * 1_000
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   defp selector(text) do
     {:ok, expr} = MetricsQL.parse(text)
     expr

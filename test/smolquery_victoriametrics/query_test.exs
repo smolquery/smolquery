@@ -22,6 +22,8 @@ defmodule SmolqueryVictoriaMetrics.QueryTest do
   @t0_ms @t0 * 1000
   @inf 1.797_693_134_862_315_7e308
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   setup context do
     stack = VictoriaMetricsStack.start(context)
 

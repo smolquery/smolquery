@@ -43,6 +43,8 @@ defmodule SmolqueryVictoriaMetrics.WriteColumnsTest do
     {%{"__name__" => "up"}, 5}
   ]
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   defp load(steps), do: Enum.map(@load, fn {labels, step} -> {labels, samples(steps, step)} end)
 
   defp samples(steps, step),

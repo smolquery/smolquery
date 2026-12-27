@@ -29,6 +29,8 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
   @day 86_400_000
   @series {"metrics", "samples_series"}
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   setup context do
     stack =
       VictoriaMetricsStack.start(context,

@@ -70,6 +70,8 @@ defmodule SmolqueryVictoriaMetrics.TablesAnswersTest do
 
   @lists ["series", "labels", "label/code/values", "label/__name__/values"]
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   setup_all do
     dir = Path.join(System.tmp_dir!(), "vm_tables_answers_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
