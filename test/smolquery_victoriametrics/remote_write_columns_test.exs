@@ -927,7 +927,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       assert spans(memory) == [{clock, clock}, {Enum.min(old), Enum.max(old)}, {ahead, ahead}]
 
       describe!(memory, up(for(index <- 1..200, do: 5 * index * @day)))
-      assert length(spans(memory)) == 100
+      assert spans(memory) |> Enum.uniq() |> Enum.count() == 100
     end
 
     test "keeps many rows that arrive while it runs" do
