@@ -486,31 +486,33 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
 
     test "a pushed aggregate answers what the evaluator answers, over a range and at an instant",
          %{stack: stack} do
-      for query <- @queries do
-        assert {:ok, _plan} = plan(query), query
+      for query <- @queries, do: assert({:ok, _plan} = plan(query), query)
 
-        range = %{"query" => query, "start" => "#{@t0}", "end" => "#{@t0 + 300}", "step" => "15s"}
+      requests =
+        for query <- @queries,
+            {kind, params} <- [
+              range: %{"start" => "#{@t0}", "end" => "#{@t0 + 300}", "step" => "15s"},
+              range: %{"start" => "#{@t0 + 11}", "end" => "#{@t0 + 250}", "step" => "13s"},
+              instant: %{"time" => "#{@t0 + 100}"},
+              instant: %{"time" => "#{@t0 + 101}"}
+            ],
+            do: {kind, Map.put(params, "query", query)}
 
-        off_grid = %{
-          "query" => query,
-          "start" => "#{@t0 + 11}",
-          "end" => "#{@t0 + 250}",
-          "step" => "13s"
-        }
+      answers =
+        requests
+        |> Task.async_stream(
+          fn {kind, params} ->
+            {answer(stack, path(kind), params), evaluated(stack, kind, params)}
+          end,
+          max_concurrency: 4,
+          timeout: :infinity
+        )
+        |> Enum.map(fn {:ok, answers} -> answers end)
 
-        instant = %{"query" => query, "time" => "#{@t0 + 100}"}
-        odd_instant = %{"query" => query, "time" => "#{@t0 + 101}"}
+      assert Enum.count(answers) == 4 * Enum.count(@queries)
 
-        for params <- [range, off_grid] do
-          assert {query, params, answer(stack, "/api/v1/query_range", params)} ==
-                   {query, params, evaluated(stack, :range, params)}
-        end
-
-        for params <- [instant, odd_instant] do
-          assert {query, params, answer(stack, "/api/v1/query", params)} ==
-                   {query, params, evaluated(stack, :instant, params)}
-        end
-      end
+      for {request, {pushed, evaluated}} <- Enum.zip(requests, answers),
+          do: assert({request, pushed} == {request, evaluated})
     end
 
     test "frame/3 is run/3 up to the frame series/3 reads", %{stack: stack} do
@@ -620,6 +622,9 @@ defmodule SmolqueryVictoriaMetrics.PushdownTest do
       end
     end
   end
+
+  defp path(:range), do: "/api/v1/query_range"
+  defp path(:instant), do: "/api/v1/query"
 
   defp evaluated(stack, :range, params) do
     {:ok, start} = Params.time(params, "start", 0)
