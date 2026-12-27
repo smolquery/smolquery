@@ -23,8 +23,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
       the table is dropped or loses a segment. `forget_described/1` empties the
       set, and `SmolqueryVictoriaMetrics.LabelCheck` compares it with the table.
       Rows with another `until` than the latest are in it too, the *past rows*,
-      for a sender of history. A check does not read those and drops them, so
-      each one in use is written again once a check.
+      for a sender of history. The set notes which rows a sample needed. A check
+      reads those too and drops the others that do not describe the present.
 
   ## Label rows
 
@@ -40,9 +40,9 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
   The caller writes them and then calls `describe/2`. Until it does, every body
   that needs them lists them again, so a write that failed loses no labels. A
-  row can be listed again later: after a restart, when the set is full, or after a
-  check when it does not describe the present. A reader of the label table has to
-  take a row it already has.
+  row can be listed again later: after a restart, when the set is full, or when it
+  does not describe the present and no sample needed it between two checks. A
+  reader of the label table has to take a row it already has.
 
   ## Encodings
 
@@ -129,6 +129,12 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
           | {:decoder_failed, String.t()}
 
   @type memory :: reference()
+
+  @typedoc """
+  Rows of the label table for `finish_check/4`: their series and their `until` in
+  milliseconds, one native 64-bit integer a row in each.
+  """
+  @type table_rows :: {series :: binary(), until_ms :: binary()}
 
   @doc """
   An empty memory.
@@ -246,14 +252,27 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   def abandon_check(memory, epoch), do: Native.abandon_check(memory, epoch)
 
   @doc """
-  Ends the check of `epoch`: the described set becomes what the table held, one
-  native 64-bit integer a row in `series` and in `until_ms`, and what
-  `describe/2` added since `begin_check/1`. Past rows from before are gone.
+  Where in the label table the rows are that samples needed since the last check
+  and that do not describe the present. The bounds on `until` of the present are
+  those of `SmolqueryVictoriaMetrics.SeriesId.described/2`.
+
+  Answers the first and the last `until` of each span, a hundred spans at most. A
+  sender of history needs one, however many series it sends.
+  """
+  @spec spans_in_use(memory(), {integer(), integer()}) :: [{integer(), integer()}]
+  def spans_in_use(memory, {after_ms, up_to_ms}),
+    do: Native.spans_in_use(memory, after_ms, up_to_ms)
+
+  @doc """
+  Ends the check of `epoch`: the described set becomes what the table held and what
+  `describe/2` added since `begin_check/1`. Of `present`, the rows that describe the
+  present, it takes those of the series it knew, and of `others`, which are the rows
+  in `spans_in_use/2`, those that a sample needed since the last check.
 
   Answers false, and leaves the set alone, when it was emptied in between.
   Writers are held up for the exchange only, not while the new set is built.
   """
-  @spec finish_check(memory(), non_neg_integer(), binary(), binary()) :: boolean()
-  def finish_check(memory, epoch, series, until_ms),
-    do: Native.finish_check(memory, epoch, series, until_ms)
+  @spec finish_check(memory(), non_neg_integer(), table_rows(), table_rows()) :: boolean()
+  def finish_check(memory, epoch, present, others),
+    do: Native.finish_check(memory, epoch, present, others)
 end

@@ -19,9 +19,9 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
 
   These are the rows that describe a sample of this moment
   (`SmolqueryVictoriaMetrics.SeriesId.described/2`). A series that stopped has
-  none after a day and leaves the set. A row of a sample from the future is not
-  read either, so one wrong clock does not keep the row that the present needs
-  out of the set.
+  none after a day and leaves the set. The latest row of a series can be one of a
+  sample from the future. It is not among these, so one wrong clock does not keep
+  the row that the present needs out of the set.
 
   The table has the series of all nodes, and those that this node has not written
   stay out of its set. Taken in, they would fill it, and a new series of this node
@@ -29,11 +29,23 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   own row for a series, once a day: behind a load balancer a series has as many
   rows a day as there are nodes that got a sample of it in time.
 
-  Rows for older samples are not read, because a sender of history is rare and
-  the table can hold any number of them. So the set forgets the ones it knew, and
-  the next body that needs one writes it again. That costs a sender of history one
-  repeated row for each series and day it sends, once a check, and repairs a lost
-  one in the same time.
+  ## History
+
+  Rows for other times are read only when samples needed some since the last
+  check, and only those between the first and the last `until` of them:
+
+      SELECT DISTINCT series, epoch_ms(until) AS until FROM (
+        SELECT series, until FROM metrics.samples_series
+        WHERE until BETWEEN first AND last LIMIT ten times described_series_entries)
+
+  The set keeps the ones that are there and were needed. So a sender of history
+  writes a row once, and a lost one again within the same time as a sender of the
+  present. The set forgets a row that nothing needed between two checks, or it
+  would fill with every day that was ever sent.
+
+  The table can hold any number of rows for those days, from other nodes or from an
+  import that has moved on to other series. The limit bounds what is read. A row
+  that it leaves out is forgotten, and the next body that needs it writes it again.
 
   ## Rows that arrive meanwhile
 
@@ -69,9 +81,9 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   def run(%Runtime{} = runtime, memory, now_ms) do
     epoch = RemoteWriteColumns.begin_check(memory)
 
-    case described(runtime, now_ms) do
-      {:ok, series, untils} ->
-        finished(RemoteWriteColumns.finish_check(memory, epoch, series, untils))
+    case described(runtime, memory, SeriesId.described(now_ms, now_ms)) do
+      {:ok, present, others} ->
+        finished(RemoteWriteColumns.finish_check(memory, epoch, present, others))
 
       unanswered ->
         :ok = RemoteWriteColumns.abandon_check(memory, epoch)
@@ -83,34 +95,76 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   defp finished(true), do: :ok
   defp finished(false), do: :superseded
 
-  @spec described(Runtime.t(), integer()) ::
-          {:ok, binary(), binary()} | :missing | {:error, term()}
-  defp described(runtime, now_ms) do
+  @spec described(Runtime.t(), RemoteWriteColumns.memory(), {integer(), integer()}) ::
+          {:ok, RemoteWriteColumns.table_rows(), RemoteWriteColumns.table_rows()}
+          | :missing
+          | {:error, term()}
+  defp described(runtime, memory, bounds) do
     case Catalog.table_schema(runtime.catalog, Runtime.series_table(runtime)) do
-      {:ok, _schema} -> read(runtime, SeriesId.described(now_ms, now_ms))
-      {:error, {:unknown_table, _table}} -> :missing
-      {:error, reason} -> {:error, reason}
+      {:ok, _schema} ->
+        with {:ok, present} <- present(runtime, bounds),
+             {:ok, others} <- others(runtime, RemoteWriteColumns.spans_in_use(memory, bounds)),
+             do: {:ok, present, others}
+
+      {:error, {:unknown_table, _table}} ->
+        :missing
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  @spec read(Runtime.t(), {integer(), integer()}) ::
-          {:ok, binary(), binary()} | {:error, term()}
-  defp read(runtime, {after_ms, up_to_ms}) do
+  @spec present(Runtime.t(), {integer(), integer()}) ::
+          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
+  defp present(runtime, {after_ms, up_to_ms}) do
     sql =
       "SELECT series, epoch_ms(max(until)) AS until FROM #{Tables.series(runtime)} " <>
         "WHERE until > $1 AND until <= $2 GROUP BY series"
 
-    opts = [
-      timeout_ms: @timeout_ms,
-      result_max_rows: @most_rows_an_entry * runtime.described_series_entries
-    ]
+    read(runtime, sql, [after_ms, up_to_ms])
+  end
 
-    with {:ok, earliest} <- Samples.time(after_ms),
-         {:ok, latest} <- Samples.time(up_to_ms),
-         {:ok, frame} <- Samples.run(runtime, sql, [earliest, latest], opts) do
-      {:ok, packed(frame, "series"), packed(frame, "until")}
+  @spec others(Runtime.t(), [{integer(), integer()}]) ::
+          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
+  defp others(_runtime, []), do: {:ok, {"", ""}}
+
+  defp others(runtime, spans) do
+    within =
+      Enum.map_join(0..(length(spans) - 1), " OR ", fn index ->
+        "until BETWEEN $#{2 * index + 1} AND $#{2 * index + 2}"
+      end)
+
+    sql =
+      "SELECT DISTINCT series, epoch_ms(until) AS until FROM " <>
+        "(SELECT series, until FROM #{Tables.series(runtime)} WHERE #{within} " <>
+        "LIMIT #{most_rows(runtime)})"
+
+    read(runtime, sql, Enum.flat_map(spans, &Tuple.to_list/1))
+  end
+
+  @spec read(Runtime.t(), String.t(), [integer()]) ::
+          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
+  defp read(runtime, sql, times_ms) do
+    opts = [timeout_ms: @timeout_ms, result_max_rows: most_rows(runtime)]
+
+    with {:ok, times} <- times(times_ms),
+         {:ok, frame} <- Samples.run(runtime, sql, times, opts) do
+      {:ok, {packed(frame, "series"), packed(frame, "until")}}
     end
   end
+
+  @spec times([integer()]) :: {:ok, [NaiveDateTime.t()]} | {:error, term()}
+  defp times(times_ms) do
+    Enum.reduce_while(Enum.reverse(times_ms), {:ok, []}, fn time_ms, {:ok, times} ->
+      case Samples.time(time_ms) do
+        {:ok, time} -> {:cont, {:ok, [time | times]}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  @spec most_rows(Runtime.t()) :: pos_integer()
+  defp most_rows(runtime), do: @most_rows_an_entry * runtime.described_series_entries
 
   @spec packed(DataFrame.t(), String.t()) :: binary()
   defp packed(frame, column) do

@@ -171,16 +171,28 @@ fn abandon_check(memory: ResourceArc<SeriesMemory>, epoch: u64) -> Atom {
     atoms::ok()
 }
 
-/// `series` and `until_ms` as `describe` takes them.
+/// The rows of the present have an `until` after `after_ms`, up to `up_to_ms`.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn spans_in_use(
+    memory: ResourceArc<SeriesMemory>,
+    after_ms: i64,
+    up_to_ms: i64,
+) -> Vec<(i64, i64)> {
+    memory.described.spans_in_use(after_ms + 1..up_to_ms + 1)
+}
+
+/// Each of `present` and `others` is `series` and `until_ms` as `describe` takes
+/// them.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn finish_check(
     memory: ResourceArc<SeriesMemory>,
     epoch: u64,
-    series: Binary,
-    until_ms: Binary,
+    present: (Binary, Binary),
+    others: (Binary, Binary),
 ) -> NifResult<bool> {
-    let rows = rows(&series, &until_ms)?;
-    Ok(memory.described.finish_check(epoch, &rows))
+    let present = rows(&present.0, &present.1)?;
+    let others = rows(&others.0, &others.1)?;
+    Ok(memory.described.finish_check(epoch, &present, &others))
 }
 
 fn rows(series: &[u8], until_ms: &[u8]) -> NifResult<Vec<(i64, i64)>> {

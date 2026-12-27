@@ -748,9 +748,22 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
   describe "a check of the described set" do
     defp packed(integers), do: for(value <- integers, into: "", do: <<value::native-signed-64>>)
 
-    defp finish(memory, epoch, rows) do
+    defp finish(memory, epoch, present, others \\ []) do
+      RemoteWriteColumns.finish_check(memory, epoch, table_rows(present), table_rows(others))
+    end
+
+    defp table_rows(rows) do
       {series, untils} = Enum.unzip(rows)
-      RemoteWriteColumns.finish_check(memory, epoch, packed(series), packed(untils))
+      {packed(series), packed(untils)}
+    end
+
+    defp spans(memory, now_ms \\ @now_ms),
+      do: RemoteWriteColumns.spans_in_use(memory, SeriesId.described(now_ms, now_ms))
+
+    defp within(rows, spans) do
+      for {_series, until_ms} = row <- rows,
+          Enum.any?(spans, fn {first, last} -> until_ms in first..last end),
+          do: row
     end
 
     defp rows(%{rows: rows}),
@@ -830,20 +843,91 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       assert %{described: 1} = RemoteWriteColumns.memory_stats(memory)
     end
 
-    test "drops the past rows, which the read cannot confirm, but not those of a later body" do
+    test "drops the past rows that the table has lost, but not those of a later body" do
       memory = memory()
       present = describe!(memory, up([@now_ms]))
-      describe!(memory, history(3..5))
+      old = rows(describe!(memory, history(3..5)))
       {:ok, slow} = decode(memory, history([6]))
 
       epoch = RemoteWriteColumns.begin_check(memory)
+      assert within(old, spans(memory)) == old
       assert untils(decode(memory, history(3..5))) == []
       :ok = RemoteWriteColumns.describe(memory, slow)
       describe!(memory, history([7]))
-      assert finish(memory, epoch, rows(present))
+      assert finish(memory, epoch, rows(present), tl(old))
 
-      assert past(memory) == 1
-      assert row_count(decode(memory, up([@now_ms]) <> history(3..7))) == 4
+      assert past(memory) == 3
+      assert row_count(decode(memory, up([@now_ms]) <> history(3..7))) == 2
+    end
+
+    test "keeps the rows of a sender of history, and only while it needs them" do
+      for live? <- [true, false] do
+        memory = memory()
+        present = if live?, do: rows(describe!(memory, up([@now_ms]))), else: []
+        old = rows(describe!(memory, history(3..5)))
+
+        for _check <- 1..3 do
+          assert untils(decode(memory, history(3..5))) == []
+          epoch = RemoteWriteColumns.begin_check(memory)
+          assert within(old, spans(memory)) == old
+          assert finish(memory, epoch, present, old)
+        end
+
+        assert untils(decode(memory, history([4]))) == []
+        epoch = RemoteWriteColumns.begin_check(memory)
+        assert finish(memory, epoch, present, old)
+        assert untils(decode(memory, history(3..5))) |> length() == 2
+
+        for _check <- 1..2 do
+          epoch = RemoteWriteColumns.begin_check(memory)
+          assert finish(memory, epoch, present, old)
+        end
+
+        assert spans(memory) == []
+        assert %{described_past: 0} = stats = RemoteWriteColumns.memory_stats(memory)
+        assert stats.described == length(present)
+      end
+    end
+
+    test "takes only the rows of other times that this node needed" do
+      memory = memory()
+      old = rows(describe!(memory, history([3])))
+      {:ok, other} = decode(memory, up([@now_ms - 6 * @day], [{"job", "of_another_node"}]))
+      [{series, until_ms}] = old
+
+      epoch = RemoteWriteColumns.begin_check(memory)
+      assert finish(memory, epoch, [], old ++ rows(other) ++ [{series, until_ms - @day}])
+      assert %{described: 1, described_past: 0} = RemoteWriteColumns.memory_stats(memory)
+      assert untils(decode(memory, history([3]))) == []
+    end
+
+    test "knows a row in use again when the sender stays with labels that are read each time" do
+      memory = memory(max_run_bytes: 1)
+      old = rows(describe!(memory, history(3..5)))
+
+      for _check <- 1..3 do
+        assert untils(decode(memory, history(3..5))) == []
+        epoch = RemoteWriteColumns.begin_check(memory)
+        assert within(old, spans(memory)) == old
+        assert finish(memory, epoch, [], old)
+      end
+    end
+
+    test "asks for the days in use as one span, for a wrong clock as another, and for a hundred at most" do
+      memory = memory()
+      describe!(memory, up([@now_ms]))
+      assert spans(memory) == []
+
+      days = for ago <- 10..40, do: @now_ms - ago * @day
+      old = Enum.map(rows(describe!(memory, up(days))), &elem(&1, 1))
+      assert spans(memory) == [{Enum.min(old), Enum.max(old)}]
+
+      [{_series, clock}] = rows(describe!(memory, up([1])))
+      [{_series, ahead}] = rows(describe!(memory, up([@now_ms + 90 * @day])))
+      assert spans(memory) == [{clock, clock}, {Enum.min(old), Enum.max(old)}, {ahead, ahead}]
+
+      describe!(memory, up(for(index <- 1..200, do: 5 * index * @day)))
+      assert length(spans(memory)) == 100
     end
 
     test "keeps many rows that arrive while it runs" do
@@ -876,14 +960,19 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       memory = memory()
       epoch = RemoteWriteColumns.begin_check(memory)
 
-      for {series, untils} <- [{packed([1]), ""}, {"1", "1"}],
+      for wrong <- [{packed([1]), ""}, {"1", "1"}],
+          {present, others} <- [{wrong, {"", ""}}, {{"", ""}, wrong}],
           do:
             assert_raise(ArgumentError, fn ->
-              RemoteWriteColumns.finish_check(memory, epoch, series, untils)
+              RemoteWriteColumns.finish_check(memory, epoch, present, others)
             end)
     end
 
-    defp latest_rows(table), do: table |> Enum.reduce(%{}, &latest/2) |> Map.to_list()
+    defp read(table, now_ms, spans) do
+      {after_ms, up_to_ms} = SeriesId.described(now_ms, now_ms)
+      present = Enum.filter(table, fn {_, until} -> until > after_ms and until <= up_to_ms end)
+      {present |> Enum.reduce(%{}, &latest/2) |> Map.to_list(), within(table, spans)}
+    end
 
     defp event(model, :decode, now_ms) do
       body = random_body(now_ms)
@@ -922,14 +1011,18 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       %{model | table: table, lost?: true, lost_since_begin?: true}
     end
 
-    defp event(%{check: nil} = model, :check, _now_ms) do
+    defp event(%{check: nil} = model, :check, now_ms) do
       epoch = RemoteWriteColumns.begin_check(model.memory)
-      %{model | check: {epoch, latest_rows(model.table)}, lost_since_begin?: false}
+      spans = spans(model.memory, now_ms)
+      at_the_start = read(model.table, now_ms, spans)
+      %{model | check: {epoch, now_ms, spans, at_the_start}, lost_since_begin?: false}
     end
 
-    defp event(%{check: {epoch, at_the_start}} = model, :check, _now_ms) do
-      read = if :rand.uniform(2) == 1, do: at_the_start, else: latest_rows(model.table)
-      assert finish(model.memory, epoch, read)
+    defp event(%{check: {epoch, began_ms, spans, at_the_start}} = model, :check, _now_ms) do
+      {present, others} =
+        if :rand.uniform(2) == 1, do: at_the_start, else: read(model.table, began_ms, spans)
+
+      assert finish(model.memory, epoch, present, others)
       %{model | check: nil, lost?: model.lost_since_begin?}
     end
 

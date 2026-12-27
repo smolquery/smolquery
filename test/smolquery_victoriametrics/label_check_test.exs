@@ -173,6 +173,28 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     assert jobs_at(stack, now_ms - 10 * @day) == ["a"]
   end
 
+  test "a sender of history writes its label rows once, and the set forgets them after it",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    old = now_ms - 40 * @day
+    write(stack, ["live", "both"], now_ms)
+    write(stack, ["old", "both"], old)
+    write(stack, ["clock"], 1_000)
+    written = length(hot_ids(stack))
+
+    for index <- 1..3 do
+      assert DescribedSeries.check(stack.columnar) == :ok
+      write(stack, ["old", "both"], old + index)
+      write(stack, ["clock"], 1_000 + index)
+      write(stack, ["live"], now_ms + index)
+    end
+
+    assert length(hot_ids(stack)) == written
+    assert jobs_at(stack, old + 3) == ["both", "old"]
+
+    for _check <- 1..2, do: assert(DescribedSeries.check(stack.columnar) == :ok)
+    assert %{described: 2, described_past: 0} = RemoteWriteColumns.memory_stats(memory)
+  end
+
   test "a dropped table: it is created again, and known series write their labels again",
        %{stack: stack, now_ms: now_ms, memory: memory} do
     write(stack, ["a", "b"], now_ms - 180_000)
@@ -188,7 +210,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     for ago <- [180_000, 90_000, 0], do: assert(jobs_at(stack, now_ms - ago) == ["a", "b"])
   end
 
-  test "a check leaves the series that the present needs", %{
+  test "a check leaves the series that the present needs, and the others while they are used", %{
     stack: stack,
     now_ms: now_ms,
     memory: memory
@@ -199,6 +221,9 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     write(stack, ["both"], now_ms + 30 * @day)
     write(stack, ["both"], now_ms)
     assert described(memory) == 5
+
+    assert LabelCheck.run(stack.writer, memory, now_ms) == :ok
+    assert %{described: 5, described_past: 1} = RemoteWriteColumns.memory_stats(memory)
 
     assert LabelCheck.run(stack.writer, memory, now_ms) == :ok
     assert %{described: 3, described_past: 0} = RemoteWriteColumns.memory_stats(memory)
