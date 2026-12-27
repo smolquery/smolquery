@@ -275,8 +275,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
 
   test "an import with more rows than one query asks for: the check finds all of them",
        %{stack: stack, now_ms: now_ms, memory: memory} do
-    days = for ago <- 0..258//2, do: {now_ms - (300 + ago) * @day, 1.0}
-    import = for index <- 1..1_000, do: {%{"__name__" => "up", "job" => "#{index}"}, days}
+    import = large_import(now_ms)
     :ok = VictoriaMetricsStack.write(stack, import)
     written = hot_ids(stack)
     assert %{described: 1_000, described_past: 129_000} = RemoteWriteColumns.memory_stats(memory)
@@ -285,6 +284,30 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     assert %{described: 1_000, described_past: 129_000} = RemoteWriteColumns.memory_stats(memory)
     :ok = VictoriaMetricsStack.write(stack, import)
     assert hot_ids(stack) == written
+  end
+
+  test "a read of other days that fails after its first query keeps what that one found",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    :ok = VictoriaMetricsStack.write(stack, large_import(now_ms))
+    :ok = RemoteWriteColumns.describe(memory, past_the_calendar())
+    assert %{described: 1_001, described_past: 129_000} = RemoteWriteColumns.memory_stats(memory)
+
+    logged = capture_log(fn -> assert DescribedSeries.check(stack.columnar) == :ok end)
+
+    assert logged =~ "not all label rows for samples of other days were checked"
+    assert %{described: 1_000, described_past: 99_000} = RemoteWriteColumns.memory_stats(memory)
+  end
+
+  defp large_import(now_ms) do
+    days = for ago <- 0..258//2, do: {now_ms - (300 + ago) * @day, 1.0}
+    for index <- 1..1_000, do: {%{"__name__" => "up", "job" => "#{index}"}, days}
+  end
+
+  defp past_the_calendar do
+    %{
+      label_rows: %{count: 1, series: <<1::native-64>>, until_ms: <<4_000_000 * @day::native-64>>},
+      epoch: 0
+    }
   end
 
   test "a check that fails keeps the set", %{stack: stack, now_ms: now_ms, memory: memory} do
@@ -308,12 +331,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     write(stack, ["old"], now_ms - 10 * @day)
     lose(stack, lost)
 
-    past_the_calendar = %{
-      label_rows: %{count: 1, series: <<1::native-64>>, until_ms: <<4_000_000 * @day::native-64>>},
-      epoch: 0
-    }
-
-    :ok = RemoteWriteColumns.describe(memory, past_the_calendar)
+    :ok = RemoteWriteColumns.describe(memory, past_the_calendar())
     assert described(memory) == 4
 
     logged = capture_log(fn -> assert DescribedSeries.check(stack.columnar) == :ok end)
