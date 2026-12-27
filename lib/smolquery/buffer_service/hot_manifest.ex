@@ -78,9 +78,8 @@ defmodule Smolquery.BufferService.HotManifest do
   garble a line mid-log — and refuses an unparseable line anywhere *else*, which
   would mean real corruption.
 
-  The fsync covers the log file's contents, not its directory entry — Erlang
-  cannot fsync a directory without a NIF, the same accepted window
-  `Smolquery.Segments.Store.Local` documents for segments. A table's very first
+  The fsync covers the log file's contents, not its directory entry, the same
+  accepted window `Smolquery.Segments.Store.Local` documents for segments. A table's very first
   record can in principle vanish with its file on a hard power cut; from the
   second append on, the directory entry is old metadata.
 
@@ -106,7 +105,7 @@ defmodule Smolquery.BufferService.HotManifest do
   unsealed backlog depth; the same ratio at `op="live_claim"` is the mean claim
   size.
 
-  `entry/3`, `batch_ack/3` and `live_claim/2` are single-key lookups and are not
+  `entry/3`, `batch_ack/3` and `live_claim/2` look up full keys and are not
   instrumented — they run per segment request or per maintenance tick, and a
   counter per lookup would cost more than the lookup.
 
@@ -161,6 +160,23 @@ defmodule Smolquery.BufferService.HotManifest do
   and `Smolquery.BufferService.Backlog` refuses a commit once the node's
   count reaches `backlog_max_entries`, which is derived from the container's
   memory limit so a node can always adopt what it holds after a restart.
+
+  ## What the ids of the batches cost
+
+  Every batch with an id adds a row to the batch index, `{key, segment}` with
+  two 128-bit integers, which is 112 bytes, and its id to the packed
+  `batch_ids` of the entry, which is 35 bytes for 64 hex characters
+  (`Smolquery.BufferService.HotManifest.BatchIds`). Both stay until the entry is
+  reaped, so a node holds about `batches a second x (seconds until the seal +
+  retire_grace_ms / 1000) x 150` bytes, or `batches a second x batch_id_keep_ms /
+  1000 x 150` once `expire_batches/3` forgets them earlier.
+
+  The row does not name the table or the text of the id, so it can only be found
+  through its entry. That is why an entry leaves the entries table after its rows
+  have left the batch index, never before, and why an entry that replaces one
+  with other ids first forgets those. A row is deleted only if it names the same
+  segment: a batch that failed to replicate and was sent again has its id in two
+  entries, and the drop of the first must not forget the second.
 
   ## How the *log* shrinks, which is a different question (T-319)
 
@@ -240,17 +256,28 @@ defmodule Smolquery.BufferService.HotManifest do
 
   use GenServer
 
+  alias Smolquery.BufferService.HotManifest.BatchIds
   alias Smolquery.BufferService.HotManifest.Entry
+  alias Smolquery.Segments.Id
   alias Smolquery.Segments.Segment
   alias Smolquery.Segments.Store
   alias Smolquery.Telemetry
 
   @enforce_keys [:table, :log_dir, :store]
-  defstruct [:table, :log_dir, :store]
+  defstruct [:table, :log_dir, :store, :batch_id_keep_ms]
 
-  @type t :: %__MODULE__{table: atom(), log_dir: String.t(), store: Store.t()}
+  @type t :: %__MODULE__{
+          table: atom(),
+          log_dir: String.t(),
+          store: Store.t(),
+          batch_id_keep_ms: pos_integer() | nil
+        }
 
-  @type option :: {:name, atom()} | {:log_dir, String.t()} | {:store, Store.t()}
+  @type option ::
+          {:name, atom()}
+          | {:log_dir, String.t()}
+          | {:store, Store.t()}
+          | {:batch_id_keep_ms, pos_integer() | nil}
 
   @typedoc """
   A frozen set of micro-segment ids, and the sealed segment key(s) they become.
@@ -280,6 +307,7 @@ defmodule Smolquery.BufferService.HotManifest do
 
   @log "manifest.log"
   @staged "manifest.log.staged"
+  @records_a_write 500
 
   # `write_concurrency` is not optional here, it is the difference between a
   # node that keeps up and one that does not: every commit inserts, and a node
@@ -325,6 +353,7 @@ defmodule Smolquery.BufferService.HotManifest do
     :ets.new(batches(name), @index_options ++ [:set, :named_table])
     :ets.new(claims(name), @index_options ++ [:set, :named_table])
     :ets.new(retired(name), @index_options ++ [:ordered_set, :named_table])
+    :ets.new(expiring(name), @index_options ++ [:ordered_set, :named_table])
     :ets.new(tombstones(name), @index_options ++ [:set, :named_table])
     :ets.new(owed(name), @index_options ++ [:set, :named_table])
     :ets.new(sizes(name), @index_options ++ [:set, :named_table])
@@ -343,6 +372,9 @@ defmodule Smolquery.BufferService.HotManifest do
       when segments are not: the log is what makes an ack durable, so it stays on
       the node that gave the ack.
     * `:store` (required) — the store holding the segments the entries describe
+    * `:batch_id_keep_ms` — how old an entry may get before its batch ids are
+      forgotten (`expire_batches/3`). `nil`, the default, keeps them as long as
+      the entry
 
   """
   @spec new([option()]) :: t()
@@ -350,7 +382,8 @@ defmodule Smolquery.BufferService.HotManifest do
     %__MODULE__{
       table: Keyword.get(opts, :name, __MODULE__),
       log_dir: Keyword.fetch!(opts, :log_dir),
-      store: Keyword.fetch!(opts, :store)
+      store: Keyword.fetch!(opts, :store),
+      batch_id_keep_ms: Keyword.get(opts, :batch_id_keep_ms)
     }
   end
 
@@ -410,10 +443,13 @@ defmodule Smolquery.BufferService.HotManifest do
   @spec put_entry(t(), Store.table_ref(), Entry.t(), log() | nil) ::
           {:ok, Entry.t()} | {:error, term()}
   def put_entry(%__MODULE__{} = manifest, table_ref, %Entry{} = entry, log \\ nil) do
+    entry = Entry.packed(entry)
+
     with :ok <- append(manifest, table_ref, Entry.to_record(entry), log) do
       held = entry(manifest, table_ref, entry.id)
 
       unindex_retired(manifest, table_ref, held)
+      forget_replaced(manifest, table_ref, held, entry)
       insert(manifest, table_ref, entry)
       index_retired(manifest, table_ref, entry)
       index_batches(manifest, table_ref, entry)
@@ -453,17 +489,66 @@ defmodule Smolquery.BufferService.HotManifest do
   transport timeout, or a buffer crash-before-reply — asks with the batch's
   idempotency key and gets the original commit's ack instead of a second
   write. The index is rebuilt from the manifest log on recovery and an id
-  lives exactly as long as its entry, so the window stays closed across a
-  restart and the index is bounded by the grace-period reaper.
+  lives as long as its entry, or for `batch_id_keep_ms` if that is set and
+  shorter (`expire_batches/3`), so the window stays closed across a
+  restart and the index is bounded by the grace-period reaper. The index names
+  the segment, and the `row_count` comes from its entry.
   """
   @spec batch_ack(t(), Store.table_ref(), String.t()) ::
           {:ok, %{segment_id: String.t(), row_count: non_neg_integer()}} | :error
   def batch_ack(%__MODULE__{table: table}, table_ref, batch_id) do
-    case :ets.lookup(batches(table), {table_ref, batch_id}) do
-      [{_key, ack}] -> {:ok, ack}
+    with [{_key, segment}] <- :ets.lookup(batches(table), BatchIds.key(table_ref, batch_id)),
+         segment_id = Id.from_integer(segment),
+         [row_count] <- :ets.select(table, row_count_spec(table_ref, segment_id)) do
+      {:ok, %{segment_id: segment_id, row_count: row_count}}
+    else
       [] -> :error
     end
   end
+
+  @doc """
+  Forgets the batch ids of the entries older than `batch_id_keep_ms`. The
+  entries stay.
+
+  Without `batch_id_keep_ms` it does nothing. With it, an index ordered by
+  `added_at` names the entries whose ids are still held. The walk starts at the
+  oldest and stops at the first that is too young, so a call costs what it
+  forgets, however many entries the table holds.
+
+  `in_flight` are the ids of the batches whose callers have no answer yet. An
+  entry is added before it is replicated, which can take longer than the ids are
+  kept, and a repeat that arrives meanwhile must still find the first one. So
+  the walk ends at an entry that holds such an id.
+
+  For the `TableBuffer` of the table, and for no other process: the entry is
+  written back as it was read, and only that process seals and claims entries,
+  so nothing can be sealed in between. It appends nothing to the log: recovery
+  compares the age of what it reads with the same limit, and `compact/2` writes
+  the entries as they are held. The committer can drop an entry at the same time,
+  so the ids are taken out of the entry in place, which does nothing to an entry
+  that is gone.
+  """
+  @spec expire_batches(t(), Store.table_ref(), MapSet.t(String.t())) :: :ok
+  def expire_batches(%__MODULE__{batch_id_keep_ms: nil}, _table_ref, _in_flight), do: :ok
+
+  def expire_batches(%__MODULE__{table: table} = manifest, table_ref, in_flight) do
+    table
+    |> expiring()
+    |> older_than(table_ref, oldest_kept(manifest))
+    |> Enum.flat_map(&lookup(manifest, table_ref, &1))
+    |> Enum.take_while(&answered?(&1, in_flight))
+    |> Enum.each(fn entry ->
+      forget_batches(manifest, table_ref, entry)
+      :ets.update_element(table, {table_ref, entry.id}, {2, Entry.without_batch_ids(entry)})
+    end)
+  end
+
+  @spec answered?(Entry.t(), MapSet.t(String.t())) :: boolean()
+  defp answered?(%Entry{batch_ids: batch_ids}, in_flight),
+    do: batch_ids |> BatchIds.to_list() |> Enum.all?(&(not MapSet.member?(in_flight, &1)))
+
+  @spec oldest_kept(t()) :: integer()
+  defp oldest_kept(%__MODULE__{batch_id_keep_ms: keep_ms}), do: now() - keep_ms
 
   @doc """
   The table's entries, oldest first.
@@ -995,16 +1080,22 @@ defmodule Smolquery.BufferService.HotManifest do
   @spec retired_before(t(), Store.table_ref(), integer()) :: [Entry.t()]
   def retired_before(%__MODULE__{} = manifest, table_ref, cutoff) do
     measured(:retired_before, manifest.table, fn ->
-      manifest
-      |> reapable(table_ref, {table_ref, 0, ""}, cutoff, [])
+      manifest.table
+      |> retired()
+      |> older_than(table_ref, cutoff)
       |> Enum.flat_map(&lookup(manifest, table_ref, &1))
     end)
   end
 
-  defp reapable(%__MODULE__{table: table} = manifest, table_ref, key, cutoff, acc) do
-    case :ets.next(retired(table), key) do
+  @spec older_than(atom(), Store.table_ref(), integer()) :: [String.t()]
+  defp older_than(index, table_ref, cutoff),
+    do: older_than(index, table_ref, {table_ref, 0, ""}, cutoff, [])
+
+  @spec older_than(atom(), Store.table_ref(), tuple(), integer(), [String.t()]) :: [String.t()]
+  defp older_than(index, table_ref, key, cutoff, acc) do
+    case :ets.next(index, key) do
       {^table_ref, at, id} when at < cutoff ->
-        reapable(manifest, table_ref, {table_ref, at, id}, cutoff, [id | acc])
+        older_than(index, table_ref, {table_ref, at, id}, cutoff, [id | acc])
 
       _past_the_cutoff_or_table ->
         Enum.reverse(acc)
@@ -1092,6 +1183,12 @@ defmodule Smolquery.BufferService.HotManifest do
   moduledoc — and must close and reopen any held descriptor around the call,
   because the rename leaves the old handle pointing at an unlinked inode.
 
+  The records are read, encoded and written 500 at a time. A table under a steady
+  load keeps thousands of entries for `retire_grace_ms`, and all of them at once
+  took more than ten times the bytes of the log. Nothing may change the entries of
+  the table between two parts: `Committer.compact/2` holds back every append, and
+  the `TableBuffer` that calls it waits for the answer.
+
   On success the table's tracked size becomes the size of what was written, and
   that size is also the new baseline `compaction_due?/4` measures growth from.
   Both are re-derived here rather than adjusted, so a compaction cannot leave
@@ -1102,28 +1199,28 @@ defmodule Smolquery.BufferService.HotManifest do
     with {:ok, path} <- log_path(manifest, table_ref) do
       staged = Path.join(Path.dirname(path), @staged)
 
-      records =
-        (manifest |> entries(table_ref) |> Enum.map(&Entry.to_record/1)) ++
-          (manifest |> tombstones(table_ref) |> Enum.map(&tombstone_record/1)) ++
-          owed_records(manifest, table_ref)
-
       %{bytes: before} = log_size(manifest, table_ref)
 
-      Telemetry.span(
-        [:smolquery, :hot_manifest, :compaction],
-        &compaction_measurements(&1, manifest, table_ref, before, length(records)),
-        fn -> rewrite_log(manifest, table_ref, path, staged, records) end
-      )
+      rewritten =
+        Telemetry.span(
+          [:smolquery, :hot_manifest, :compaction],
+          &compaction_measurements(&1, manifest, table_ref, before),
+          fn -> rewrite_log(manifest, table_ref, path, staged) end
+        )
+
+      with {:ok, _records} <- rewritten, do: :ok
     end
   end
 
-  defp rewrite_log(manifest, table_ref, path, staged, records) do
+  @spec rewrite_log(t(), Store.table_ref(), String.t(), String.t()) ::
+          {:ok, non_neg_integer()} | {:error, {:compaction_failed, term()}}
+  defp rewrite_log(manifest, table_ref, path, staged) do
     with :ok <- File.mkdir_p(Path.dirname(path)),
-         {:ok, bytes} <- write_records(staged, records),
+         {:ok, bytes, records} <- write_records(staged, live_records(manifest, table_ref)),
          :ok <- File.rename(staged, path) do
       set_size(manifest, table_ref, bytes)
 
-      :ok
+      {:ok, records}
     else
       {:error, reason} ->
         File.rm(staged)
@@ -1131,14 +1228,29 @@ defmodule Smolquery.BufferService.HotManifest do
     end
   end
 
-  defp compaction_measurements(:ok, manifest, table_ref, before, records) do
+  @spec live_records(t(), Store.table_ref()) :: Enumerable.t([map()])
+  defp live_records(%__MODULE__{table: table} = manifest, table_ref) do
+    entries =
+      Stream.unfold(:ets.select(table, entry_spec(table_ref, true), @records_a_write), fn
+        :"$end_of_table" -> nil
+        {entries, rest} -> {Enum.map(entries, &Entry.to_record/1), :ets.select(rest)}
+      end)
+
+    others =
+      (manifest |> tombstones(table_ref) |> Enum.map(&tombstone_record/1)) ++
+        owed_records(manifest, table_ref)
+
+    Stream.concat(entries, [others])
+  end
+
+  defp compaction_measurements({:ok, records}, manifest, table_ref, before) do
     %{bytes: written} = log_size(manifest, table_ref)
 
     {%{bytes_before: before, bytes_after: written, records: records}, %{table_ref: table_ref}}
   end
 
-  defp compaction_measurements(_failed, _manifest, table_ref, before, records) do
-    {%{bytes_before: before, bytes_after: before, records: records}, %{table_ref: table_ref}}
+  defp compaction_measurements(_failed, _manifest, table_ref, before) do
+    {%{bytes_before: before, bytes_after: before, records: 0}, %{table_ref: table_ref}}
   end
 
   @doc """
@@ -1418,6 +1530,10 @@ defmodule Smolquery.BufferService.HotManifest do
   defp newest_spec(table_ref, before, stats),
     do: [{{{table_ref, :"$2"}, :"$1"}, [{:<, :"$2", before}], [entry_body(stats)]}]
 
+  @spec row_count_spec(Store.table_ref(), String.t()) :: :ets.match_spec()
+  defp row_count_spec(table_ref, id),
+    do: [{{{table_ref, id}, %{row_count: :"$1"}}, [], [:"$1"]}]
+
   defp settled_spec(table_ref, snapshot) do
     [
       {{{table_ref, :_}, %{id: :"$1", sealed_at: :"$2", claim_keys: :"$3"}},
@@ -1473,6 +1589,9 @@ defmodule Smolquery.BufferService.HotManifest do
   defp claims(table), do: Module.concat(table, Claims)
 
   defp retired(table), do: Module.concat(table, Retired)
+
+  @spec expiring(atom()) :: atom()
+  defp expiring(table), do: Module.concat(table, Expiring)
 
   defp tombstones(table) when is_atom(table), do: Module.concat(table, Tombstones)
 
@@ -1559,36 +1678,63 @@ defmodule Smolquery.BufferService.HotManifest do
   defp read_entries(entries) when is_list(entries), do: length(entries)
   defp read_entries(_raised), do: 0
 
-  defp index_batches(%__MODULE__{table: table}, table_ref, %Entry{} = entry) do
-    ack = %{segment_id: entry.id, row_count: entry.row_count}
-
-    Enum.each(entry.batch_ids, &:ets.insert(batches(table), {{table_ref, &1}, ack}))
+  defp index_batches(%__MODULE__{table: table} = manifest, table_ref, %Entry{} = entry) do
+    table_ref |> batch_rows(entry) |> Enum.each(&:ets.insert(batches(table), &1))
+    index_expiring(manifest, table_ref, entry)
   end
 
+  @spec index_expiring(t(), Store.table_ref(), Entry.t()) :: true
+  defp index_expiring(%__MODULE__{batch_id_keep_ms: nil}, _table_ref, _entry), do: true
+
+  defp index_expiring(%__MODULE__{table: table}, table_ref, %Entry{added_at: at, id: id}),
+    do: :ets.insert(expiring(table), {{table_ref, at, id}})
+
+  @spec forget_replaced(t(), Store.table_ref(), {:ok, Entry.t()} | :error, Entry.t()) :: true
+  defp forget_replaced(_manifest, _table_ref, :error, _entry), do: true
+
+  defp forget_replaced(manifest, table_ref, {:ok, held}, entry),
+    do: held.batch_ids == entry.batch_ids or forget_batches(manifest, table_ref, held)
+
   defp forget(%__MODULE__{} = manifest, table_ref, %Entry{} = entry) do
+    forget_batches(manifest, table_ref, entry)
     :ets.delete(manifest.table, {table_ref, entry.id})
     unindex_retired(manifest, table_ref, {:ok, entry})
-    forget_batches(manifest, table_ref, entry)
     track_depth(manifest, table_ref, {0, 0}, weight(entry))
   end
 
-  defp forget_batches(%__MODULE__{table: table}, table_ref, %Entry{} = entry),
-    do: Enum.each(entry.batch_ids, &:ets.delete(batches(table), {table_ref, &1}))
+  @spec forget_batches(t(), Store.table_ref(), Entry.t()) :: true
+  defp forget_batches(%__MODULE__{table: table}, table_ref, %Entry{} = entry) do
+    table_ref |> batch_rows(entry) |> Enum.each(&:ets.delete_object(batches(table), &1))
+    :ets.delete(expiring(table), {table_ref, entry.added_at, entry.id})
+  end
 
-  defp replace(%__MODULE__{table: table} = manifest, table_ref, entries) do
+  @spec batch_rows(Store.table_ref(), Entry.t()) :: [{BatchIds.key(), non_neg_integer()}]
+  defp batch_rows(table_ref, %Entry{id: id, batch_ids: batch_ids}) do
+    {:ok, segment} = Id.to_integer(id)
+
+    for key <- BatchIds.keys(batch_ids, table_ref), do: {key, segment}
+  end
+
+  defp replace(%__MODULE__{table: table} = manifest, table_ref, recovered) do
+    entries = drop_old_batches(manifest, recovered)
     keep = MapSet.new(entries, & &1.id)
     present = MapSet.new(:ets.select(table, id_spec(table_ref)))
 
-    Enum.each(entries, &insert(manifest, table_ref, &1))
+    Enum.each(entries, fn entry ->
+      forget_replaced(manifest, table_ref, entry(manifest, table_ref, entry.id), entry)
+      insert(manifest, table_ref, entry)
+    end)
 
     removed =
       table
       |> :ets.select(entry_spec(table_ref, true))
       |> Enum.reject(&MapSet.member?(keep, &1.id))
 
-    Enum.each(removed, &:ets.delete(table, {table_ref, &1.id}))
+    Enum.each(removed, fn entry ->
+      forget_batches(manifest, table_ref, entry)
+      :ets.delete(table, {table_ref, entry.id})
+    end)
 
-    :ets.match_delete(batches(table), {{table_ref, :_}, :_})
     :ets.match_delete(retired(table), {{table_ref, :_, :_}, :_})
     Enum.each(entries, &index_batches(manifest, table_ref, &1))
     Enum.each(entries, &index_retired(manifest, table_ref, &1))
@@ -1599,6 +1745,15 @@ defmodule Smolquery.BufferService.HotManifest do
       recovered: Enum.count(entries, &(not MapSet.member?(present, &1.id))),
       reaped: length(removed)
     }
+  end
+
+  @spec drop_old_batches(t(), [Entry.t()]) :: [Entry.t()]
+  defp drop_old_batches(%__MODULE__{batch_id_keep_ms: nil}, entries), do: entries
+
+  defp drop_old_batches(manifest, entries) do
+    oldest = oldest_kept(manifest)
+
+    Enum.map(entries, &if(&1.added_at < oldest, do: Entry.without_batch_ids(&1), else: &1))
   end
 
   defp replace_tombstones(%__MODULE__{table: table} = manifest, table_ref, tombstones) do
@@ -1676,19 +1831,28 @@ defmodule Smolquery.BufferService.HotManifest do
     end
   end
 
-  defp write_records(path, records) do
+  @spec write_records(String.t(), Enumerable.t([map()])) ::
+          {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
+  defp write_records(path, parts) do
     with {:ok, fd} <- :file.open(path, [:write, :raw, :binary]) do
-      lines = Enum.map(records, &[JSON.encode!(&1), "\n"])
-
       result =
-        with :ok <- :file.write(fd, lines),
-             :ok <- :file.sync(fd) do
-          {:ok, IO.iodata_length(lines)}
-        end
+        with {:ok, _bytes, _records} = written <-
+               Enum.reduce_while(parts, {:ok, 0, 0}, &write_part(fd, &1, &2)),
+             :ok <- :file.sync(fd),
+             do: written
 
       :file.close(fd)
 
       result
+    end
+  end
+
+  defp write_part(fd, records, {:ok, bytes, written}) do
+    lines = Enum.map(records, &[JSON.encode!(&1), "\n"])
+
+    case :file.write(fd, lines) do
+      :ok -> {:cont, {:ok, bytes + IO.iodata_length(lines), written + length(records)}}
+      {:error, reason} -> {:halt, {:error, reason}}
     end
   end
 

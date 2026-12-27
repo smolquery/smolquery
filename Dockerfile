@@ -1,6 +1,19 @@
+FROM rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS native
+
+WORKDIR /native
+COPY native .
+RUN for crate in packed_columns packed_seal remote_write; do \
+        cargo build --release --locked --manifest-path $crate/Cargo.toml || exit 1; \
+    done \
+    && mkdir libraries \
+    && for crate in packed_columns packed_seal remote_write; do \
+        cp $crate/target/release/lib$crate.so libraries/$crate.so || exit 1; \
+    done
+
 FROM elixir:1.20-slim@sha256:85b39770dd49e943ce86f2a8dcf7fc64c909c8df902d7dc8e69f405ecaab3769 AS build
 
-ENV MIX_ENV=prod
+ENV MIX_ENV=prod \
+    SMOLQUERY_PREBUILT_NATIVE=true
 WORKDIR /app
 
 RUN apt-get update \
@@ -16,6 +29,7 @@ RUN mix deps.compile
 
 COPY lib lib
 COPY config/runtime.exs config/
+COPY --from=native /native/libraries priv/native
 RUN mix compile
 RUN mix run --no-start -e 'name = Smolquery.DockerSmoke; {:ok, _pid} = Smolquery.Engine.start_link(name: name, extensions: []); version = Smolquery.Engine.version(name); expected = "v" <> Smolquery.DuckDB.version(); if version != expected, do: raise("expected DuckDB #{expected}, got #{version}"); IO.puts("DuckDB #{version}")'
 ENV SMOLQUERY_EXTENSION_DIRECTORY=/app/duckdb-extensions

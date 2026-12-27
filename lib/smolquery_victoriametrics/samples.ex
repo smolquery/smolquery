@@ -54,7 +54,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   so up to `max_concurrent_fetches` x `max_samples` samples of frames,
   about 320 MB at the defaults, can be in flight before one is refused.
 
-  `series_query/3` stays for `/api/v1/series`, which reads names and labels
+  `series_query/4` stays for `/api/v1/series`, which reads names and labels
   only.
 
   ## The predicate, and why it prunes
@@ -104,22 +104,67 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   included, would select every series in the table; it is refused before
   any SQL runs, as Prometheus refuses it.
 
+  ## Labels once a series
+
+  `metrics.samples_points` holds a series id, a time and a value for each
+  sample, and `metrics.samples_series` the name and the labels of each
+  series, about once a day (`SmolqueryVictoriaMetrics.Tables`,
+  `SmolqueryVictoriaMetrics.SeriesId`). `described/5` finds the series first
+  and then their samples, with the same matchers:
+
+      described AS (SELECT series, any_value(name) AS name, any_value(labels) AS labels
+                    FROM metrics.samples_series
+                    WHERE name = $1 AND until > $2 AND until <= $3 AND labels[$4] = $5
+                    GROUP BY series),
+      points AS (SELECT series, ts, value FROM metrics.samples_points
+                 WHERE ts BETWEEN $6 AND $7 AND series BETWEEN $8 AND $9
+                   AND series IN (SELECT series FROM described))
+
+  Four things in it matter:
+
+    * a series has several label rows, so they are folded by `GROUP BY series`
+      before anything is joined to them. A plain join would count samples twice;
+    * the samples of one metric are one range of ids
+      (`SmolqueryVictoriaMetrics.SeriesId.range/1`), so a selector that names
+      its metric reads that range only. It is a `BETWEEN`: DuckDB expects few
+      rows of an equality on an integer column, and then runs the `ASOF` join
+      of a `rate` as a nested loop;
+    * the ids filter the samples through `IN`, and the labels come in through a
+      `LEFT JOIN`. An inner join has the same effect on the plan as the
+      equality;
+    * both are CTEs of their own, because the planner prunes hot micro-segments
+      by the `WHERE` of a CTE and not by that of a subquery beside a join.
+
+  A sample whose series has no label row is in no answer.
+
+  With both the old table and the new ones, each statement reads the two and
+  makes one series of the rows of both. The old table holds another id for a
+  series, and `SmolqueryVictoriaMetrics.SeriesId.sql/2` turns it into the new
+  one once for each series: after the old rows are grouped here, and by a join
+  with the ids in `SmolqueryVictoriaMetrics.Pushdown`. Each table is named once,
+  since the planner prunes the hot tier of no table that a statement reads
+  twice.
+
   ## A table that does not exist yet
 
-  The edge creates its table on the first write, so a query can arrive
+  The edge creates its tables on the first write, so a query can arrive
   before there is one. VictoriaMetrics answers an unknown metric with an
-  empty result, and a missing table is answered the same way: no series.
+  empty result, and no table is answered the same way: no series. Which tables
+  exist is asked before each query (`query/3`). With both layouts there, a
+  table that disappears between the question and the job fails the query,
+  since the other one alone would be a part of the answer.
   """
 
   alias Explorer.DataFrame
   alias Explorer.Series, as: ExplorerSeries
   alias Smolquery.Engine.Frame
-  alias Smolquery.Identifier
   alias Smolquery.QueryService.Client
   alias Smolquery.QueryService.Job
   alias SmolqueryVictoriaMetrics.MetricsQL.Ast.LabelFilter
   alias SmolqueryVictoriaMetrics.MetricsQL.Ast.MetricExpr
   alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.SeriesId
+  alias SmolqueryVictoriaMetrics.Tables
   alias SmolqueryVictoriaMetrics.Write
 
   @empty_selector "vector selector must contain at least one non-empty matcher"
@@ -149,52 +194,198 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   """
   @spec where(MetricExpr.t(), integer(), integer()) ::
           {:ok, String.t(), [term()]} | {:error, reason()}
-  def where(%MetricExpr{filter_sets: sets}, from_ms, to_ms) do
-    with :ok <- selective(sets),
-         {:ok, from} <- time(max(from_ms, 0)),
-         {:ok, to} <- time(max(to_ms, 0)) do
+  def where(%MetricExpr{} = expr, from_ms, to_ms) do
+    with {:ok, bounds} <- between("ts", from_ms, to_ms), do: matching(expr, [], bounds)
+  end
+
+  @typedoc "A condition on a column's range: its SQL, given the parameters before its own, and its parameters."
+  @type bounds :: {([term()] -> String.t()), [term()]}
+
+  @doc """
+  The matchers of `expr` and the range `bounds` as one predicate, with
+  parameters numbered after `params`: the shared name first, then the range,
+  then the rest. `nil` is no selector, so the range alone.
+  """
+  @spec matching(MetricExpr.t() | nil, [term()], bounds()) ::
+          {:ok, String.t(), [term()]} | {:error, reason()}
+  def matching(nil, params, {bounded, values}), do: {:ok, bounded.(params), params ++ values}
+
+  def matching(%MetricExpr{filter_sets: sets}, params, {bounded, values}) do
+    with :ok <- selective(sets) do
       {name, sets} = shared_name(sets)
-      {conjuncts, params} = name_conjunct(name)
-
-      {between, params} =
-        add(params, "ts BETWEEN #{param(params, 1)} AND #{param(params, 2)}", [from, to])
-
+      {conjuncts, params} = name_conjunct(name, params)
+      {range, params} = add(params, bounded.(params), values)
       {rest, params} = alternatives(sets, params)
-      {:ok, Enum.join(conjuncts ++ [between | rest], " AND "), params}
+      {:ok, Enum.join(conjuncts ++ [range | rest], " AND "), params}
     end
   end
 
   @doc """
-  The series query for `expr` over `range`, and its parameters: each
-  matching series once, for `/api/v1/series`.
+  `column BETWEEN from AND to`, in milliseconds.
   """
-  @spec series_query(Runtime.t(), MetricExpr.t(), {integer(), integer()}) ::
+  @spec between(String.t(), integer(), integer()) :: {:ok, bounds()} | {:error, reason()}
+  def between(column, from_ms, to_ms) do
+    range({from_ms, to_ms}, &"#{column} BETWEEN #{&1} AND #{&2}")
+  end
+
+  @doc """
+  The bounds on `until` of the label rows that speak for a sample in
+  `[from_ms, to_ms]` (`SmolqueryVictoriaMetrics.SeriesId.described/2`).
+  """
+  @spec until({integer(), integer()}) :: {:ok, bounds()} | {:error, reason()}
+  def until({from_ms, to_ms}),
+    do: range(SeriesId.described(from_ms, to_ms), &"until > #{&1} AND until <= #{&2}")
+
+  defp range({from_ms, to_ms}, sql) do
+    with {:ok, from} <- time(max(from_ms, 0)),
+         {:ok, to} <- time(max(to_ms, 0)) do
+      {:ok, {fn params -> sql.(param(params, 1), param(params, 2)) end, [from, to]}}
+    end
+  end
+
+  @doc """
+  The two CTEs that read `metrics.samples_series` and `metrics.samples_points`
+  for `expr` over `[from_ms, to_ms]`, with parameters numbered after `params`.
+  `described` holds each matching series once, with `columns`, SQL over its
+  label rows such as `any_value(name) AS name`, and `points` holds its samples.
+  """
+  @spec described(Runtime.t(), MetricExpr.t(), {integer(), integer()}, [String.t()], [term()]) ::
           {:ok, String.t(), [term()]} | {:error, reason()}
-  def series_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}) do
+  def described(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}, columns, params) do
+    with {:ok, until} <- until({from_ms, to_ms}),
+         {:ok, between} <- between("ts", from_ms, to_ms),
+         {:ok, labels, params} <- matching(expr, params, until),
+         {:ok, times, params} <- matching(nil, params, between) do
+      {ids, params} = ids(expr, params)
+
+      folded = Enum.join(["series" | columns], ", ")
+
+      {:ok,
+       "described AS (SELECT #{folded} " <>
+         "FROM #{Tables.series(runtime)} WHERE #{labels} GROUP BY series), " <>
+         "points AS (SELECT series, ts, value FROM #{Tables.points(runtime)} " <>
+         "WHERE #{times}#{ids} AND series IN (SELECT series FROM described))", params}
+    end
+  end
+
+  defp ids(%MetricExpr{filter_sets: sets}, params) do
+    case shared_name(sets) do
+      {nil, _sets} ->
+        {"", params}
+
+      {name, _sets} ->
+        {low, high} = SeriesId.range(name)
+
+        add(params, " AND series BETWEEN #{param(params, 1)} AND #{param(params, 2)}", [low, high])
+    end
+  end
+
+  @series_columns "any_value(name) AS name, any_value(labels) AS labels"
+  @sample_lists "list(epoch_ms(ts) ORDER BY ts, value) AS timestamps, " <>
+                  "list(value ORDER BY ts, value) AS samples"
+
+  @doc """
+  The series query for `expr` over `range`, and its parameters: each
+  matching series once, for `/api/v1/series`, from the tables of `sources`.
+  """
+  @spec series_query(Runtime.t(), MetricExpr.t(), {integer(), integer()}, [Tables.source()]) ::
+          {:ok, String.t(), [term()]} | {:error, reason()}
+  def series_query(runtime, expr, range, sources)
+
+  def series_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}, [:samples]) do
     with {:ok, predicate, params} <- where(expr, from_ms, to_ms) do
       {:ok,
-       "SELECT series, any_value(name) AS name, any_value(labels) AS labels " <>
-         "FROM #{table(runtime)} WHERE #{predicate} GROUP BY series LIMIT #{runtime.max_series + 1}",
-       params}
+       "SELECT series, #{@series_columns} FROM #{Tables.samples(runtime)} " <>
+         "WHERE #{predicate} GROUP BY series LIMIT #{runtime.max_series + 1}", params}
+    end
+  end
+
+  def series_query(%Runtime{} = runtime, %MetricExpr{} = expr, range, [:points]) do
+    with {:ok, until} <- until(range),
+         {:ok, predicate, params} <- matching(expr, [], until) do
+      {:ok,
+       "SELECT series, #{@series_columns} FROM #{Tables.series(runtime)} " <>
+         "WHERE #{predicate} GROUP BY series LIMIT #{runtime.max_series + 1}", params}
+    end
+  end
+
+  def series_query(runtime, expr, {from_ms, to_ms} = range, [:samples, :points]) do
+    with {:ok, old, params} <- where(expr, from_ms, to_ms),
+         {:ok, until} <- until(range),
+         {:ok, new, params} <- matching(expr, params, until) do
+      {:ok,
+       "WITH old_series AS (SELECT series AS old, #{@series_columns} " <>
+         "FROM #{Tables.samples(runtime)} WHERE #{old} GROUP BY series), " <>
+         "both_series AS (SELECT #{SeriesId.sql("name", "old")} AS series, name, labels " <>
+         "FROM old_series UNION ALL SELECT series, name, labels " <>
+         "FROM #{Tables.series(runtime)} WHERE #{new}) " <>
+         "SELECT series, #{@series_columns} FROM both_series GROUP BY series " <>
+         "LIMIT #{runtime.max_series + 1}", params}
     end
   end
 
   @doc """
   The grouped query for `expr` over `range`, and its parameters: one row
   per matching series with its samples as two lists in time order, and the
-  samples of every matching series counted beside each row.
+  samples of every matching series counted beside each row, from the tables
+  of `sources`.
+
+  With both sources the samples of a series are grouped in each table alone,
+  the id of the old group becomes the new one, and the lists of a series that
+  is in both are merged in the same order.
   """
-  @spec select_query(Runtime.t(), MetricExpr.t(), {integer(), integer()}) ::
+  @spec select_query(Runtime.t(), MetricExpr.t(), {integer(), integer()}, [Tables.source()]) ::
           {:ok, String.t(), [term()]} | {:error, reason()}
-  def select_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}) do
+  def select_query(runtime, expr, range, sources)
+
+  def select_query(%Runtime{} = runtime, %MetricExpr{} = expr, {from_ms, to_ms}, [:samples]) do
     with {:ok, predicate, params} <- where(expr, from_ms, to_ms) do
       {:ok,
-       "SELECT series, any_value(name) AS name, any_value(labels) AS labels, " <>
-         "list(epoch_ms(ts) ORDER BY ts, value) AS timestamps, " <>
-         "list(value ORDER BY ts, value) AS samples, " <>
+       "SELECT series, #{@series_columns}, #{@sample_lists}, " <>
          "CAST(sum(count(*)) OVER () AS BIGINT) AS total " <>
-         "FROM #{table(runtime)} WHERE #{predicate} GROUP BY series " <>
+         "FROM #{Tables.samples(runtime)} WHERE #{predicate} GROUP BY series " <>
          "LIMIT #{runtime.max_series + 1}", params}
+    end
+  end
+
+  def select_query(%Runtime{} = runtime, %MetricExpr{} = expr, range, [:points]) do
+    with {:ok, described, params} <- described(runtime, expr, range, [@series_columns], []) do
+      {:ok,
+       "WITH #{described}, grouped AS (SELECT series, #{@sample_lists}, " <>
+         "CAST(sum(count(*)) OVER () AS BIGINT) AS total FROM points GROUP BY series " <>
+         "LIMIT #{runtime.max_series + 1}) " <>
+         "SELECT grouped.series, name, labels, timestamps, samples, total " <>
+         "FROM grouped LEFT JOIN described USING (series)", params}
+    end
+  end
+
+  def select_query(runtime, expr, {from_ms, to_ms} = range, [:samples, :points]) do
+    with {:ok, predicate, params} <- where(expr, from_ms, to_ms),
+         {:ok, described, params} <- described(runtime, expr, range, [@series_columns], params) do
+      {:ok,
+       "WITH old_groups AS (SELECT series AS old, #{@series_columns}, #{@sample_lists}, " <>
+         "count(*) AS held FROM #{Tables.samples(runtime)} WHERE #{predicate} GROUP BY series), " <>
+         "old_side AS (SELECT #{SeriesId.sql("name", "old")} AS series, * EXCLUDE (old) " <>
+         "FROM old_groups), #{described}, " <>
+         "new_groups AS (SELECT series, #{@sample_lists}, count(*) AS held FROM points " <>
+         "GROUP BY series), " <>
+         "new_side AS (SELECT new_groups.*, name, labels " <>
+         "FROM new_groups LEFT JOIN described USING (series)), " <>
+         "sides AS (SELECT coalesce(n.series, o.series) AS series, " <>
+         "coalesce(n.name, o.name) AS name, coalesce(n.labels, o.labels) AS labels, " <>
+         "coalesce(n.timestamps, o.timestamps) AS timestamps, " <>
+         "coalesce(n.samples, o.samples) AS samples, " <>
+         "CASE WHEN n.held > 0 AND o.held > 0 THEN list_sort(list_concat(" <>
+         "list_zip(o.timestamps, o.samples), list_zip(n.timestamps, n.samples))) END AS merged, " <>
+         "coalesce(n.held, 0) + coalesce(o.held, 0) AS held " <>
+         "FROM new_side n FULL JOIN old_side o ON n.series = o.series) " <>
+         "SELECT series, name, labels, " <>
+         "CASE WHEN merged IS NULL THEN timestamps " <>
+         "ELSE list_transform(merged, lambda pair: pair[1]) END AS timestamps, " <>
+         "CASE WHEN merged IS NULL THEN samples " <>
+         "ELSE list_transform(merged, lambda pair: pair[2]) END AS samples, " <>
+         "CAST(sum(held) OVER () AS BIGINT) AS total " <>
+         "FROM sides LIMIT #{runtime.max_series + 1}", params}
     end
   end
 
@@ -208,8 +399,12 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   def series(%Runtime{} = runtime, %MetricExpr{} = expr, range, opts \\ []) do
     max = runtime.max_series
 
-    with {:ok, sql, params} <- series_query(runtime, expr, range),
-         {:ok, frame} <- run(runtime, sql, params, Keyword.put(opts, :result_max_rows, max + 1)) do
+    with {:ok, frame} <-
+           query(
+             runtime,
+             &series_query(runtime, expr, range, &1),
+             Keyword.put(opts, :result_max_rows, max + 1)
+           ) do
       rows = frame_rows(frame)
 
       if length(rows) > max,
@@ -224,7 +419,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
 
   @doc """
   The series `expr` matches in `[from_ms, to_ms]` with their samples, in
-  fingerprint order, from one grouped query (`select_query/3`).
+  fingerprint order, from one grouped query (`select_query/4`).
 
   `{:error, {:too_many_series, max}}` past the runtime's `max_series`, and
   `{:error, {:too_many_samples, max}}` past `max_samples`: the runtime's,
@@ -242,7 +437,7 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   @doc """
   `select/4` up to the frame: the job run and its frame checked against
   `max_series` and `max_samples`, with no sample copied into the process
-  yet; `nil` when the table does not exist. `copy/1` copies it, and
+  yet; `nil` when no table exists. `copy/1` copies it, and
   `samples/1` says how many samples that will be.
   """
   @spec read(Runtime.t(), MetricExpr.t(), {integer(), integer()}, keyword()) ::
@@ -251,9 +446,12 @@ defmodule SmolqueryVictoriaMetrics.Samples do
     {max_samples, opts} = Keyword.pop(opts, :max_samples, runtime.max_samples)
     max_series = runtime.max_series
 
-    with {:ok, sql, params} <- select_query(runtime, expr, range),
-         {:ok, frame} <-
-           run(runtime, sql, params, Keyword.put(opts, :result_max_rows, max_series + 1)) do
+    with {:ok, frame} <-
+           query(
+             runtime,
+             &select_query(runtime, expr, range, &1),
+             Keyword.put(opts, :result_max_rows, max_series + 1)
+           ) do
       cond do
         frame == nil -> {:ok, nil}
         DataFrame.n_rows(frame) > max_series -> {:error, {:too_many_series, max_series}}
@@ -302,13 +500,37 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   defp frame_rows(frame), do: Frame.to_rows(frame)
 
   @doc """
+  Runs the statement that `build` makes for the sources to read
+  (`SmolqueryVictoriaMetrics.Tables.readable/1`): the result frame, or `nil`
+  when no table exists yet. `opts` are `run/4`'s.
+  """
+  @spec query(
+          Runtime.t(),
+          ([Tables.source()] -> {:ok, String.t(), [term()]} | {:error, reason()}),
+          keyword()
+        ) :: {:ok, DataFrame.t() | nil} | {:error, reason()}
+  def query(%Runtime{} = runtime, build, opts) do
+    with {:ok, sources} <- Tables.readable(runtime),
+         {:ok, sql, params} <- build.(sources) do
+      case {run(runtime, sql, params, opts), sources} do
+        {{:error, {:job, {missing, _name}}}, [:samples]}
+        when missing in [:unknown_table, :unknown_dataset] ->
+          {:ok, nil}
+
+        {result, _sources} ->
+          result
+      end
+    end
+  end
+
+  @doc """
   Runs `sql` with `params` through the runtime's query service: the result
-  frame, `nil` when the table does not exist yet, or why the job failed.
+  frame, or why the job failed.
   `opts` are `Smolquery.QueryService.Client.query/3`'s. The job is released
   once it has answered: the frame returned is the caller's alone.
   """
   @spec run(Runtime.t(), String.t(), [term()], keyword()) ::
-          {:ok, DataFrame.t() | nil} | {:error, reason()}
+          {:ok, DataFrame.t()} | {:error, reason()}
   def run(%Runtime{} = runtime, sql, params, opts) do
     runtime.query_name
     |> Client.query(sql, [params: params] ++ opts)
@@ -327,19 +549,8 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   defp outcome({:ok, %Job{state: :cancelled, error: :timeout}, _frame}), do: {:error, :timeout}
   defp outcome({:ok, %Job{state: :cancelled}, _frame}), do: {:error, :cancelled}
 
-  defp outcome({:ok, %Job{error: {missing, _name}}, _frame})
-       when missing in [:unknown_table, :unknown_dataset],
-       do: {:ok, nil}
-
   defp outcome({:ok, %Job{error: error}, _frame}), do: {:error, {:job, error}}
   defp outcome({:error, reason}), do: {:error, reason}
-
-  @doc """
-  The edge's table as the SQL names it, each part quoted.
-  """
-  @spec table(Runtime.t()) :: String.t()
-  def table(%Runtime{table: {dataset, table}}),
-    do: Identifier.quote_name!(dataset) <> "." <> Identifier.quote_name!(table)
 
   @doc """
   A millisecond time as the `ts` bound the SQL binds, or
@@ -386,8 +597,10 @@ defmodule SmolqueryVictoriaMetrics.Samples do
   defp name_of([%LabelFilter{name: "__name__", op: :eq, value: name} | _rest]), do: name
   defp name_of(_filters), do: nil
 
-  defp name_conjunct(nil), do: {[], []}
-  defp name_conjunct(name), do: {["name = $1"], [name]}
+  defp name_conjunct(nil, params), do: {[], params}
+
+  defp name_conjunct(name, params),
+    do: {["name = #{param(params, 1)}"], params ++ [name]}
 
   defp alternatives([filters], params), do: conjuncts(filters, params)
 

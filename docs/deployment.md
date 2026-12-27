@@ -271,6 +271,27 @@ answers nothing at the TCP level.
 
 One note per release, newest first.
 
+### Unreleased: a row without a required value is refused, and some tables seal without DuckDB
+
+**TL;DR.** Three things change for every deployment, whether or not it takes metrics. Read the first one if a client may leave out a `"nullable": false` column.
+
+- **A row without a value for a required column is refused.** It comes back in `insertErrors` as `column id must not be null`, and the other rows of the body are stored. Before, it was acknowledged with a 200. A table with a number, a time or a text in such a column then sealed nothing more, and one with a `MAP` or an `ARRAY` stored the row with the `NULL` in it. A client that sent such rows without reading `insertErrors` loses them now, so make the column nullable or send a value.
+- **A table that has stopped sealing on such a row stays stopped.** The upgrade does not free it. The log of a storage node names it, with `this claim may never seal`. Drop the column, and its values with it, or run `ALTER TABLE ... ALTER COLUMN ... DROP NOT NULL` in the lake with DuckDB.
+- **Small numeric tables seal and compact in Rust.** This is a table with at most 8 columns, all required and all `INT64`, `TIMESTAMP` or `FLOAT64`, and a clustering key without a float ([packed columns, without DuckDB](architecture.md#packed-columns-without-duckdb)). `SMOLQUERY_MERGE_COPY_TIMEOUT_MS` is then the time for the whole merge, and the DuckDB memory limits of the seal and the compaction do not apply. There is no setting to turn it off. If one of these merges fails again and again, adding a nullable column to the table sends it to DuckDB from then on.
+- **Building from source** needs [rustup](https://rustup.rs), and `rustup toolchain install` before the first compile. The image needs nothing new.
+- **Watch:** `insertErrors` in your clients, and `smolquery_buffer_unsealed_entries`.
+
+### Unreleased: remote write can store the labels of a series once a day
+
+**TL;DR.** `SMOLQUERY_VICTORIAMETRICS_COLUMNAR=true` makes the VictoriaMetrics edge write to two new tables, `metrics.samples_points` and `metrics.samples_series`, instead of `metrics.samples`. It is off by default, and until you set it remote write works as before. Before you set it, read [labels once a series](victoriametrics.md#labels-once-a-series).
+
+- **Order:** this release on every node first, the setting after that, in a rollout of its own. An earlier release does not read the new tables and answers 200 without their samples.
+- **Rollback:** the setting off on every node first, an earlier release after that. That restart also writes the last second of samples from the commit log into the hot tier. An earlier release that is started right away does not know the log and shows nothing of it, without an error, until this release is back. What was written while the setting was on stays in the new tables, and an earlier release does not show it.
+- **Retention:** the new tables have none until you set it, on both: `ts` of `samples_points` and `until` of `samples_series`.
+- **Memory:** up to an eighth of the container's limit, 512 MiB at most, for the ids of label sets. About 40 MB for a million series, and as much again for a sender of samples older than two days. `SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES` and `SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES` set both.
+- **Refused blocks:** a block whose samples or label rows no buffer could ever take is a 400 with this setting, not a 429 that vmagent repeats forever.
+- **Watch:** `smolquery_victoriametrics_label_check_age_seconds` and `smolquery_victoriametrics_label_rows_total`.
+
 ### 0.33.0: seal and compact a table now, and see when it has settled (PL-84, T-784 to T-786)
 
 **TL;DR.** New API routes run background work now instead of on its timer: `POST /v1/datasets/:ds/tables/:t/flush` seals what the buffer holds for one table, `POST /v1/flush` for every table, and `POST /v1/datasets/:ds/tables/:t/compact` runs one compaction pass of a table on every storage node. `GET /v1/datasets/:ds/tables/:t/background` answers whether background work is left, without a data scan. Nothing to change on upgrade.

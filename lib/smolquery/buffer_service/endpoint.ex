@@ -26,7 +26,10 @@ defmodule Smolquery.BufferService.Endpoint do
   alias Smolquery.BufferService.RingEpoch
   alias Smolquery.BufferService.Runtime
   alias Smolquery.BufferService.TableBuffer
+  alias Smolquery.BufferService.TableBuffer.CommitLog
+  alias Smolquery.BufferService.TableBuffer.Committer
   alias Smolquery.Schema
+  alias Smolquery.Segments.ColumnarWriter
   alias Smolquery.Segments.Store
   alias Smolquery.Segments.Writer
 
@@ -43,10 +46,15 @@ defmodule Smolquery.BufferService.Endpoint do
   at all (T-474, `TableBuffer.write_whole/6`). The payload keys move rather
   than a flag being added, so a buffer node on a release that predates it
   answers `{:error, :invalid_batch}` instead of committing part of the batch.
+
+  `:columns` carries the rows as packed columns, which the flush writes without
+  parsing anything, so no row of it can be refused
+  (`TableBuffer.write_columns/6`).
   """
   @type batch :: %{
           required(:schema) => Schema.t(),
           optional(:rows) => [Writer.row()],
+          optional(:columns) => ColumnarWriter.columns(),
           optional(:ndjson) => binary(),
           optional(:row_count) => non_neg_integer(),
           optional(:byte_size) => non_neg_integer(),
@@ -120,10 +128,15 @@ defmodule Smolquery.BufferService.Endpoint do
        when is_binary(body) and is_integer(count) and is_integer(bytes),
        do: {:ok, {:ndjson, body, count}}
 
+  defp payload(_runtime, %{columns: %{count: count, columns: %{}} = columns, byte_size: bytes})
+       when is_integer(count) and count > 0 and is_integer(bytes),
+       do: {:ok, {:columns, columns}}
+
   defp payload(_runtime, _batch), do: {:error, :invalid_batch}
 
   defp payload_count(rows) when is_list(rows), do: length(rows)
   defp payload_count({:ndjson, _body, count}), do: count
+  defp payload_count({:columns, %{count: count}}), do: count
   defp payload_count({:whole, payload}), do: payload_count(payload)
 
   # The backlog valve (T-457) runs here, beside the drain check and before
@@ -248,9 +261,63 @@ defmodule Smolquery.BufferService.Endpoint do
   """
   @spec hot_manifest(atom(), Store.table_ref()) :: {:ok, [Entry.t()]} | {:error, term()}
   def hot_manifest(name, table_ref) do
-    with {:ok, runtime} <- runtime(name) do
+    with {:ok, runtime} <- runtime(name),
+         :ok <- settle(runtime, table_ref) do
       {:ok, HotManifest.entries(runtime.manifest, table_ref)}
     end
+  end
+
+  @doc """
+  Returns once the manifest shows every row that was acked before the call.
+
+  A commit of packed columns is acked from the table's commit log, before a
+  micro-segment holds its rows
+  (`Smolquery.BufferService.TableBuffer.CommitLog`). Every read of a whole
+  manifest starts here, so a row stays queryable once it is acked. A read of
+  named segments does not need it: a read of the whole named them. For a table
+  without such rows it is one registry lookup and one atomic read. A table
+  whose buffer is gone may have left a log behind, so its directory is listed,
+  and a log found there starts the buffer, which recovers it before the supervisor
+  answers, also when somebody else is starting it.
+
+  A buffer that dies is in the registry for a moment longer, and one can die
+  while this waits for it. The table is then looked up again, as often as a
+  write looks for its buffer. A buffer that is there and does not answer within
+  the runtime's `control_timeout_ms` is not asked twice.
+  """
+  @spec settle(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
+  def settle(%Runtime{} = runtime, table_ref), do: settle(runtime, table_ref, @retries)
+
+  @spec settle(Runtime.t(), Store.table_ref(), non_neg_integer()) :: :ok | {:error, term()}
+  defp settle(runtime, table_ref, retries) do
+    case load(runtime, table_ref) do
+      nil ->
+        if CommitLog.any?(runtime, table_ref), do: recover_logged(runtime, table_ref), else: :ok
+
+      load ->
+        if Load.logged?(load), do: land_logged(runtime, table_ref), else: :ok
+    end
+  catch
+    :exit, {:timeout, _call} ->
+      {:error, :buffer_unavailable}
+
+    :exit, _reason when retries == 0 ->
+      {:error, :buffer_unavailable}
+
+    :exit, _reason ->
+      Process.sleep(@retry_interval_ms)
+
+      settle(runtime, table_ref, retries - 1)
+  end
+
+  @spec recover_logged(Runtime.t(), Store.table_ref()) :: :ok | {:error, term()}
+  defp recover_logged(runtime, table_ref) do
+    with {:ok, _buffer} <- start_buffer(runtime, table_ref), do: land_logged(runtime, table_ref)
+  end
+
+  @spec land_logged(Runtime.t(), Store.table_ref()) :: :ok
+  defp land_logged(runtime, table_ref) do
+    runtime |> Runtime.committer_via(table_ref) |> Committer.sync(runtime.control_timeout_ms)
   end
 
   @doc """
@@ -473,14 +540,26 @@ defmodule Smolquery.BufferService.Endpoint do
     )
   end
 
+  defp buffer_write(buffer, runtime, schema, {:columns, columns}, byte_size, batch_id) do
+    TableBuffer.write_columns(
+      buffer,
+      schema,
+      columns,
+      byte_size,
+      runtime.write_timeout_ms,
+      batch_id
+    )
+  end
+
   defp deduped(count) do
     :telemetry.execute([:smolquery, :buffer, :dedup], %{rows: count}, %{})
   end
 
+  @spec load(Runtime.t(), Store.table_ref()) :: Load.t() | nil
   defp load(runtime, table_ref) do
     case Registry.lookup(Runtime.registry(runtime.name), table_ref) do
-      [{_pid, load}] when is_reference(load) -> load
-      _absent_or_unpublished -> nil
+      [{_pid, load_or_unpublished}] -> load_or_unpublished
+      [] -> nil
     end
   end
 

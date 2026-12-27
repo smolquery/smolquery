@@ -32,6 +32,11 @@ jobs:
           key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
+      # `mix compile` runs cargo for several crates at once, and rustup does not
+      # lock: each run would install the pinned version over the others.
+      - name: Install the pinned Rust
+        run: rustup toolchain install
+
       - run: mix deps.get
 
       # Runners ship docker and kubectl but not kind, and scripts/kind-up.sh

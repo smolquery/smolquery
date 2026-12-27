@@ -16,6 +16,13 @@ mix deps.get
 mix test        # fast suite; add --include integration for everything
 ```
 
+`mix compile` also builds the Rust crates in `native/`. Install
+[rustup](https://rustup.rs) for that, and run `rustup toolchain install` once
+before the first compile. It takes the version from
+[`rust-toolchain.toml`](rust-toolchain.toml), here and in CI. Without that step
+the crates are built at once and each build installs the same version, which
+fails; compiling again then works.
+
 Pin the toolchain rather than relying on a system Erlang: a Homebrew `erl` ahead
 of mise's on `PATH` builds against a different OTP than CI, and the failures that
 produces point somewhere else entirely (a rebar3 plugin failing to parse
@@ -29,6 +36,7 @@ CI runs these; they must be green:
 mix ci                        # compile -Werror, format, credo --strict (ex_slop), audits, ex_dna, reach arch policy
 mix dialyzer                  # type analysis (own CI job)
 mix test --only integration   # slow/external suite (own CI job; the two-node tests need epmd running)
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test   # in each folder of native/ (part of the mix ci job)
 ```
 
 `mix precommit` is the mutating convenience variant (formats instead of

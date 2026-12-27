@@ -23,6 +23,9 @@ defmodule Smolquery.BufferService.TableBufferTest do
     def location(_config, key), do: "failing://" <> key
 
     @impl Store
+    def fetch(_config, _location, _into), do: {:error, :no_segments}
+
+    @impl Store
     def list(_config, _prefix), do: {:ok, []}
 
     @impl Store
@@ -643,6 +646,27 @@ defmodule Smolquery.BufferService.TableBufferTest do
         )
 
       assert {:ok, %{row_count: 1}} = Client.write_batch(name, @table, batch(1..1))
+    end
+
+    test "text waits out its window also when as many callers are back as were answered",
+         context do
+      %{name: name} =
+        start_buffer_service(context,
+          flush_interval_ms: 60_000,
+          flush_idle_interval_ms: 1_000,
+          commit_siblings: 5
+        )
+
+      write_from = fn id ->
+        Task.async(fn -> Client.write_batch(name, @table, batch(id..id)) end)
+      end
+
+      assert [{:ok, _ack}, {:ok, _other}] = Task.await_many([write_from.(1), write_from.(2)])
+
+      again = [write_from.(3), write_from.(4)]
+      assert Eventually.until(fn -> accumulated_rows(name) == 2 end)
+      assert Task.yield_many(again, 300) == Enum.map(again, &{&1, nil})
+      assert [{:ok, _ack}, {:ok, _other}] = Task.await_many(again)
     end
 
     test "commit_siblings: 0 keeps the full interval", context do

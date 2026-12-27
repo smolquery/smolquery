@@ -121,6 +121,19 @@ defmodule Smolquery.BufferService.HotClient do
     request(base_url, table_ref, "?" <> URI.encode_query(params), nil, opts)
   end
 
+  @doc """
+  The bytes of the micro-segment at `url`, an entry's `"url"` on a node whose
+  hot tier is its own disk.
+  """
+  @spec segment(String.t(), timeout()) :: {:ok, binary()} | {:error, term()}
+  def segment(url, timeout_ms) do
+    case Req.request([method: :get, raw: true] ++ connection(url, timeout_ms)) do
+      {:ok, %Req.Response{status: 200, body: file}} -> {:ok, file}
+      {:ok, %Req.Response{status: status}} -> {:error, {:segment_status, status, url}}
+      {:error, reason} -> {:error, {:segment_unreachable, reason, url}}
+    end
+  end
+
   defp request(base_url, {dataset, table} = table_ref, query, scope, opts) do
     with {:ok, _prefix} <- Store.prefix(table_ref) do
       base_url
@@ -148,16 +161,19 @@ defmodule Smolquery.BufferService.HotClient do
 
   defp url(base, path), do: String.trim_trailing(base, "/") <> path
 
-  defp fetch(url, scope, timeout_ms) do
-    headers = [{Smolquery.InternalSecret.header(), Smolquery.InternalSecret.value()}]
-
-    common = [
+  @spec connection(String.t(), timeout()) :: keyword()
+  defp connection(url, timeout_ms) do
+    [
       url: url,
-      headers: headers,
+      headers: [{Smolquery.InternalSecret.header(), Smolquery.InternalSecret.value()}],
       receive_timeout: timeout_ms,
       retry: false,
       connect_options: [transport_opts: PeerSocket.tcp_options()]
     ]
+  end
+
+  defp fetch(url, scope, timeout_ms) do
+    common = connection(url, timeout_ms)
 
     request =
       if scope, do: [method: :post, json: scope] ++ common, else: [method: :get] ++ common

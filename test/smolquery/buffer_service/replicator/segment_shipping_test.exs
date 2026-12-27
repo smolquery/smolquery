@@ -8,6 +8,23 @@ defmodule Smolquery.BufferService.Replicator.SegmentShippingTest do
 
   use ExUnit.Case, async: true
 
+  defmodule Watched do
+    @moduledoc """
+    `Transport.Local` that tells the process registered as `node` what it carries.
+    """
+
+    @behaviour Smolquery.BufferService.Transport
+
+    alias Smolquery.BufferService.Transport
+
+    @impl Transport
+    def invoke(node, channel, function, args, timeout) do
+      send(node, {:shipped, function, args})
+
+      Transport.Local.invoke(node, channel, function, args, timeout)
+    end
+  end
+
   alias Smolquery.BufferService
   alias Smolquery.BufferService.Client
   alias Smolquery.BufferService.Endpoint
@@ -124,6 +141,57 @@ defmodule Smolquery.BufferService.Replicator.SegmentShippingTest do
 
     assert {:ok, ^ack} = Endpoint.write_batch(follower, @table, batch([%{"id" => 7}], "b-4"))
     assert [_only_the_original] = entries(follower)
+  end
+
+  test "an entry crosses to a follower with its batch ids as strings, which every version reads",
+       context do
+    follower = start_instance(context)
+    watcher = :"watcher_#{:erlang.unique_integer([:positive])}"
+    Process.register(self(), watcher)
+
+    owner =
+      start_instance(context,
+        replicator:
+          {SegmentShipping,
+           replication_factor: 2,
+           targets: fn _name, _ref -> {:ok, [{Watched, watcher, follower}]} end}
+      )
+
+    {:ok, ack} = Client.write_batch(owner, @table, batch([%{"id" => 1}], "b-5"))
+    assert_receive {:shipped, :accept_replica, [_instance, @table, shipped, _bytes, _epoch]}
+    assert shipped.batch_ids == ["b-5"]
+
+    :ok = Endpoint.apply_replica_mutation(follower, @table, :drop, %{ids: [ack.segment_id]}, nil)
+    [{buffer, _load}] = Registry.lookup(Runtime.registry(owner), @table)
+    ExUnit.CaptureLog.capture_log(fn -> :ok = GenServer.call(buffer, :force_seal) end)
+
+    assert_receive {:shipped, :accept_replica, [_instance, @table, healed, _bytes, _epoch]}
+    assert healed.batch_ids == ["b-5"]
+  end
+
+  test "a follower with batch_id_keep_ms forgets the ids of a shipped entry by its age",
+       context do
+    follower = start_instance(context, batch_id_keep_ms: 3_000, maintenance_interval_ms: 20)
+
+    owner =
+      start_instance(context,
+        replicator:
+          {SegmentShipping,
+           replication_factor: 2,
+           targets: fn _name, _ref -> {:ok, [{Transport.Local, node(), follower}]} end}
+      )
+
+    {:ok, ack} = Client.write_batch(owner, @table, batch([%{"id" => 1}], "b-6"))
+    {:ok, %{manifest: manifest}} = Runtime.fetch(follower)
+
+    assert HotManifest.batch_ack(manifest, @table, "b-6") == {:ok, ack}
+
+    assert Eventually.until(
+             fn -> HotManifest.batch_ack(manifest, @table, "b-6") == :error end,
+             1_000
+           )
+
+    assert [%{row_count: 1}] = entries(follower)
   end
 
   test "claims and retires replicate, keeping the follower's manifest in step", context do

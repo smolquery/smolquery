@@ -2,7 +2,8 @@ defmodule SmolqueryVictoriaMetrics.VmagentIntegrationTest do
   @moduledoc """
   A real vmagent v1.152.0 scraping itself and remote-writing to the edge
   over a real listener, then read back through the Prometheus API as
-  Grafana reads it (PL-70, T-567).
+  Grafana reads it (PL-70, T-567). Once for an edge that writes the labels
+  beside every sample, and once for one that writes packed columns.
 
   The binary is downloaded from the VictoriaMetrics release for this
   machine's architecture, checked against the release's checksums, and
@@ -12,8 +13,9 @@ defmodule SmolqueryVictoriaMetrics.VmagentIntegrationTest do
   not skipped.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: false, parameterize: [%{columnar: false}, %{columnar: true}]
 
+  alias Smolquery.QueryService.Client
   alias Smolquery.Test.Eventually
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Runtime
@@ -41,6 +43,7 @@ defmodule SmolqueryVictoriaMetrics.VmagentIntegrationTest do
        port: 0,
        ingest_name: stack.runtime.ingest_name,
        query_name: stack.runtime.query_name,
+       columnar: context.columnar,
        catalog: stack.catalog},
       id: name
     )
@@ -49,7 +52,7 @@ defmodule SmolqueryVictoriaMetrics.VmagentIntegrationTest do
 
     {:ok, {_ip, port}} = SmolqueryVictoriaMetrics.Supervisor.bound(name)
 
-    %{edge: "http://127.0.0.1:#{port}"}
+    %{edge: "http://127.0.0.1:#{port}", stack: stack}
   end
 
   test "vmagent's own protocol lands and reads back as Grafana asks", context do
@@ -98,6 +101,7 @@ defmodule SmolqueryVictoriaMetrics.VmagentIntegrationTest do
     assert Enum.all?(values, fn [_time, value] -> value == "1" end)
 
     assert_only_successes(agent)
+    assert_written(context)
   end
 
   test "Prometheus remote write 1.0 from vmagent is taken without a retry", context do
@@ -114,6 +118,27 @@ defmodule SmolqueryVictoriaMetrics.VmagentIntegrationTest do
 
     assert [%{"metric" => %{"short_version" => @version}}] =
              vector(context.edge, "vm_app_version")
+
+    assert_written(context)
+  end
+
+  defp assert_written(%{stack: stack, columnar: false}),
+    do: assert(rows(stack, "metrics.samples") > 0)
+
+  defp assert_written(%{stack: stack, columnar: true}) do
+    assert rows(stack, "metrics.samples_points") > 0
+    assert rows(stack, "metrics.samples") == 0
+
+    unlabelled =
+      "metrics.samples_points ANTI JOIN metrics.samples_series USING (series)"
+
+    assert rows(stack, unlabelled) == 0
+  end
+
+  defp rows(stack, from) do
+    {:ok, %{state: :done}, frame} = Client.query(stack.query, "SELECT count(*) AS n FROM #{from}")
+    [n] = Explorer.Series.to_list(frame["n"])
+    n
   end
 
   defp start_vmagent!(context, extra) do

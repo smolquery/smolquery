@@ -19,6 +19,9 @@ defmodule Smolquery.IngestService.Client do
   alias Smolquery.IngestService.Validator
   alias Smolquery.Partitions
   alias Smolquery.RowBinary
+  alias Smolquery.Schema
+  alias Smolquery.Segments.ColumnarWriter
+  alias Smolquery.Segments.PackedColumns
   alias Smolquery.Segments.Store
 
   @type result :: %{inserted: non_neg_integer(), errors: [Validator.row_errors()]}
@@ -138,6 +141,112 @@ defmodule Smolquery.IngestService.Client do
     with {:ok, runtime} <- runtime(name) do
       with_fresh_schema(runtime, table_ref, &forward_ndjson(runtime, table_ref, &1, body, opts))
     end
+  end
+
+  @doc """
+  Writes packed columns to the table and answers how many rows are durable.
+
+  `packed` holds a row count and, by column name, that many little-endian
+  64-bit values (`t:Smolquery.Segments.ColumnarWriter.columns/0`), each of them
+  `INT64`, `TIMESTAMP` or `FLOAT64`. A column of the table that is nullable or
+  materialized may be missing: its rows are then written like those from before
+  the column was added, so adding one does not stop a caller that does not know
+  it. Without a required column, or with one that the table does not have or that
+  cannot be packed, the answer is `{:error, {:columns_mismatch, names}}`, with a
+  column of another length `{:error, :column_length_mismatch}`, and with a NaN or
+  an infinity `{:error, :not_finite}`. All three write nothing. No value can be
+  refused after that, so the batch is written whole and fails nobody who shares
+  its commit.
+
+  Takes the same `:batch_id` option as `insert/4`, with the same dedup semantics.
+  A buffer node on a release that takes no columns answers
+  `{:error, :columns_unsupported}`.
+  """
+  @spec insert_columns(atom(), Store.table_ref(), ColumnarWriter.columns(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def insert_columns(name, table_ref, %{count: _, columns: %{}} = packed, opts \\ []) do
+    with {:ok, runtime} <- runtime(name) do
+      batch_id = Keyword.get(opts, :batch_id)
+
+      with_fresh_schema(
+        runtime,
+        table_ref,
+        &forward_columns(runtime, table_ref, &1, packed, batch_id)
+      )
+    end
+  end
+
+  @spec forward_columns(
+          Runtime.t(),
+          Store.table_ref(),
+          Schema.t(),
+          ColumnarWriter.columns(),
+          String.t() | nil
+        ) :: {:ok, non_neg_integer()} | {:error, term()}
+  defp forward_columns(
+         runtime,
+         table_ref,
+         schema,
+         %{count: count, columns: columns} = packed,
+         batch_id
+       ) do
+    with {:ok, written} <- packed_schema(schema, columns),
+         :ok <- same_length(packed),
+         :ok <- finite(written, columns) do
+      bytes = map_size(columns) * count * 8
+      batch = with_batch_id(%{schema: written, columns: packed, byte_size: bytes}, batch_id)
+      target = write_target(table_ref, schema, runtime, batch_id)
+
+      started = System.monotonic_time(:microsecond)
+      written = BufferService.Client.write_batch(runtime.buffer_name, target, batch)
+
+      case written do
+        {:ok, _ack} ->
+          measure(count, [], 0, System.monotonic_time(:microsecond) - started)
+          {:ok, count}
+
+        {:error, :invalid_batch} ->
+          {:error, :columns_unsupported}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @spec packed_schema(Schema.t(), %{String.t() => binary()}) ::
+          {:ok, Schema.t()} | {:error, {:columns_mismatch, [String.t()]}}
+  defp packed_schema(%Schema{fields: fields} = schema, columns) do
+    {given, missing} = Enum.split_with(fields, &is_map_key(columns, &1.name))
+    unknown = Map.keys(columns) -- Enum.map(given, & &1.name)
+    refused = Enum.reject(given, &packs?/1) ++ Enum.reject(missing, &optional?/1)
+
+    case Enum.map(refused, & &1.name) ++ unknown do
+      [] -> {:ok, %{schema | fields: given}}
+      names -> {:error, {:columns_mismatch, names}}
+    end
+  end
+
+  @spec packs?(Schema.Field.t()) :: boolean()
+  defp packs?(field), do: ColumnarWriter.packs?(field.type) and not Schema.materialized?(field)
+
+  @spec optional?(Schema.Field.t()) :: boolean()
+  defp optional?(field), do: field.nullable or Schema.materialized?(field)
+
+  @spec same_length(ColumnarWriter.columns()) :: :ok | {:error, :column_length_mismatch}
+  defp same_length(%{count: count, columns: columns}) do
+    if Enum.all?(columns, fn {_name, packed} -> byte_size(packed) == count * 8 end),
+      do: :ok,
+      else: {:error, :column_length_mismatch}
+  end
+
+  @spec finite(Schema.t(), %{String.t() => binary()}) :: :ok | {:error, :not_finite}
+  defp finite(%Schema{fields: fields}, columns) do
+    floats = for %{type: :float64, name: name} <- fields, do: Map.fetch!(columns, name)
+
+    if Enum.any?(floats, &(&1 != <<>> and PackedColumns.float_bounds(&1) == :not_finite)),
+      do: {:error, :not_finite},
+      else: :ok
   end
 
   @doc """

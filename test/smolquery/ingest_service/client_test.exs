@@ -363,6 +363,70 @@ defmodule Smolquery.IngestService.ClientTest do
     end
   end
 
+  describe "insert_columns/4" do
+    defp packed(columns, count \\ 2) do
+      values = for value <- 1..count, into: <<>>, do: <<value::little-signed-64>>
+      %{count: count, columns: Map.new(columns, &{&1, values})}
+    end
+
+    defp hot_columns(buffer) do
+      {:ok, entries} = BufferService.Client.hot_manifest(buffer, @table)
+      Enum.map(entries, &{&1.row_count, Map.keys(&1.field_ids)})
+    end
+
+    test "leaves out a column that may be null", context do
+      %{name: name, buffer: buffer} = start_stack(context)
+
+      assert IngestService.Client.insert_columns(name, @table, packed(["id"])) == {:ok, 2}
+      assert hot_columns(buffer) == [{2, ["id"]}]
+    end
+
+    test "keeps writing after a column of any type was added", context do
+      %{name: name, buffer: buffer, catalog: catalog} = start_stack(context)
+      [added] = Schema.new!([{"note", :string}]).fields
+      :ok = Catalog.alter_table(catalog, @table, {:add_column, added})
+
+      assert IngestService.Client.insert_columns(name, @table, packed(["id", "ts"])) == {:ok, 2}
+      assert hot_columns(buffer) == [{2, ["id", "ts"]}]
+    end
+
+    test "writes nothing without a required column or with one the table has not", context do
+      %{name: name, buffer: buffer} = start_stack(context)
+
+      for {columns, named} <- [{["ts"], ["id"]}, {["id", "nope"], ["nope"]}] do
+        assert IngestService.Client.insert_columns(name, @table, packed(columns)) ==
+                 {:error, {:columns_mismatch, named}}
+      end
+
+      assert hot_columns(buffer) == []
+    end
+
+    test "refuses a column of another length before anyone shares a commit with it", context do
+      %{name: name, buffer: buffer} = start_stack(context)
+      short = put_in(packed(["id", "ts"]).columns["ts"], <<0::64>>)
+
+      assert IngestService.Client.insert_columns(name, @table, short) ==
+               {:error, :column_length_mismatch}
+
+      assert hot_columns(buffer) == []
+    end
+
+    test "refuses a float that is not finite before anyone shares a commit with it", context do
+      %{name: name, buffer: buffer, catalog: catalog} = start_stack(context)
+      table = {"analytics", "readings"}
+      schema = Schema.new!([{"value", :float64, nullable: false}])
+      :ok = Catalog.create_table(catalog, table, schema)
+
+      for bits <- [0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000001] do
+        packed = %{count: 2, columns: %{"value" => <<1.5::little-float-64, bits::little-64>>}}
+
+        assert IngestService.Client.insert_columns(name, table, packed) == {:error, :not_finite}
+      end
+
+      assert BufferService.Client.hot_manifest(buffer, table) == {:ok, []}
+    end
+  end
+
   describe "batch_id (T-41)" do
     test "an insert retried with the same batch id counts its rows once", context do
       %{name: name, buffer: buffer} = start_stack(context)

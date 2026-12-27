@@ -90,9 +90,32 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   `max_decoded_bytes` is the most a remote write block may inflate to
   (`SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES`, `33_554_432`, 32 MiB): four
   times vmagent v1.152.0's largest block, `-remoteWrite.maxBlockSize` 8 MiB of
-  uncompressed protobuf, so its default blocks are always read. A block past
-  it is a 400, which vmagent drops rather than retries
-  (`SmolqueryVictoriaMetrics.Write`).
+  uncompressed protobuf, so its default blocks are always read. A block past it is
+  a 400, which vmagent drops rather than retries (`SmolqueryVictoriaMetrics.Write`).
+
+  With `columnar` a block has two more limits, both answered the same way: its
+  samples, an eighth of `max_decoded_bytes` and `max_buffered_rows` at most, and
+  the bytes of the label rows it needs, four times `max_decoded_bytes` and
+  `max_buffered_bytes` at most. Those two are the buffer service's, `500_000` and
+  `64_000_000` (`SMOLQUERY_MAX_BUFFERED_BYTES`): a table's buffer never takes more
+  at once, so a block past them could only be sent again forever. They are read
+  from the configuration of this node, whether or not it holds a buffer.
+
+  `columnar` sends every write through `SmolqueryVictoriaMetrics.WriteColumns`
+  (`SMOLQUERY_VICTORIAMETRICS_COLUMNAR`, `false`): packed columns into two
+  tables named after `table`, `points_table/1` and `series_table/1`, instead of
+  one row with all labels per sample into `table`. Queries read every one of
+  them that exists (`SmolqueryVictoriaMetrics.Tables`). `series_cache_bytes`
+  (`SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES`) bounds the cache of label sets
+  it decodes with. It derives from the memory limit of the container when it is not set
+  (`series_cache_bytes/2`). `described_series_entries` bounds the series it knows
+  to have a durable label row (`SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES`,
+  `1_000_000`, about 40 MB). A series past that bound writes its labels with every
+  body. As many rows again are remembered for samples that the latest row of their
+  series does not describe, which only a sender of history fills. `label_check_interval_ms` is how often
+  a node that writes compares what it knows with the label table
+  (`SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS`, `60_000`,
+  `SmolqueryVictoriaMetrics.LabelCheck`).
 
   `catalog` is what the edge creates its table through: a `Smolquery.Catalog`
   given outright, or the options of a lake the edge reads through its own
@@ -119,6 +142,8 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     max_ndjson_bytes: 8_000_000,
     max_decoded_bytes: 33_554_432,
     max_query_bytes: 16_384,
+    max_buffered_rows: 500_000,
+    max_buffered_bytes: 64_000_000,
     insert_max_in_flight_bytes: nil,
     lookback_ms: 300_000,
     max_series: 10_000,
@@ -127,6 +152,10 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
     max_points_per_series: 30_000,
     max_query_duration_ms: 30_000,
     max_concurrent_fetches: 4,
+    columnar: false,
+    series_cache_bytes: nil,
+    described_series_entries: 1_000_000,
+    label_check_interval_ms: 60_000,
     ip: {127, 0, 0, 1},
     port: 8428
   ]
@@ -142,6 +171,8 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           max_ndjson_bytes: pos_integer(),
           max_decoded_bytes: pos_integer(),
           max_query_bytes: pos_integer(),
+          max_buffered_rows: pos_integer(),
+          max_buffered_bytes: pos_integer(),
           insert_max_in_flight_bytes: pos_integer() | nil,
           lookback_ms: pos_integer(),
           max_series: pos_integer(),
@@ -150,16 +181,21 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
           max_points_per_series: pos_integer(),
           max_query_duration_ms: pos_integer(),
           max_concurrent_fetches: pos_integer(),
+          columnar: boolean(),
+          series_cache_bytes: pos_integer() | nil,
+          described_series_entries: pos_integer(),
+          label_check_interval_ms: pos_integer(),
           ip: :inet.ip_address(),
           port: :inet.port_number()
         }
 
   @api_defaults [:max_ndjson_bytes, :insert_max_in_flight_bytes]
+  @buffer_defaults [:max_buffered_rows, :max_buffered_bytes]
 
   @doc """
   Resolves configuration into a runtime.
 
-  The API's body limits, then application config for
+  The API's body limits and the buffer's, then application config for
   `SmolqueryVictoriaMetrics`, then `opts`, each overriding the last. Raises if
   no non-empty password is present in either, or as the API key, and if
   `table` does not name a dataset and a table.
@@ -167,10 +203,10 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
     api = Application.get_env(:smolquery, SmolqueryApi, [])
+    buffer = Application.get_env(:smolquery, Smolquery.BufferService, [])
 
     config =
-      api
-      |> Keyword.take(@api_defaults)
+      (Keyword.take(api, @api_defaults) ++ Keyword.take(buffer, @buffer_defaults))
       |> Keyword.merge(Application.get_env(:smolquery, SmolqueryVictoriaMetrics, []))
       |> Keyword.merge(opts)
       |> Keyword.put_new_lazy(:password, fn -> Keyword.get(api, :api_key) end)
@@ -206,8 +242,12 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
         :max_concurrent_fetches,
         :max_decoded_bytes,
         :max_query_bytes,
+        :columnar,
+        :series_cache_bytes,
+        :described_series_entries,
+        :label_check_interval_ms,
         :ip,
-        :port | @api_defaults
+        :port | @api_defaults ++ @buffer_defaults
       ])
     )
     |> table(Keyword.get(config, :table))
@@ -249,6 +289,50 @@ defmodule SmolqueryVictoriaMetrics.Runtime do
   def parse_table(other), do: {:error, {:invalid_table, other}}
 
   use Smolquery.Runtime
+
+  @most_series_cache_bytes 536_870_912
+
+  @doc """
+  The most bytes the cache of label sets may hold.
+
+  An explicit `series_cache_bytes` wins. Left `nil` it is an eighth of the
+  container's cgroup memory limit, #{@most_series_cache_bytes} bytes at most and
+  without a limit. The cache fills up with the series a node writes and stays full,
+  beside the engines and the buffers that take their own shares. One that is too
+  small loses nothing: the id of a series that it does not hold is computed from its
+  labels again.
+  """
+  @spec series_cache_bytes(t(), {:ok, pos_integer()} | :none) :: pos_integer()
+  def series_cache_bytes(runtime, cgroup \\ Smolquery.CgroupMemory.limit_bytes())
+
+  def series_cache_bytes(%__MODULE__{series_cache_bytes: bytes}, _cgroup)
+      when is_integer(bytes),
+      do: bytes
+
+  def series_cache_bytes(%__MODULE__{}, {:ok, bytes}),
+    do: bytes |> div(8) |> min(@most_series_cache_bytes)
+
+  def series_cache_bytes(%__MODULE__{}, :none), do: @most_series_cache_bytes
+
+  @doc """
+  The table the columnar write path keeps its samples in: a series id, a
+  timestamp and a value.
+  """
+  @spec points_table(t()) :: {String.t(), String.t()}
+  def points_table(%__MODULE__{table: {dataset, table}}), do: {dataset, table <> "_points"}
+
+  @doc """
+  The table the columnar write path keeps the name and labels of a series in.
+  """
+  @spec series_table(t()) :: {String.t(), String.t()}
+  def series_table(%__MODULE__{table: {dataset, table}}), do: {dataset, table <> "_series"}
+
+  @doc """
+  The process that owns what an instance remembers of the series it writes, and
+  creates its columnar tables.
+  """
+  @spec described_series(atom()) :: atom()
+  def described_series(name), do: Module.concat(name, "DescribedSeries")
 
   @doc """
   The top-level supervisor for an instance, as `Supervisor.start_link/1` names it.

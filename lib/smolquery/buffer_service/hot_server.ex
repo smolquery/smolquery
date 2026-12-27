@@ -114,6 +114,7 @@ defmodule Smolquery.BufferService.HotServer do
 
   import Plug.Conn
 
+  alias Smolquery.BufferService.Endpoint
   alias Smolquery.BufferService.HotManifest
   alias Smolquery.BufferService.HotManifest.Entry
   alias Smolquery.BufferService.Runtime
@@ -228,26 +229,29 @@ defmodule Smolquery.BufferService.HotServer do
   end
 
   defp manifest(conn, name, table_ref, ids, opts) do
-    case runtime(name) do
-      {:ok, runtime} ->
-        entries = read(runtime.manifest, table_ref, ids, opts)
-        count = length(entries)
+    with {:ok, runtime} <- runtime(name),
+         :ok <- settled(runtime, table_ref, ids) do
+      entries = read(runtime.manifest, table_ref, ids, opts)
+      count = length(entries)
 
-        body =
-          entries
-          |> Enum.map(&entry_json(&1, conn, runtime, table_ref, opts))
-          |> JSON.encode!()
+      body =
+        entries
+        |> Enum.map(&entry_json(&1, conn, runtime, table_ref, opts))
+        |> JSON.encode!()
 
-        conn
-        |> put_private(:hot_server_entries, count)
-        |> next_page(entries, count, Keyword.get(opts, :newest))
-        |> put_resp_content_type("application/json")
-        |> respond(200, body)
-
-      {:error, :unavailable} ->
-        respond(conn, 503, "buffer service unavailable")
+      conn
+      |> put_private(:hot_server_entries, count)
+      |> next_page(entries, count, Keyword.get(opts, :newest))
+      |> put_resp_content_type("application/json")
+      |> respond(200, body)
+    else
+      {:error, _unavailable} -> respond(conn, 503, "buffer service unavailable")
     end
   end
+
+  @spec settled(Runtime.t(), Store.table_ref(), :all | [String.t()]) :: :ok | {:error, term()}
+  defp settled(runtime, table_ref, :all), do: Endpoint.settle(runtime, table_ref)
+  defp settled(_runtime, _table_ref, _ids), do: :ok
 
   defp read(manifest, table_ref, :all, opts) do
     stats = Keyword.get(opts, :stats, true)

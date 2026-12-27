@@ -29,9 +29,19 @@ jobs:
           key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
 
+      # `mix compile` runs cargo for several crates at once, and rustup does not
+      # lock: each run would install the pinned version over the others.
+      - name: Install the pinned Rust
+        run: rustup toolchain install
+
       - run: mix deps.get
       - name: Compile, format, lint, audit & architecture
         run: mix ci
+      - name: Rust format, lint & tests
+        run: |
+          for crate in native/*/; do
+            (cd "$crate" && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+          done
 
   tests:
     name: Tests
@@ -51,6 +61,11 @@ jobs:
             _build
           key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'config/config.exs') }}
           restore-keys: mix-${{ runner.os }}-
+
+      # `mix compile` runs cargo for several crates at once, and rustup does not
+      # lock: each run would install the pinned version over the others.
+      - name: Install the pinned Rust
+        run: rustup toolchain install
 
       - run: mix deps.get
       - run: mix test
@@ -114,6 +129,11 @@ jobs:
           path: ~/.cache/smolquery/vmagent
           key: vmagent-${{ runner.os }}-${{ runner.arch }}-v1.152.0
 
+      # `mix compile` runs cargo for several crates at once, and rustup does not
+      # lock: each run would install the pinned version over the others.
+      - name: Install the pinned Rust
+        run: rustup toolchain install
+
       - run: mix deps.get
       - name: Start epmd for the two-node gen_rpc tests
         run: epmd -daemon
@@ -164,6 +184,11 @@ jobs:
           path: priv/plts
           key: plt-${{ runner.os }}-otp29.1.3-elixir1.20.5-${{ hashFiles('mix.lock') }}
           restore-keys: plt-${{ runner.os }}-otp29.1.3-elixir1.20.5-
+
+      # `mix compile` runs cargo for several crates at once, and rustup does not
+      # lock: each run would install the pinned version over the others.
+      - name: Install the pinned Rust
+        run: rustup toolchain install
 
       - run: mix deps.get
       - run: mix dialyzer

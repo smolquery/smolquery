@@ -8,8 +8,10 @@ defmodule SmolqueryVictoriaMetrics.Supervisor do
   than starting a listener that would wave writes through.
 
   The children, `rest_for_one`: the engine of the edge's own lake, when it
-  reads one (`Smolquery.Catalog.DuckLake.children/2`), then the edge's own
-  ingest admission counter (`SmolqueryApi.Admission`), then a Bandit listener
+  reads one (`Smolquery.Catalog.DuckLake.children/2`), then, when writes are
+  columnar, the process that owns what the node remembers of its series and
+  creates their tables (`SmolqueryVictoriaMetrics.DescribedSeries`), then the
+  edge's own ingest admission counter (`SmolqueryApi.Admission`), then a Bandit listener
   serving `SmolqueryVictoriaMetrics.Router` for this instance. A bare Bandit
   plug rather than a Phoenix endpoint, as `SmolqueryClickHouse.Supervisor`
   has, so a test can run an edge beside the application's own.
@@ -18,6 +20,7 @@ defmodule SmolqueryVictoriaMetrics.Supervisor do
   use Supervisor
 
   alias Smolquery.Catalog.DuckLake
+  alias SmolqueryVictoriaMetrics.DescribedSeries
   alias SmolqueryVictoriaMetrics.Runtime
 
   @doc """
@@ -39,6 +42,7 @@ defmodule SmolqueryVictoriaMetrics.Supervisor do
 
     children =
       DuckLake.children(runtime.catalog_opts, Runtime.lake_engine(runtime.name)) ++
+        DescribedSeries.children(runtime) ++
         [
           {SmolqueryApi.Admission,
            name: runtime.name, limit: SmolqueryApi.Runtime.insert_max_in_flight_bytes(runtime)},

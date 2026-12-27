@@ -11,6 +11,12 @@ defmodule Smolquery.StorageService.Merge do
   writes — and it is the same reason `Smolquery.Segments.Writer` hands DuckDB a
   path rather than building a binary.
 
+  A table of packed columns is the exception, in a seal and in a compaction.
+  `Smolquery.StorageService.PackedMerge` merges it without DuckDB, and says
+  which inputs it takes. Inputs with a file whose codec it cannot read, or with
+  a column of another type than the table's, come back here. All that follows is
+  about the others.
+
   `union_by_name` is what makes additive schema evolution work at the file level:
   micro-segments written before and after a column was added merge into one segment
   carrying the union, which is what the buffer's flush-on-schema-change already set
@@ -249,6 +255,11 @@ defmodule Smolquery.StorageService.Merge do
   directory. Every file operation returns an error rather than raising,
   because the merge runs in the scheduler's process.
 
+  A compaction by `Smolquery.StorageService.PackedMerge` keeps the copy of an
+  object in such a directory too. Its runs are in a file without a name, as those
+  of a seal are, so there is nothing of them to clear, and a seal and a
+  compaction at the same time never see each other's.
+
   The windows are only as fine as the leading column: a column with few
   distinct values gives few windows, and a window holding one heavy value is
   sorted whole, spilling as the single sort did. Without `width:`, without a
@@ -285,6 +296,7 @@ defmodule Smolquery.StorageService.Merge do
   alias Smolquery.Segments.Segment
   alias Smolquery.Segments.Store
   alias Smolquery.StorageService.HotTier
+  alias Smolquery.StorageService.PackedMerge
   alias Smolquery.StorageService.Runtime
 
   @drop_staging_timeout_ms 5_000
@@ -316,10 +328,49 @@ defmodule Smolquery.StorageService.Merge do
           {:ok, Segment.t()} | {:error, term()}
   def run(%Runtime{} = runtime, table_ref, claim, entries) do
     with {:ok, key} <- output_key(claim),
-         {:ok, inputs} <- inputs(entries, claim) do
-      merge(runtime, table_ref, key, inputs)
+         {:ok, inputs} <- inputs(entries, claim),
+         {:ok, schema} <- declared_schema(runtime, table_ref) do
+      merge = fn -> merge(runtime, key, schema, inputs) end
+
+      if PackedMerge.takes?(schema, :hot, inputs.sources),
+        do: runtime |> merge_packed(key, schema, :hot, inputs) |> or_merged(merge),
+        else: merge.()
     end
   end
+
+  @spec merge_packed(Runtime.t(), Store.key(), Schema.t(), PackedMerge.origin(), map()) ::
+          {:ok, Segment.t()} | {:error, term()}
+  defp merge_packed(runtime, key, schema, origin, inputs) do
+    write = &PackedMerge.write(runtime, schema, origin, inputs.sources, inputs.row_count, &1)
+
+    with {:ok, put} <- Store.put(runtime.store, key, write),
+         do: {:ok, segment(key, put, inputs.row_count)}
+  end
+
+  @spec compact_packed(Runtime.t(), Store.key(), Schema.t(), map()) ::
+          {:ok, Segment.t()} | {:error, term()}
+  defp compact_packed(runtime, key, schema, inputs) do
+    dir = scratch_dir(runtime, key)
+
+    try do
+      with :ok <- fresh_scratch(runtime, dir) do
+        merge_packed(runtime, key, schema, {:sealed, Path.join(dir, "input.parquet")}, inputs)
+      end
+    after
+      File.rm_rf(dir)
+    end
+  end
+
+  @spec or_merged(
+          {:ok, Segment.t()} | {:error, term()},
+          (-> {:ok, Segment.t()} | {:error, term()})
+        ) :: {:ok, Segment.t()} | {:error, term()}
+  defp or_merged({:error, {:put_failed, _key, :unsupported_segment}}, merge), do: merge.()
+  defp or_merged(merged, _merge), do: merged
+
+  @spec declared_schema(Runtime.t(), Store.table_ref()) :: {:ok, Schema.t()} | {:error, term()}
+  defp declared_schema(runtime, table_ref),
+    do: Catalog.table_schema(runtime.catalog, Smolquery.Partitions.parent(table_ref))
 
   @doc """
   Merges already-sealed segments at `urls` into the segment `key` names.
@@ -363,9 +414,16 @@ defmodule Smolquery.StorageService.Merge do
 
     with {:ok, key} <- valid_key(key),
          {:ok, row_count} <- compact_row_count(runtime, urls, Keyword.get(opts, :row_count)),
-         {:ok, sources} <- sealed_sources(runtime, table_ref, urls) do
+         {:ok, sources} <- sealed_sources(runtime, table_ref, urls),
+         {:ok, schema} <- declared_schema(runtime, table_ref) do
       inputs = with_urls(%{sources: sources, row_count: row_count})
-      merge(runtime, table_ref, key, inputs, window_rows(runtime, Keyword.get(opts, :width)))
+      window_rows = window_rows(runtime, Keyword.get(opts, :width))
+
+      merge = fn -> merge(runtime, key, schema, inputs, window_rows) end
+
+      if PackedMerge.takes?(schema, :sealed, sources),
+        do: runtime |> compact_packed(key, schema, inputs) |> or_merged(merge),
+        else: merge.()
     end
   end
 
@@ -427,19 +485,16 @@ defmodule Smolquery.StorageService.Merge do
 
   defp compact_row_count(runtime, urls, nil), do: footer_row_count(runtime, urls)
 
-  defp merge(runtime, table_ref, key, inputs, window_rows \\ nil) do
-    with {:ok, schema} <-
-           Catalog.table_schema(runtime.catalog, Smolquery.Partitions.parent(table_ref)) do
-      cond do
-        windowed?(schema, inputs, window_rows) ->
-          merge_windowed(runtime, key, schema, inputs, window_rows)
+  defp merge(runtime, key, schema, inputs, window_rows \\ nil) do
+    cond do
+      windowed?(schema, inputs, window_rows) ->
+        merge_windowed(runtime, key, schema, inputs, window_rows)
 
-        length(inputs.urls) <= runtime.merge_inputs_per_call ->
-          merge_direct(runtime, key, schema, inputs)
+      length(inputs.urls) <= runtime.merge_inputs_per_call ->
+        merge_direct(runtime, key, schema, inputs)
 
-        true ->
-          merge_chunked(runtime, key, schema, inputs)
-      end
+      true ->
+        merge_chunked(runtime, key, schema, inputs)
     end
   end
 
@@ -449,14 +504,12 @@ defmodule Smolquery.StorageService.Merge do
     do: inputs.row_count > window_rows and Schema.clustering_columns(schema) != []
 
   defp merge_windowed(runtime, key, schema, inputs, window_rows) do
-    dir =
-      Path.join(scratch_root(runtime), "#{staging_id(key)}-#{System.unique_integer([:positive])}")
-
+    dir = scratch_dir(runtime, key)
     bounds = Identifier.quote_name!("merge_bounds_#{staging_id(key)}")
     windows = div(inputs.row_count + window_rows - 1, window_rows)
 
     try do
-      with :ok <- fresh_scratch(runtime, dir),
+      with :ok <- fresh_scratch(runtime, Path.join(dir, "windows")),
            {:ok, runs} <- localize(runtime, schema, dir, inputs.sources),
            :ok <- window_bounds(runtime, schema, bounds, runs, windows),
            :ok <- partition(runtime, schema, dir, bounds, runs),
@@ -485,9 +538,10 @@ defmodule Smolquery.StorageService.Merge do
   end
 
   @doc """
-  Removes every windowed merge's scratch directory under this runtime, left
-  by a merge that died without its cleanup running. Merges run one at a time
-  in the scheduler, so nothing under the root is live when it is called.
+  Removes every compaction's scratch directory under this runtime, left
+  by one that died without its cleanup running. Compactions run one at a time
+  in the scheduler, so nothing under the root is live when it is called. A seal
+  has no directory here, and may run at the same time.
   """
   @spec clear_scratch(Runtime.t()) :: :ok
   def clear_scratch(runtime) do
@@ -498,6 +552,11 @@ defmodule Smolquery.StorageService.Merge do
   defp scratch_root(runtime),
     do: Path.expand(Path.join([Runtime.spill_root(), "merge_windows", "#{runtime.name}"]))
 
+  @spec scratch_dir(Runtime.t(), Store.key()) :: Path.t()
+  defp scratch_dir(runtime, key),
+    do:
+      Path.join(scratch_root(runtime), "#{staging_id(key)}-#{System.unique_integer([:positive])}")
+
   defp staging_id(key) do
     {:ok, id} = Store.id(key)
     id
@@ -506,7 +565,7 @@ defmodule Smolquery.StorageService.Merge do
   defp fresh_scratch(runtime, dir) do
     :ok = clear_scratch(runtime)
 
-    case File.mkdir_p(Path.join(dir, "windows")) do
+    case File.mkdir_p(dir) do
       :ok -> :ok
       {:error, reason} -> {:error, {:merge_scratch_failed, reason, dir}}
     end

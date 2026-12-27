@@ -175,6 +175,17 @@ defmodule Smolquery.Segments.Store.LocalTest do
     end
   end
 
+  describe "fetch/3" do
+    test "answers the segment itself and copies nothing", %{tmp_dir: dir} do
+      store = Local.new(dir: dir)
+      {:ok, %{location: location}} = Store.put(store, "a/b/one.parquet", write("x"))
+      into = Path.join(dir, "copy.parquet")
+
+      assert Store.fetch(store, location, into) == {:ok, location}
+      refute File.exists?(into)
+    end
+  end
+
   describe "list/2" do
     setup %{tmp_dir: dir} do
       store = Local.new(dir: dir)

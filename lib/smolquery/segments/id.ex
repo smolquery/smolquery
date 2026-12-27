@@ -39,7 +39,7 @@ defmodule Smolquery.Segments.Id do
       when is_integer(timestamp) and timestamp >= 0 and timestamp <= @max_timestamp do
     <<value::128>> = <<timestamp::48, :crypto.strong_rand_bytes(10)::binary>>
 
-    encode(value)
+    from_integer(value)
   end
 
   @doc """
@@ -64,7 +64,7 @@ defmodule Smolquery.Segments.Id do
     <<random::size(@random_bits), _rest::bits>> = :crypto.hash(:sha256, seed)
     <<value::128>> = <<timestamp::48, random::size(@random_bits)>>
 
-    encode(value)
+    from_integer(value)
   end
 
   @doc """
@@ -72,7 +72,7 @@ defmodule Smolquery.Segments.Id do
   """
   @spec timestamp(term()) :: {:ok, non_neg_integer()} | :error
   def timestamp(id) do
-    with {:ok, value} <- decode(id) do
+    with {:ok, value} <- to_integer(id) do
       <<timestamp::48, _random::size(@random_bits)>> = <<value::128>>
 
       {:ok, timestamp}
@@ -84,10 +84,14 @@ defmodule Smolquery.Segments.Id do
   """
   @spec valid?(term()) :: boolean()
   def valid?(id) do
-    match?({:ok, _value}, decode(id))
+    match?({:ok, _value}, to_integer(id))
   end
 
-  defp encode(value) do
+  @doc """
+  The ULID whose 128 bits are `value`.
+  """
+  @spec from_integer(non_neg_integer()) :: String.t()
+  def from_integer(value) when is_integer(value) and value >= 0 and value < 1 <<< 128 do
     {symbols, _remaining} =
       Enum.map_reduce(1..@encoded_length, value, fn _index, remaining ->
         {elem(@symbols, remaining &&& 31), remaining >>> 5}
@@ -96,7 +100,12 @@ defmodule Smolquery.Segments.Id do
     symbols |> Enum.reverse() |> List.to_string()
   end
 
-  defp decode(id) when is_binary(id) and byte_size(id) == @encoded_length do
+  @doc """
+  The 128 bits of a ULID as an integer, which takes half the memory of the
+  string.
+  """
+  @spec to_integer(term()) :: {:ok, non_neg_integer()} | :error
+  def to_integer(id) when is_binary(id) and byte_size(id) == @encoded_length do
     decoded =
       Enum.reduce_while(String.to_charlist(id), 0, fn symbol, acc ->
         case Map.fetch(@values, symbol) do
@@ -112,5 +121,5 @@ defmodule Smolquery.Segments.Id do
     end
   end
 
-  defp decode(_id), do: :error
+  def to_integer(_id), do: :error
 end

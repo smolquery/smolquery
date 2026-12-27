@@ -206,6 +206,8 @@ defmodule Smolquery.StorageService.Runtime do
       and never spills (T-607); see `Smolquery.StorageService.Merge`.
     * `compact_spill_floor_bytes` pauses the span level for a sweep while
       the spill filesystem has less free space than this, 2 GiB by default.
+      A merge by `Smolquery.StorageService.PackedMerge` needs that space for its
+      runs and for the copy of one object.
     * `compact_spill_share` sizes each compaction engine instance's
       `max_temp_directory_size` as this share of the spill filesystem's free
       space when the instance starts, at most the configured
@@ -239,6 +241,8 @@ defmodule Smolquery.StorageService.Runtime do
   memory, then spill, and then this budget — `%Smolquery.Engine.CallExited{}`
   with 625 MB of a 32 GiB spill in use and 89 GB of disk free. That last
   failure is not a resource limit at all, and no configuration could move it.
+  A merge by `Smolquery.StorageService.PackedMerge` makes none of these calls.
+  `merge_copy_timeout_ms` is there the budget for the whole merge.
 
   A merge that times out re-stages its whole claim on the next attempt, so a
   budget below what the claim needs never completes and never shrinks. Raise

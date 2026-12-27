@@ -54,8 +54,9 @@ defmodule SmolqueryVictoriaMetrics.Write do
     * 400 — the body does not decompress or decode; it inflates, or
       declares it inflates, past `max_decoded_bytes`, as VictoriaMetrics
       answers its `-maxInsertRequestSize`; a series has no `__name__`, or
-      repeats a label name; or a timestamp is past what a `TIMESTAMP`
-      holds;
+      repeats a label name; a timestamp is past what a `TIMESTAMP` holds; or
+      the columnar path finds more samples or more bytes of label rows than
+      one write takes (`SmolqueryVictoriaMetrics.RemoteWriteColumns`);
     * 413 — the body as sent is past `max_ndjson_bytes`. vmagent's
       compressed blocks are far below it, and every other client drops the
       block;
@@ -68,7 +69,8 @@ defmodule SmolqueryVictoriaMetrics.Write do
     * 503 with `retry-after` — the ingest or buffer service is not reachable,
       the table's ownership is moving, or the catalog could not answer;
     * 500 — the table refused a row, which with an all-or-nothing write means
-      nothing was written; the client must not drop the block silently.
+      nothing was written, or the native decoder failed; the client must not
+      drop the block silently.
 
   Every answer is `SmolqueryVictoriaMetrics.Errors`' JSON form.
 
@@ -90,25 +92,17 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
   alias Plug.Conn.Utils
   alias Smolquery.BufferService.Backlog
-  alias Smolquery.Catalog
   alias Smolquery.IngestService
-  alias Smolquery.Schema
   alias SmolqueryApi.Admission
   alias SmolqueryApi.Body
   alias SmolqueryVictoriaMetrics.Errors
   alias SmolqueryVictoriaMetrics.RemoteWrite
   alias SmolqueryVictoriaMetrics.Runtime
+  alias SmolqueryVictoriaMetrics.Tables
+  alias SmolqueryVictoriaMetrics.WriteColumns
 
   @remote_write_v1 "prometheus.WriteRequest"
   @remote_write_v2 "io.prometheus.write.v2.Request"
-  @clustering ["name", "ts"]
-  @schema Schema.new!([
-            {"name", :string, nullable: false},
-            {"series", :int64, nullable: false},
-            {"labels", {:map, :string, :string}},
-            {"ts", :timestamp, nullable: false},
-            {"value", :float64, nullable: false}
-          ])
 
   @typedoc """
   The NDJSON a request writes so far, its line count, its first row as
@@ -147,9 +141,7 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
     with {:ok, inflated} <- inflated_bytes(body, encoding, max),
          :ok <- Admission.resize(conn, byte_size(body) + inflated),
-         {:ok, lines, dropped} <-
-           RemoteWrite.reduce_body(body, encoding, lines(), &lines/2, max_bytes: max),
-         {:ok, written} <- write(runtime, lines, batch_id(body)) do
+         {:ok, written, dropped} <- write_samples(runtime, body, encoding) do
       samples(dropped, written)
       send_resp(conn, 204, "")
     else
@@ -166,6 +158,21 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
+  @spec write_samples(Runtime.t(), binary(), RemoteWrite.encoding()) ::
+          {:ok, non_neg_integer(), RemoteWrite.dropped()} | {:error, term()}
+  defp write_samples(%Runtime{columnar: true} = runtime, body, encoding),
+    do: WriteColumns.write(runtime, body, encoding, batch_id(body))
+
+  defp write_samples(runtime, body, encoding) do
+    max = runtime.max_decoded_bytes
+
+    with {:ok, lines, dropped} <-
+           RemoteWrite.reduce_body(body, encoding, lines(), &lines/2, max_bytes: max),
+         {:ok, written} <- write(runtime, lines, batch_id(body)) do
+      {:ok, written, dropped}
+    end
+  end
+
   defp inflated_bytes(_body, :identity, _max), do: {:ok, 0}
 
   defp inflated_bytes(body, encoding, max) do
@@ -177,7 +184,8 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
-  defp answer(conn, {:rows_refused, refused, _errors} = reason, runtime) do
+  defp answer(conn, {what, refused, _errors} = reason, runtime)
+       when what in [:rows_refused, :labels_refused] do
     emit("refused", refused)
     Errors.send_error(conn, failure({:error, reason}, runtime))
   end
@@ -203,7 +211,7 @@ defmodule SmolqueryVictoriaMetrics.Write do
   """
   @spec lines(RemoteWrite.series(), lines()) :: {:ok, lines()} | {:error, series_error()}
   def lines(%{samples: samples} = series, lines) do
-    with {:ok, name, sorted} <- labels(series) do
+    with {:ok, name, sorted} <- name_and_labels(series) do
       fields = {name, sorted_fingerprint(name, sorted), sorted}
 
       sample_lines(samples, line_prefix(fields), first_row(lines, fields, samples))
@@ -273,7 +281,13 @@ defmodule SmolqueryVictoriaMetrics.Write do
     ])
   end
 
-  defp labels(%{name: name, labels: labels} = series) do
+  @doc """
+  The metric name of a decoded series and its other labels, sorted, without the
+  ones whose value is empty; an error when it has no name or repeats a label.
+  """
+  @spec name_and_labels(RemoteWrite.series()) ::
+          {:ok, String.t(), [{String.t(), String.t()}]} | {:error, series_error()}
+  def name_and_labels(%{name: name, labels: labels} = series) do
     all = if is_nil(name), do: labels, else: [{"__name__", name} | labels]
     sorted = all |> Enum.reject(&match?({_label, ""}, &1)) |> Enum.sort()
 
@@ -294,7 +308,16 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
-  defp describe_series(%{name: name, labels: labels}) do
+  @doc """
+  A series as the sentence about its repeated label shows it, with its labels in
+  the order sent.
+  """
+  @spec describe_series(%{
+          :name => String.t() | nil,
+          :labels => [{String.t(), String.t()}],
+          optional(atom()) => term()
+        }) :: String.t()
+  def describe_series(%{name: name, labels: labels}) do
     pairs = Enum.map_join(labels, ",", fn {label, value} -> "#{label}=#{inspect(value)}" end)
     "#{name}{#{pairs}}"
   end
@@ -395,14 +418,9 @@ defmodule SmolqueryVictoriaMetrics.Write do
     end
   end
 
-  defp create(%Runtime{catalog: catalog, table: {dataset, _table} = ref} = runtime) do
-    with :ok <- Catalog.create_dataset(catalog, dataset),
-         :ok <- Catalog.create_table(catalog, ref, @schema),
-         :ok <- Catalog.put_clustering(catalog, ref, @clustering) do
-      IngestService.Client.invalidate(runtime.ingest_name, ref)
-    else
-      {:error, reason} -> {:error, {:create_failed, reason}}
-    end
+  defp create(runtime) do
+    with {:error, reason} <- Tables.create(runtime, :samples),
+         do: {:error, {:create_failed, reason}}
   end
 
   defp samples(dropped, written) do
@@ -459,6 +477,21 @@ defmodule SmolqueryVictoriaMetrics.Write do
        "the block inflates past #{max} bytes, the edge's max_decoded_bytes " <>
          "(SMOLQUERY_VICTORIAMETRICS_MAX_DECODED_BYTES); it is dropped, send smaller blocks", nil}
 
+  defp describe({:too_many_samples, max}, _runtime),
+    do:
+      {400, "bad_data",
+       "the block holds more than #{max} samples, the most one write takes; it is dropped, " <>
+         "send smaller blocks", nil}
+
+  defp describe({:too_many_label_bytes, max}, _runtime),
+    do:
+      {400, "bad_data",
+       "the labels of the block take more than #{max} bytes, once for each series and each day " <>
+         "it has samples of; it is dropped, send smaller blocks", nil}
+
+  defp describe({:decoder_failed, _message}, _runtime),
+    do: {500, "internal", "the block was not written: the decoder failed", nil}
+
   defp describe({invalid, message}, _runtime)
        when invalid in [:invalid_snappy, :invalid_zstd, :invalid_write_request],
        do: {400, "bad_data", message, nil}
@@ -491,6 +524,11 @@ defmodule SmolqueryVictoriaMetrics.Write do
       {500, "internal", "the block was not written: sample #{index} refused: #{first.message}",
        nil}
 
+  defp describe({:labels_refused, _refused, [%{errors: [first | _rest]} | _more]}, _),
+    do:
+      {500, "internal", "the block was not written: its labels were refused: #{first.message}",
+       nil}
+
   defp describe({:create_failed, reason}, runtime),
     do: unavailable("the catalog could not create #{table_name(runtime)}: #{inspect(reason)}", 5)
 
@@ -510,6 +548,13 @@ defmodule SmolqueryVictoriaMetrics.Write do
 
   defp describe({:catalog_unavailable, _reason}, _runtime),
     do: unavailable("the catalog could not confirm the table's columns; retry", 1)
+
+  defp describe(:columns_unsupported, _runtime),
+    do:
+      unavailable(
+        "the owning buffer node runs a release that takes no packed columns; finish the rollout",
+        5
+      )
 
   defp describe(:whole_request_unsupported, _runtime),
     do:

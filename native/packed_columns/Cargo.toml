@@ -1,0 +1,22 @@
+[package]
+name = "packed_columns"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[lib]
+name = "packed_columns"
+crate-type = ["cdylib"]
+
+[dependencies]
+foldhash = "0.2"
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+rustler = "0.38"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "unwind"
+
+[workspace]

@@ -5,7 +5,9 @@ defmodule SmolqueryVictoriaMetrics.QueryTest do
   query service and a real buffer.
   """
 
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   import Plug.Conn, only: [get_resp_header: 2]
 
@@ -19,6 +21,8 @@ defmodule SmolqueryVictoriaMetrics.QueryTest do
   @t0 1_789_812_000
   @t0_ms @t0 * 1000
   @inf 1.797_693_134_862_315_7e308
+
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
 
   setup context do
     stack = VictoriaMetricsStack.start(context)

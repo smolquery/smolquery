@@ -1,5 +1,7 @@
 defmodule SmolqueryVictoriaMetrics.MetadataTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Metadata
@@ -11,6 +13,8 @@ defmodule SmolqueryVictoriaMetrics.MetadataTest do
 
   @t0 1_789_812_000
   @t0_ms @t0 * 1000
+
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
 
   describe "range/2, as getCommonParamsForLabelsAPI has it" do
     test "no start or end is the 5 minutes before now, now rounded to the second" do
@@ -294,7 +298,7 @@ defmodule SmolqueryVictoriaMetrics.MetadataTest do
     end
 
     test "an empty range answers empty lists", %{stack: stack} do
-      empty = [{"start", "#{@t0 - 600}"}, {"end", "#{@t0 - 60}"}]
+      empty = [{"start", "#{@t0 - 259_200}"}, {"end", "#{@t0 - 172_800}"}]
 
       assert data(get(stack, "/api/v1/labels", empty)) == []
       assert data(get(stack, "/api/v1/label/job/values", empty)) == []

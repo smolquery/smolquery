@@ -195,10 +195,13 @@ queries → QueryService ──────────────────�
 
 ## Running locally
 
-Requires OTP 29.1.3 / Elixir 1.20.5 (pinned in `.tool-versions`, matching CI).
+Requires OTP 29.1.3 / Elixir 1.20.5 (pinned in `.tool-versions`, matching CI),
+and [rustup](https://rustup.rs) for the crates in `native/`, which `mix compile`
+builds with the Rust version `rust-toolchain.toml` pins.
 
 ```sh
 mise install      # or asdf install
+rustup toolchain install   # the pinned Rust; before the first compile
 mix deps.get
 mix assets.setup  # once — the web UI asset toolchain (tailwind + esbuild)
 iex -S mix
@@ -385,6 +388,7 @@ lib/smolquery/query_service*   # query jobs and the two-tier planner
 lib/smolquery/cluster*         # node discovery and :pg membership
 lib/smolquery_api/             # the HTTP front door, Phoenix (see docs/api.md)
 lib/smolquery_web/             # Phoenix LiveView UI
+native/                        # Rust crates, built by mix compile (see CONTRIBUTING.md)
 deploy/                        # kustomize manifests (base + kind overlay)
 bench/                         # performance harnesses + results/ (see docs/benchmarks.md)
 skills/                        # Claude Code skills (./skills/install.sh; see skills/README.md)

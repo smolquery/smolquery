@@ -139,8 +139,7 @@ Properties worth knowing:
   names a storage medium. `Store.Local` fsyncs the file, then hard-links it
   into place, both under one root. A reader therefore sees nothing or a
   complete segment. The store fsyncs the contents, not the directory entry.
-  Erlang cannot fsync a directory without a NIF (Native Implemented
-  Function). An acked segment survives a process, BEAM, or node crash. A hard
+  An acked segment survives a process, BEAM, or node crash. A hard
   power cut can lose the link. That window is strictly smaller than this store's
   single-copy exposure to a lost disk. `Store.shared?/1` says whether a
   segment's location means anything from another node. That answer decides
@@ -271,7 +270,10 @@ under the new column — is closed at the buffer (T-439): the table's owner
 confirms a batch's ids against the catalog before writing them, one
 `schema_version` read per micro-segment (a group commit has one schema) and the schema again only when that
 version moved, and refuses a stale batch so the ingest edge retries with
-the schema the catalog holds now. A buffer configured without a catalog
+the schema the catalog holds now. For packed columns that commit to the log one
+such read counts for a second, unless the broadcast of a schema change ends it
+sooner, so only a change made in the catalog behind the cluster's back can go
+unseen for that long. A buffer configured without a catalog
 trusts its writers. Each `ALTER` is one DuckLake commit, atomic on its own and
 unrelated to any client transaction: the Postgres wire refuses one inside a
 `BEGIN` block rather than pretend a `ROLLBACK` could undo it.
@@ -354,6 +356,35 @@ What that ack means:
   store and its entry is fsynced into the table's manifest log. There is no
   second mechanism for read-your-writes. The manifest a query plans against is
   the same record that made the rows durable.
+- **Packed columns are durable first and a segment later.** Prometheus remote
+  write arrives as packed columns, in many small requests, and a micro-segment
+  for each costs more than its samples. On a table without replicas and
+  without a shared store, such a commit is one record appended to the table's
+  commit log (`<segment id>.rows`, beside the manifest log) and one fsync, and
+  then the ack. It starts as soon as the commit before it is done and the
+  callers that one answered are back; it waits for them no longer than
+  `flush_idle_interval_ms`, so a quiet table commits at once. The rows stay in
+  memory and become one micro-segment `flush_interval_ms` later, or at the flush
+  thresholds, or when a read of the manifest asks for them. That read waits
+  until the segment is in the manifest, so an acked row is still queryable at
+  once. A log is deleted once the manifest holds its segment; the id they share
+  tells a restart which logs are done and which it must write. A shutdown leaves
+  the rows in the log. Any start of a release that knows the log writes them, and
+  an earlier release does not see them until then, so going back has an order
+  ([deployment.md](deployment.md#upgrade-notes)). A record names the version of
+  its format, and a log of a later version is left alone.
+- **A commit that fails leaves nothing in the commit log.** Its callers are
+  told so and may send the batch again, so its record is cut off. A disk that
+  refuses the cut too is reported as an error: after a crash those rows can be
+  there although the commit failed, and twice if the batch was sent again. The
+  directory is synced once for each log, before the first record, so the file
+  has a name after a power cut. What a restart cannot read in a log is reported
+  as an error and the file is kept with `.damaged` in its name: a record that a
+  crash cut short, or one that the disk has damaged. The records behind it are
+  read as long as its length is right.
+- **Rows that no segment can take do not pile up.** While the disk refuses
+  segments, acks go on until the rows in memory reach two flushes more than
+  there are encoders (`SMOLQUERY_ENCODE_CONCURRENCY`). Then writers wait.
 - **The manifest log is the authority, not the directory.** On restart, a
   table's buffer replays its log. It then reconciles against the store. A
   segment with no log record was never acked, so the buffer deletes it. To
@@ -446,8 +477,10 @@ What that ack means:
   Its rows land once. The ids are fsynced in the manifest log record with the
   commit they belong to, so the dedup index survives a restart. A retry of a
   committed batch gets the original ack before it is even admitted. An id
-  lives as long as its entry, through seal and grace. That span covers any
-  retry loop. The `insertId` field of the API (application programming
+  lives as long as its entry, through seal and grace, and takes about 150 bytes
+  of the node's memory for that time. That span covers any retry loop.
+  `batch_id_keep_ms` makes it shorter, and a batch that is repeated after that
+  time lands twice. The `insertId` field of the API (application programming
   interface) supplies the id.
 
 ### Inter-node transport
@@ -598,7 +631,9 @@ config :smolquery, Smolquery.BufferService, seal_consumer: {MyApp.Sealer, []}
   `read_parquet` call is unbounded. Each of those calls has its own budget —
   `merge_staging_timeout_ms` per chunk, `merge_describe_timeout_ms` per schema
   read, and `merge_copy_timeout_ms` for the final `COPY`. A merge that outruns
-  one re-stages its whole claim on the next attempt. All three print on the
+  one re-stages its whole claim on the next attempt. A merge without DuckDB, of
+  packed columns, makes no such calls and has `merge_copy_timeout_ms` for all of
+  it. All three print on the
   `storage shape:` line at boot, beside the merge engine's resolved memory
   limit and the seal concurrency. A backlog past either valve retires in
   valve-sized claims, back to back. A table under sustained ingest therefore
@@ -713,7 +748,8 @@ the wiring is configuration.
 ### The merge
 
 `Smolquery.StorageService.Merge` turns a claim into one sealed segment inside
-DuckDB. It writes straight to the store's staging path:
+DuckDB, except for [tables of packed columns](#packed-columns-without-duckdb).
+It writes straight to the store's staging path:
 
 ```sql
 COPY (SELECT <the catalog's columns> FROM read_parquet([urls], union_by_name := true))
@@ -750,6 +786,71 @@ TO staged
 - **An input the manifest no longer lists is skipped, not fatal.** Its rows
   are gone either way. A refusal would strand the table's whole tail on one
   lost file. A claim with nothing left is an error, not an empty segment.
+
+#### Packed columns, without DuckDB
+
+A table whose columns can all be packed is sealed and compacted by
+`Smolquery.StorageService.PackedMerge` instead, however its rows arrived. The
+sort of a merge in DuckDB sets the peak memory of the node. The claim or the
+plan, the output key, the store, the registration and the retirement are the
+same for both.
+
+- **It is an external sort**, in Rust (`native/packed_seal`). The inputs are
+  read one after the other. Each time 16 MiB of rows are decoded they are
+  sorted and written to a scratch file as a run. Then all runs are merged, one
+  row group at a time. So the memory is one run and what an input holds, then one
+  row group and 192 KiB for each run, which is about 1 % of the decoded rows. A
+  micro-segment comes over HTTP and is held whole.
+- **A sealed file is read in pieces.** It is opened by its path and read until
+  one run is full, so of the file only one page of each column is in memory. A
+  file in an object store is copied to local disk first
+  (`Smolquery.Segments.Store.fetch/3`), one at a time, and deleted once its rows
+  are in the runs. A copy that is not as long as the object is an error, and so is
+  an answer without `content-length`: a store that never sends it, unlike S3, can
+  hold these tables but not compact them.
+- **It runs on dirty I/O schedulers**, away from the dirty CPU schedulers on which
+  remote write decodes. On a node with two CPUs, two seals would hold both.
+- **The schema and the inputs decide, before any work.** There are 8
+  columns at most, since a row group is held in memory. Every column
+  is `INT64`, `TIMESTAMP` or `FLOAT64`, not nullable and not materialized. The
+  clustering key is not empty and holds no `FLOAT64`. Every input has the field
+  id of every column, and an input of a seal is a URL of a buffer node. All else
+  goes to DuckDB. An added column is nullable, so its table goes to DuckDB from
+  then on. What counts is the table's column: DuckDB marks every column of a
+  file as one that may be null, and such a file is taken.
+- **An error is not a reason to try DuckDB.** It fails the attempt, and the next
+  signal or sweep retries it the same way. The one exception is a segment that is
+  sound and needs DuckDB: one with an LZ4 codec, or one where a column has another
+  type than the table's, such as a time in milliseconds or an unsigned integer. It
+  is found when the segment is opened, and sends the inputs to DuckDB, at every
+  attempt. None of our writers makes a column of another type.
+- **An error teaches the compactor nothing about memory.** This merge has no
+  memory limit to run into and does not spill, so no row cap or row width follows
+  from it. The table backs off. Only an input whose bytes are wrong counts toward
+  the quarantine, under the input's URL.
+- **One budget covers the whole merge.** It is `merge_copy_timeout_ms`, from the
+  start to the last row group, for a seal and for a compaction. It is looked at
+  between two inputs, two runs and two row groups. The copy of an input ends when
+  it does, also when the store is silent, sends in drops or is asked again. The
+  merge then fails with the step it was at. A compaction over a longer span takes
+  half as many bytes the next time, and backs off once it cannot take fewer. Any
+  other compaction backs off at once. No engine is recycled, since none is busy.
+- **Columns are found by field id.** So a dropped column is not read. The
+  inputs may be in any order, so a changed clustering key needs no rule.
+- **The scratch file has no name.** It is unlinked when it is opened, and the
+  system frees it however the node ends.
+- **DuckDB still reads the footer** of the new file before the store takes it,
+  and the number of rows must be the one the claim or the plan names. A
+  compaction also asks DuckDB for the footers of its inputs, as every compaction
+  does.
+- **The disk it needs** is the runs, one copied object, and the new file. The
+  runs are larger than the inputs and take about 8 bytes a value at most. A merge
+  of 0.9 GB of values that hardly compress had 1.1 GB of runs, and 1.9 GB on disk
+  with the new file. All of it is freed when the merge ends, and the next
+  compaction or start of the node removes a copy that a killed one left. The
+  spill floor of the span level (`compact_spill_floor_bytes`, 2 GiB) is checked
+  before a sweep, for this merge too. A merge that fills the disk after that
+  fails and backs off.
 
 ### The handoff
 
@@ -1342,11 +1443,15 @@ the group commit needs both, and a mean answers neither on its own.
 
 - `smolquery_buffer_flush_trigger_total{reason}` says *why* a window closed:
   `rows`, `bytes`, `interval`, `idle`, `schema`, `flush`, `drain`, or
-  `shutdown`. This is the single fact that names the knob in control. Raising
-  `flush_max_bytes` from 2 MB to 48 MB once changed nothing at 2-8 virtual
-  users, because the 1 s interval was closing every window. That took a
-  before-and-after latency comparison to establish. This counter says it
-  outright.
+  `shutdown`, and for packed columns also `returned` (every caller to expect is
+  waiting) and `ready` (no commit and no caller to wait for). This is the single
+  fact that names the knob in control. Raising `flush_max_bytes` from 2 MB to
+  48 MB once changed nothing at 2-8 virtual users, because the 1 s interval was
+  closing every window. That took a before-and-after latency comparison to
+  establish. This counter says it outright.
+- `smolquery_buffer_log_commits_total` and its `microseconds` total count the
+  commits of packed columns to the commit log, which is what their callers wait
+  for. `smolquery_buffer_commits_total` counts the micro-segments they become.
 - `smolquery_buffer_commit_rows_bucket{le}` is the size distribution. A mean of
   5,292 rows is equally consistent with every commit being 5,292 and with half
   being 800 and half 10,000. Seal cost scales as roughly `segments^1.21`, so

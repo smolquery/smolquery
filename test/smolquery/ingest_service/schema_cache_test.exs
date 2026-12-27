@@ -1,12 +1,30 @@
 defmodule Smolquery.IngestService.SchemaCacheTest do
   use ExUnit.Case, async: true
 
+  alias Smolquery.Catalog
   alias Smolquery.IngestService.Runtime
   alias Smolquery.IngestService.SchemaCache
+  alias Smolquery.Schema
   alias Smolquery.Test.Eventually
   alias Smolquery.Test.StubCatalog
 
+  defmodule WaitingCatalog do
+    @moduledoc """
+    A catalog that answers a schema read only when the test tells it to.
+    """
+
+    @spec table_schema(pid(), Smolquery.Catalog.table_ref()) :: term()
+    def table_schema(owner, _table) do
+      send(owner, {:reading, self()})
+
+      receive do
+        {:answer, answer} -> answer
+      end
+    end
+  end
+
   @table {"analytics", "events"}
+  @changed Schema.new!([{"id", :int64}, {"label", :string}])
 
   defp start_cache(opts \\ []) do
     name = :"ingest_cache_#{:erlang.unique_integer([:positive])}"
@@ -41,6 +59,68 @@ defmodule Smolquery.IngestService.SchemaCacheTest do
 
     assert_received {:called, :table_schema, [@table]}
     assert_received {:called, :table_schema, [@table]}
+  end
+
+  describe "past half of the TTL" do
+    test "the catalog is read once and no caller waits for it" do
+      runtime = start_cache_past_half_life()
+
+      assert SchemaCache.fetch(runtime, @table) == {:ok, StubCatalog.schema()}
+      assert_receive {:reading, catalog}
+
+      assert SchemaCache.fetch(runtime, @table) == {:ok, StubCatalog.schema()}
+      refute_receive {:reading, _catalog}, 20
+
+      answer(catalog, {:ok, @changed})
+      assert SchemaCache.fetch(runtime, @table) == {:ok, @changed}
+      refute_receive {:reading, _catalog}, 20
+    end
+
+    test "a read that fails keeps the schema and is not repeated at once" do
+      runtime = start_cache_past_half_life()
+
+      assert {:ok, _schema} = SchemaCache.fetch(runtime, @table)
+      assert_receive {:reading, catalog}
+      answer(catalog, {:error, :catalog_unavailable})
+
+      assert SchemaCache.fetch(runtime, @table) == {:ok, StubCatalog.schema()}
+      refute_receive {:reading, _catalog}, 20
+    end
+
+    test "a read that began before an invalidation does not bring the old schema back" do
+      runtime = start_cache_past_half_life()
+
+      assert {:ok, _schema} = SchemaCache.fetch(runtime, @table)
+      assert_receive {:reading, early_catalog}
+
+      :ok = SchemaCache.invalidate(runtime, @table)
+      late = Task.async(fn -> SchemaCache.fetch(runtime, @table) end)
+      assert_receive {:reading, late_catalog}
+      send(late_catalog, {:answer, {:ok, @changed}})
+      assert Task.await(late) == {:ok, @changed}
+
+      answer(early_catalog, {:ok, StubCatalog.schema()})
+      assert SchemaCache.fetch(runtime, @table) == {:ok, @changed}
+    end
+  end
+
+  defp answer(catalog, answer) do
+    reader = Process.monitor(catalog)
+    send(catalog, {:answer, answer})
+    assert_receive {:DOWN, ^reader, :process, ^catalog, :normal}
+  end
+
+  defp start_cache_past_half_life do
+    runtime = start_cache(catalog: %Catalog{impl: WaitingCatalog, config: self()})
+    first = Task.async(fn -> SchemaCache.fetch(runtime, @table) end)
+    assert_receive {:reading, catalog}
+    send(catalog, {:answer, {:ok, StubCatalog.schema()}})
+    assert {:ok, _schema} = Task.await(first)
+
+    past = System.monotonic_time(:millisecond) - 1
+    true = :ets.update_element(Runtime.cache(runtime.name), @table, {3, past})
+
+    runtime
   end
 
   test "a schema change broadcast drops the entry, another table's does not (PL-61 L3)" do

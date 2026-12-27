@@ -49,6 +49,7 @@ defmodule Smolquery.Telemetry do
                                           conn.private.smolquery_victoriametrics_kind
       [:smolquery, :victoriametrics, :samples] %{count}, meta %{result: "written" | "nan" |
                                           "histogram" | "exemplar" | "refused"}
+      [:smolquery, :victoriametrics, :label_rows] %{count}
       [:smolquery, :victoriametrics, :query] %{series, samples, duration_us, fetch_us}
       [:smolquery, :ingest, :insert]      %{accepted, rejected, parse_us, write_us}
       [:smolquery, :buffer, :commit]      %{rows, bytes, duration_us, accumulate_us,
@@ -57,9 +58,15 @@ defmodule Smolquery.Telemetry do
                                           meta %{result: :ok | :error, table_ref: ref}
                                           — scanned_columns: columns the writer counted
                                           with a scan because its COPY gave no stats
+      [:smolquery, :buffer, :log_commit]  %{rows, bytes, duration_us},
+                                          meta %{result: :ok | :error}: a group commit
+                                          of packed columns answered from the commit
+                                          log; its rows reach a micro-segment, and
+                                          `commit` above, later
       [:smolquery, :buffer, :flush_trigger] %{rows, bytes},
                                           meta %{reason: :rows | :bytes | :interval | :idle |
-                                          :schema | :flush | :drain | :shutdown,
+                                          :returned | :ready | :schema | :flush | :drain |
+                                          :shutdown,
                                           table_ref: ref}
                                           — why a group-commit window closed; the one
                                           fact that says which knob is in control (T-333)
@@ -159,12 +166,13 @@ defmodule Smolquery.Telemetry do
       [:smolquery, :retention, :sweep]    %{dropped, expired_snapshots}
       [:smolquery, :gc, :sweep]           %{swept, staged}
       [:smolquery, :s3, :request]         %{duration_us, bytes},
-                                          meta %{op: :put | :head | :list | :delete,
+                                          meta %{op: :put | :get | :head | :list | :delete,
                                           status: integer | nil, result: :ok | :error}
                                           — one HTTP request to the sealed object store
-                                          (T-379). bytes is the object size on a PUT, zero
-                                          otherwise, and only for a put that got a response. Req
-                                          retries a list or head on a transient failure
+                                          (T-379). bytes is the object size on a PUT, the bytes
+                                          copied to disk on a GET, zero
+                                          otherwise, and only for one that got a response. Req
+                                          retries a get, list or head on a transient failure
                                           inside one request; a put or delete is one attempt
       [:smolquery, :query, :job]          %{duration_ms}, meta %{state: :done | :failed | :cancelled}
       [:smolquery, :query, :engine]       %{duration_us}, meta %{source: :warm | :cold | :failed}
@@ -309,9 +317,11 @@ defmodule Smolquery.Telemetry do
     [:smolquery, :clickhouse, :catalog_refresh],
     [:smolquery, :victoriametrics, :stop],
     [:smolquery, :victoriametrics, :samples],
+    [:smolquery, :victoriametrics, :label_rows],
     [:smolquery, :victoriametrics, :query],
     [:smolquery, :ingest, :insert],
     [:smolquery, :buffer, :commit],
+    [:smolquery, :buffer, :log_commit],
     [:smolquery, :buffer, :flush_trigger],
     [:smolquery, :buffer, :admission],
     [:smolquery, :buffer, :dedup],
@@ -388,6 +398,10 @@ defmodule Smolquery.Telemetry do
     "smolquery_victoriametrics_samples_total" =>
       "Remote-write samples by result: written, or dropped as nan, histogram or exemplar, " <>
         "or refused with the block that carried them (PL-70).",
+    "smolquery_victoriametrics_label_rows_total" =>
+      "Rows the VictoriaMetrics edge wrote to the label table: about one a day for each " <>
+        "series, and more after a restart or a loss. A steady rate near the sample rate " <>
+        "is a sender of old samples, or more series than the node can remember.",
     "smolquery_victoriametrics_query_series_total" =>
       "Series the VictoriaMetrics edge's queries matched and read into the node (PL-70); " <>
         "per query against SMOLQUERY_VICTORIAMETRICS_MAX_SERIES.",
@@ -405,6 +419,10 @@ defmodule Smolquery.Telemetry do
     "smolquery_buffer_rows_committed_total" => "Rows made durable by group commits.",
     "smolquery_buffer_commit_microseconds_total" =>
       "Time spent in group commits; divide by commits for the mean.",
+    "smolquery_buffer_log_commits_total" =>
+      "Group commits of packed columns answered from the commit log, by result.",
+    "smolquery_buffer_log_commit_microseconds_total" =>
+      "Time spent in commits to the commit log; divide by log commits for the mean.",
     "smolquery_buffer_commit_phase_microseconds_total" =>
       "Time spent in each term of a group commit; divide by commits for the mean.",
     "smolquery_ingest_phase_microseconds_total" =>
@@ -518,11 +536,11 @@ defmodule Smolquery.Telemetry do
         "\"error\" is a request that got no response (T-379).",
     "smolquery_s3_request_microseconds_total" =>
       "Time spent waiting on the sealed object store, by op; divide by requests for " <>
-        "the mean. Req retries a list or head on a transient failure inside one " <>
+        "the mean. Req retries a get, list or head on a transient failure inside one " <>
         "request; a put or delete is one attempt (T-379).",
     "smolquery_s3_request_bytes_total" =>
-      "Object bytes a put offered the sealed object store and got a response for, by op; " <>
-        "a put with no response counts none (T-379).",
+      "Object bytes a put offered the sealed object store and got a response for, or a get " <>
+        "copied to disk, by op; one with no response counts none (T-379).",
     "smolquery_s3_request_microseconds_bucket" =>
       "Object-store requests by duration, by op, cumulative in le at 10 ms, 50 ms, 250 ms, " <>
         "1 s, and 5 s; counters, not a histogram (T-379).",
@@ -734,7 +752,7 @@ defmodule Smolquery.Telemetry do
   # The closed set of window-close reasons `TableBuffer` names. An unrecognised
   # one counts as `:unknown` rather than creating a series, so the label can
   # never be widened by anything but this list.
-  @flush_reasons ~w(rows bytes interval idle schema flush drain shutdown)a
+  @flush_reasons ~w(rows bytes interval idle returned ready schema flush drain shutdown)a
 
   @victoriametrics_sample_results ~w(written nan histogram exemplar refused)
 
@@ -752,8 +770,9 @@ defmodule Smolquery.Telemetry do
   # `Smolquery.MemoryMetrics` on its sampling interval (T-451), and by
   # `Smolquery.BufferService.HotManifest` on every change to the node's
   # unsealed depth (T-457), with the ceiling that depth is refused at written
-  # once by `Smolquery.DeployedShape`. Cardinality is the closed `kind` set
-  # below.
+  # once by `Smolquery.DeployedShape`, and by
+  # `SmolqueryVictoriaMetrics.DescribedSeries` every ten seconds. Cardinality is
+  # the closed `kind` set below.
   # `smolquery_memory_cgroup_events_total` is the kernel's own cumulative
   # counter, set rather than incremented, and rendered as the counter it is.
   @gauges %{
@@ -772,6 +791,15 @@ defmodule Smolquery.Telemetry do
       "Bytes of unsealed micro-segments this buffer node holds across every table (T-457).",
     "smolquery_buffer_unsealed_entries_limit" =>
       "The unsealed entry count at which this buffer node refuses commits (T-457).",
+    "smolquery_victoriametrics_described_series" =>
+      "Series this node knows to have a durable label row.",
+    "smolquery_victoriametrics_label_cache_runs" =>
+      "Label sets whose series id this node remembers.",
+    "smolquery_victoriametrics_label_cache_bytes" =>
+      "Bytes of the label sets whose series id this node remembers, with their index.",
+    "smolquery_victoriametrics_label_check_age_seconds" =>
+      "Time since this node last compared its described series with the label table, or " <>
+        "since it started. Grows while the node writes nothing, and when the check fails.",
     "smolquery_query_file_cache_bytes" =>
       "Bytes in the shared sealed-tier read cache after its last sweep (T-626).",
     "smolquery_compaction_listed_files" =>
@@ -954,6 +982,9 @@ defmodule Smolquery.Telemetry do
     bump({"smolquery_victoriametrics_samples_total", [result: result]}, count)
   end
 
+  def handle_event([:smolquery, :victoriametrics, :label_rows], %{count: count}, _meta, nil),
+    do: bump({"smolquery_victoriametrics_label_rows_total", []}, count)
+
   def handle_event([:smolquery, :victoriametrics, :query], measurements, _meta, nil) do
     bump({"smolquery_victoriametrics_query_series_total", []}, Map.get(measurements, :series, 0))
 
@@ -1004,6 +1035,15 @@ defmodule Smolquery.Telemetry do
         Map.get(measurements, :"#{phase}_us", 0)
       )
     end
+  end
+
+  def handle_event([:smolquery, :buffer, :log_commit], measurements, meta, nil) do
+    bump({"smolquery_buffer_log_commits_total", [result: result(meta)]}, 1)
+
+    bump(
+      {"smolquery_buffer_log_commit_microseconds_total", []},
+      Map.get(measurements, :duration_us, 0)
+    )
   end
 
   def handle_event([:smolquery, :buffer, :flush_trigger], _measurements, meta, nil) do
@@ -1442,7 +1482,7 @@ defmodule Smolquery.Telemetry do
   defp force_result(%{result: result}) when result in [:ok, :timeout, :error], do: result
   defp force_result(_meta), do: :unknown
 
-  defp s3_op(%{op: op}) when op in [:put, :head, :list, :delete], do: op
+  defp s3_op(%{op: op}) when op in [:put, :get, :head, :list, :delete], do: op
   defp s3_op(_meta), do: :unknown
 
   defp catalog_op(%{op: op}) when op in @catalog_ops, do: op

@@ -38,6 +38,8 @@ defmodule SmolqueryVictoriaMetrics.EvalTest do
     }
   end
 
+  defp rounded(points), do: Enum.map(points, fn {at, value} -> {at, Float.round(value, 9)} end)
+
   @up %{
     labels: %{"__name__" => "up", "job" => "a"},
     timestamps: [0, 15_000, 30_000],
@@ -251,6 +253,30 @@ defmodule SmolqueryVictoriaMetrics.EvalTest do
                run("quantile_over_time(time() / 120, m[1m])", grid, [series])
 
       assert quantiles == [{60_000, 15.0}, {90_000, 31.5}, {120_000, 48.0}]
+    end
+
+    test "predict_linear extends the window's line past each point, and keeps the name" do
+      series = counter(%{"__name__" => "m"}, 15_000, 20, 6)
+      grid = %{start_ms: 60_000, end_ms: 120_000, step_ms: 30_000}
+
+      assert {:ok, [%Series{labels: %{"__name__" => "m"}, values: ahead}], _stats} =
+               run("predict_linear(m[1m], 60)", grid, [series])
+
+      assert rounded(ahead) == [{60_000, 48.0}, {90_000, 60.0}, {120_000, 72.0}]
+
+      assert {:ok, [%Series{values: at_each_point}], _stats} =
+               run("predict_linear(m[1m], time())", grid, [series])
+
+      assert rounded(at_each_point) == [{60_000, 48.0}, {90_000, 72.0}, {120_000, 96.0}]
+    end
+
+    test "median_over_time is the 0.5 quantile of each window" do
+      series = counter(%{"__name__" => "m"}, 15_000, 20, 6)
+      grid = %{start_ms: 60_000, end_ms: 120_000, step_ms: 30_000}
+
+      assert {:ok, medians, _stats} = run("median_over_time(m[1m])", grid, [series])
+      assert {:ok, ^medians, _stats} = run("quantile_over_time(0.5, m[1m])", grid, [series])
+      assert [%Series{labels: %{"__name__" => "m"}, values: [{60_000, 15.0} | _rest]}] = medians
     end
 
     test "instant_range/3 turns an instant window on anything but a selector into a range query" do

@@ -29,9 +29,10 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
       `range_over_time`, `distinct_over_time`, `tmin_over_time`,
       `tmax_over_time`, `timestamp`, `stddev_over_time`, `stdvar_over_time`,
       `geomean_over_time`, `rate_over_sum`, `changes`, `resets`, `lag`,
-      `lifetime`, `scrape_interval`, and `quantile_over_time` and the
-      `count_*_over_time` family with a number for their argument; over a
-      selector with at most a window and an `offset`: no `@`, no subquery.
+      `lifetime`, `scrape_interval`, `median_over_time`, and
+      `quantile_over_time` and the `count_*_over_time` family with a number
+      for their argument; over a selector with at most a window and an
+      `offset`: no `@`, no subquery.
 
   Anything else, `topk`, `count_values`, an argument that is not a number
   literal, an aggregate over an expression, evaluates in Elixir as before.
@@ -76,6 +77,19 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
   `sum(sum_over_time(...))` is not composed because `+Inf` and `-Inf` in
   one series' window are NaN for that series and skipped, as VictoriaMetrics
   skips them, where one stage would make the whole point NaN.
+
+  That is the read of `metrics.samples`. Where the labels are stored once for
+  each series, `s` is built from the two CTEs of
+  `SmolqueryVictoriaMetrics.Samples.described/5` and the keys are taken once
+  for each series, not for each sample:
+
+      described AS (...), points AS (...),
+      s AS (SELECT series, k0, epoch_ms(ts) AS ts_ms, value
+            FROM points LEFT JOIN described USING (series))
+
+  With both tables there, the rows of `metrics.samples` are read once into
+  `old_rows`, `old_ids` holds the new id of each series in them, and `s` is
+  the `UNION ALL` of the two sides. Everything after `s` is the same.
 
   `<predicate>` is `SmolqueryVictoriaMetrics.Samples.where/3` over
   `[start - window, end]`, so the query prunes by name and time as a fetch
@@ -139,6 +153,8 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
   alias SmolqueryVictoriaMetrics.Rollup
   alias SmolqueryVictoriaMetrics.Runtime
   alias SmolqueryVictoriaMetrics.Samples
+  alias SmolqueryVictoriaMetrics.SeriesId
+  alias SmolqueryVictoriaMetrics.Tables
 
   @aggregates ~w(sum min max avg count group stddev stdvar quantile median distinct sum2)
   @last ~w(default_rollup last_over_time)
@@ -367,13 +383,12 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
   defp resolve(%Duration{ms: ms, steps: steps}, step), do: Durations.resolve(ms, steps, step)
 
   @doc """
-  The SQL for `plan` against the runtime's table, and its parameters.
+  The SQL for `plan` against the tables of `sources`, and its parameters.
   """
-  @spec sql(t(), Runtime.t()) :: {:ok, String.t(), [term()]} | {:error, term()}
-  def sql(%__MODULE__{} = plan, %Runtime{} = runtime) do
-    with {:ok, predicate, params} <-
-           Samples.where(plan.selector, plan.read_from_ms, plan.end_ms) do
-      {key_columns, params} = key_columns(plan, params)
+  @spec sql(t(), Runtime.t(), [Tables.source()]) ::
+          {:ok, String.t(), [term()]} | {:error, term()}
+  def sql(%__MODULE__{} = plan, %Runtime{} = runtime, sources) do
+    with {:ok, read, params} <- read(sources, plan, runtime) do
       grid = length(params)
       scalars = Enum.reject([plan.phi, plan.scalar], &is_nil/1)
 
@@ -391,18 +406,11 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
         |> put_ref(:phi, plan.phi, grid + 5)
         |> put_ref(:scalar, plan.scalar, grid + 4 + length(scalars))
 
-      keys = name_key(plan) ++ Enum.map(key_columns, &elem(&1, 0))
+      keys = keys(plan)
       by = Enum.map_join(keys, &(", " <> &1))
 
-      read =
-        ["series" | name_key(plan)] ++
-          Enum.map(key_columns, fn {key, extract} -> "#{extract} AS #{key}" end) ++
-          ["epoch_ms(ts) AS ts_ms", value_column()]
-
       sql = [
-        "WITH s AS (SELECT ",
-        Enum.intersperse(read, ", "),
-        " FROM #{Samples.table(runtime)} WHERE #{predicate}), ",
+        "WITH #{read}, ",
         unnested(plan, refs, by),
         stages(plan, keys, by, refs),
         "c AS (SELECT count(*) AS samples FROM s) ",
@@ -413,6 +421,78 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
       {:ok, IO.iodata_to_binary(sql), params}
     end
   end
+
+  defp read([:samples], plan, runtime) do
+    with {:ok, predicate, params} <-
+           Samples.where(plan.selector, plan.read_from_ms, plan.end_ms) do
+      {columns, params} = key_columns(plan, params)
+
+      read =
+        ["series" | name_key(plan)] ++
+          aliased(columns) ++ ["epoch_ms(ts) AS ts_ms", value_column()]
+
+      {:ok,
+       "s AS (SELECT #{Enum.join(read, ", ")} FROM #{Tables.samples(runtime)} WHERE #{predicate})",
+       params}
+    end
+  end
+
+  defp read([:points], plan, runtime) do
+    with {:ok, described, params} <- described(plan, runtime, []),
+         do: {:ok, "#{described}, s AS (#{labeled_points(plan)})", params}
+  end
+
+  defp read([:samples, :points], plan, runtime) do
+    with {:ok, predicate, params} <-
+           Samples.where(plan.selector, plan.read_from_ms, plan.end_ms),
+         {columns, params} = key_columns(plan, params),
+         {:ok, described, params} <- described(plan, runtime, params) do
+      old_rows =
+        Enum.join(
+          ["series AS old", "name"] ++
+            aliased(columns) ++ ["epoch_ms(ts) AS ts_ms", value_column()],
+          ", "
+        )
+
+      both = Enum.join(["series" | keys(plan)] ++ ["ts_ms", "value"], ", ")
+
+      {:ok,
+       "old_rows AS (SELECT #{old_rows} " <>
+         "FROM #{Tables.samples(runtime)} WHERE #{predicate}), " <>
+         "old_ids AS (SELECT old, #{SeriesId.sql("any_value(name)", "old")} AS series " <>
+         "FROM old_rows GROUP BY old), #{described}, " <>
+         "s AS (#{labeled_points(plan)} UNION ALL " <>
+         "SELECT #{both} FROM old_rows LEFT JOIN old_ids USING (old))", params}
+    end
+  end
+
+  defp described(plan, runtime, params) do
+    {columns, params} = key_columns(plan, params)
+
+    folded =
+      Enum.map(name_key(plan), &"any_value(#{&1}) AS #{&1}") ++
+        Enum.map(columns, fn {key, extract} -> "any_value(#{extract}) AS #{key}" end)
+
+    Samples.described(
+      runtime,
+      plan.selector,
+      {plan.read_from_ms, plan.end_ms},
+      folded,
+      params
+    )
+  end
+
+  defp labeled_points(plan) do
+    read = ["series" | keys(plan)] ++ ["epoch_ms(ts) AS ts_ms", value_column()]
+    "SELECT #{Enum.join(read, ", ")} FROM points LEFT JOIN described USING (series)"
+  end
+
+  defp aliased(columns), do: Enum.map(columns, fn {key, extract} -> "#{extract} AS #{key}" end)
+
+  defp keys(%__MODULE__{without: names}) when is_list(names), do: ["kw"]
+
+  defp keys(plan),
+    do: name_key(plan) ++ Enum.map(0..(length(plan.labels) - 1)//1, &"k#{&1}")
 
   defp put_ref(refs, _key, nil, _position), do: refs
   defp put_ref(refs, key, _value, position), do: Map.put(refs, key, "$#{position}")
@@ -565,18 +645,17 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
 
   @doc """
   `run/3` up to the frame: the job run, with nothing copied into the
-  process yet; `nil` when the table does not exist. `series/3` reads it.
+  process yet; `nil` when no table exists. `series/3` reads it.
   """
   @spec frame(Runtime.t(), t(), keyword()) :: {:ok, DataFrame.t() | nil} | {:error, term()}
   def frame(%Runtime{} = runtime, %__MODULE__{} = plan, opts \\ []) do
     rows = runtime.max_series * length(plan.timestamps) + 1
 
-    with {:ok, sql, params} <- sql(plan, runtime),
-         do: job(runtime, sql, params, Keyword.put(opts, :result_max_rows, rows))
-  end
-
-  defp job(runtime, sql, params, opts) do
-    case Samples.run(runtime, sql, params, opts) do
+    case Samples.query(
+           runtime,
+           &sql(plan, runtime, &1),
+           Keyword.put(opts, :result_max_rows, rows)
+         ) do
       {:error, {:job, {:result_too_large, _rows}}} ->
         {:error, {:too_many_series, runtime.max_series}}
 
@@ -586,8 +665,8 @@ defmodule SmolqueryVictoriaMetrics.Pushdown do
   end
 
   @doc """
-  The answer's series from the query's frame, `nil` when the table does not
-  exist: one per group, in no order, `nil` at a point with no value; or
+  The answer's series from the query's frame, `nil` when no table exists: one
+  per group, in no order, `nil` at a point with no value; or
   `{:error, {:too_many_series, max}}` past `max` groups.
   """
   @spec series(DataFrame.t() | nil, t(), pos_integer()) ::

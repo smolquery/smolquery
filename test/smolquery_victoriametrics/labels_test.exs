@@ -1,5 +1,7 @@
 defmodule SmolqueryVictoriaMetrics.LabelsTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case,
+    async: false,
+    parameterize: [%{layout: :samples}, %{layout: :points}, %{layout: :split}]
 
   alias Smolquery.Test.VictoriaMetricsStack
   alias SmolqueryVictoriaMetrics.Labels
@@ -10,6 +12,8 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
 
   @t0_ms 1_789_812_000_000
   @range {@t0_ms, @t0_ms + 60_000}
+
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
 
   defp runtime, do: Runtime.new(name: :labels_test, password: "p")
 
@@ -33,31 +37,31 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
 
   describe "where/2" do
     test "without a selector, the time range alone" do
-      assert {:ok, "ts BETWEEN $1 AND $2", [from, to]} = Labels.where(nil, @range)
+      assert {:ok, "ts BETWEEN $1 AND $2", [from, to]} = Labels.where(nil, @range, :samples)
       assert from == ts(@t0_ms)
       assert to == ts(@t0_ms + 60_000)
     end
 
     test "a range starting before the epoch starts at it" do
-      assert {:ok, _sql, [from, _to]} = Labels.where(nil, {-300_000, 0})
+      assert {:ok, _sql, [from, _to]} = Labels.where(nil, {-300_000, 0}, :samples)
       assert from == ts(0)
     end
 
     test "with a selector, the samples predicate, metric name first" do
       assert {:ok, "name = $1 AND ts BETWEEN $2 AND $3 AND labels[$4] = $5",
               ["up", _from, _to, "job", "a"]} =
-               Labels.where(selector(~s(up{job="a"})), @range)
+               Labels.where(selector(~s(up{job="a"})), @range, :samples)
     end
 
     test "a selector matching every series is refused" do
       assert {:error, {:empty_selector, _message}} =
-               Labels.where(selector(~s({job=~".*"})), @range)
+               Labels.where(selector(~s({job=~".*"})), @range, :samples)
     end
   end
 
   describe "names_query/4" do
     test "the distinct keys of every row's labels, and __name__, in order" do
-      assert {:ok, sql, [_from, _to]} = Labels.names_query(runtime(), nil, @range, 7)
+      assert {:ok, sql, [_from, _to]} = Labels.names_query(runtime(), nil, @range, 7, [:samples])
 
       assert sql ==
                "SELECT DISTINCT unnest(list_append(map_keys(labels), '__name__')) AS label " <>
@@ -66,7 +70,7 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
 
     test "narrowed by a selector" do
       assert {:ok, sql, ["up", _from, _to]} =
-               Labels.names_query(runtime(), selector("up"), @range, 100_000)
+               Labels.names_query(runtime(), selector("up"), @range, 100_000, [:samples])
 
       assert sql =~ "WHERE name = $1 AND ts BETWEEN $2 AND $3 ORDER BY label LIMIT 100000"
     end
@@ -74,7 +78,8 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
 
   describe "values_query/5" do
     test "__name__ reads the name column" do
-      assert {:ok, sql, [_from, _to]} = Labels.values_query(runtime(), "__name__", nil, @range, 3)
+      assert {:ok, sql, [_from, _to]} =
+               Labels.values_query(runtime(), "__name__", nil, @range, 3, [:samples])
 
       assert sql ==
                ~s(SELECT DISTINCT name AS value FROM "metrics"."samples" ) <>
@@ -83,7 +88,9 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
 
     test "another label reads its map entry where the series has it, bound last" do
       assert {:ok, sql, ["up", _from, _to, "job", "a", "instance"]} =
-               Labels.values_query(runtime(), "instance", selector(~s(up{job="a"})), @range, 9)
+               Labels.values_query(runtime(), "instance", selector(~s(up{job="a"})), @range, 9, [
+                 :samples
+               ])
 
       assert sql ==
                ~s(SELECT DISTINCT labels[$6] AS value FROM "metrics"."samples" ) <>
@@ -105,7 +112,7 @@ defmodule SmolqueryVictoriaMetrics.LabelsTest do
           {%{"__name__" => "up", "job" => "a"}, [{@t0_ms + 1_000, 1}]},
           {%{"__name__" => "load", "zone" => "z"}, [{@t0_ms + 2_000, 0.5}]},
           {%{"__name__" => "bare"}, [{@t0_ms + 3_000, 2}]},
-          {%{"__name__" => "late", "region" => "r"}, [{@t0_ms + 3_600_000, 1}]}
+          {%{"__name__" => "late", "region" => "r"}, [{@t0_ms + 3 * 86_400_000, 1}]}
         ])
 
       %{stack: stack}

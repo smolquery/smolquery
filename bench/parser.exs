@@ -24,7 +24,7 @@ defmodule Bench.Parser do
   The corpus is built from the code that produces it, not pasted: HyperDX's
   search session from the ClickStack fixture through the ClickHouse edge's
   quoting, parameter substitution and rewrite; MetricsQL aggregates through
-  `SmolqueryVictoriaMetrics.Pushdown.sql/2`; a pgjdbc catalog probe through
+  `SmolqueryVictoriaMetrics.Pushdown.sql/3`; a pgjdbc catalog probe through
   `SmolqueryPg.PgCatalog.Rewrite.pre/2`; and BigQuery-style SELECTs, with
   `bench/pg_wire.exs`'s 3.6 KB statement as the large one. `ok` is whether
   DuckDB parsed the statement: `y`, `n` for a refusal, or `bad` for an AST
@@ -159,7 +159,7 @@ defmodule Bench.Parser do
     for query <- @metricsql do
       {:ok, expr} = MetricsQL.parse(query)
       {:ok, plan} = Pushdown.plan(Constants.prepare(expr), @context)
-      {:ok, sql, _params} = Pushdown.sql(plan, runtime)
+      {:ok, sql, _params} = Pushdown.sql(plan, runtime, [:samples])
       {"metricsql #{plan.aggregate}(#{plan.rollup})", sql}
     end
   end

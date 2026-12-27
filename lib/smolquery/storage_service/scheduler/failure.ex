@@ -52,7 +52,9 @@ defmodule Smolquery.StorageService.Scheduler.Failure do
 
   @doc """
   Whether a failure counts toward quarantine: a DuckDB error reading the
-  inputs during sizing or merging, never a store put failure, a catalog
+  inputs during sizing or merging, or an input that
+  `Smolquery.StorageService.PackedMerge` found damaged, never a store put
+  failure, a catalog
   conflict or an invariant check, and neither an OOM nor an engine call
   exit, which have recoveries of their own and can repeat while those work.
   """
@@ -65,6 +67,8 @@ defmodule Smolquery.StorageService.Scheduler.Failure do
 
   defp corruption_shaped?({step, %Adbc.Error{}}) when step in [:sizing_failed, :merge_failed],
     do: true
+
+  defp corruption_shaped?({:packed_input_damaged, _url, _message}), do: true
 
   defp corruption_shaped?(_environmental_or_invariant), do: false
 
@@ -100,9 +104,17 @@ defmodule Smolquery.StorageService.Scheduler.Failure do
 
   @doc """
   Whether a span-level failure is one a smaller group would avoid: an OOM,
-  or a call that exited for want of time.
+  a call that exited for want of time, or a merge of
+  `Smolquery.StorageService.PackedMerge` that ran out of its budget.
   """
   @spec span_shrinks?(term()) :: boolean()
-  def span_shrinks?(reason),
-    do: merge_oom?(reason) or stops_sweep?(reason) or engine_call_exited?(reason)
+  def span_shrinks?(reason) do
+    merge_oom?(reason) or stops_sweep?(reason) or engine_call_exited?(reason) or
+      merge_timed_out?(reason)
+  end
+
+  @spec merge_timed_out?(term()) :: boolean()
+  defp merge_timed_out?({:put_failed, _key, reason}), do: merge_timed_out?(reason)
+  defp merge_timed_out?({:merge_timed_out, _step, _ms}), do: true
+  defp merge_timed_out?(_reason), do: false
 end

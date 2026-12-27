@@ -89,6 +89,24 @@ defmodule Smolquery.Segments.Store.S3RustfsTest do
     assert body == FakeParquet.bytes("abc123")
   end
 
+  test "fetch/3 copies an object to local disk, and leaves nothing of one that is gone",
+       %{store: store, tmp_dir: dir} do
+    key = unique_key()
+    bytes = FakeParquet.bytes(:binary.copy("abc", 3_000_000))
+    {:ok, %{location: location}} = Store.put(store, key, &File.write!(&1, bytes))
+    into = Path.join(dir, "copy.parquet")
+
+    assert Store.fetch(store, location, into) == {:ok, into}
+    assert File.read!(into) == bytes
+
+    :ok = Store.delete(store, key)
+
+    assert {:error, {:fetch_failed, ^location, {:s3_status, 404, _body}}} =
+             Store.fetch(store, location, into)
+
+    refute File.exists?(into)
+  end
+
   test "list/2 returns every key under a prefix, sorted", %{store: store} do
     prefix = "listing-#{:erlang.unique_integer([:positive])}"
     keys = for i <- 1..3, do: "#{prefix}/#{i}.parquet"

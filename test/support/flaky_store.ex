@@ -36,6 +36,9 @@ defmodule Smolquery.Test.FlakyStore do
   def location(%{inner: inner}, key), do: Store.location(inner, key)
 
   @impl Store
+  def fetch(%{inner: inner}, location, into), do: Store.fetch(inner, location, into)
+
+  @impl Store
   def list(%{inner: inner}, prefix), do: Store.list(inner, prefix)
 
   @impl Store

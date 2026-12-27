@@ -22,6 +22,10 @@ defmodule Smolquery.BufferService.Load do
       flushes are packed, so the estimate is fresh exactly when admission
       matters. No estimate yet means admit — today's behavior.
 
+  The same counters tell a reader whether the table has **logged rows**: rows
+  that a commit put into `Smolquery.BufferService.TableBuffer.CommitLog` and
+  that no micro-segment holds yet, so the manifest does not show them.
+
   Drift is tolerated in one direction only: the races that lose a decrement
   (a caller dying between increment and call) leave the meter reading high,
   which sheds marginally early. A buffer restart discards its counters
@@ -30,6 +34,7 @@ defmodule Smolquery.BufferService.Load do
 
   @outstanding 1
   @rate 2
+  @logged 3
 
   @min_sample_rows 1_000
 
@@ -39,7 +44,7 @@ defmodule Smolquery.BufferService.Load do
   A fresh meter: nothing outstanding, no rate estimate.
   """
   @spec new() :: t()
-  def new, do: :atomics.new(2, signed: true)
+  def new, do: :atomics.new(3, signed: true)
 
   @doc """
   Whether a `count`-row batch fits inside `budget_ms` of predicted wait.
@@ -111,6 +116,25 @@ defmodule Smolquery.BufferService.Load do
 
     :ok
   end
+
+  @doc """
+  `rows` are on disk in the commit log and not in the manifest. Called before
+  their callers are answered.
+  """
+  @spec logged(t(), non_neg_integer()) :: :ok
+  def logged(counters, rows), do: :atomics.add(counters, @logged, rows)
+
+  @doc """
+  The manifest holds `rows` that were in the commit log.
+  """
+  @spec landed(t(), non_neg_integer()) :: :ok
+  def landed(counters, rows), do: :atomics.sub(counters, @logged, rows)
+
+  @doc """
+  Whether the table has answered rows that the manifest does not show yet.
+  """
+  @spec logged?(t()) :: boolean()
+  def logged?(counters), do: :atomics.get(counters, @logged) > 0
 
   @doc """
   Rows admitted and not yet committed, clamped at zero.

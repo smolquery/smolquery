@@ -86,6 +86,28 @@ defmodule SmolqueryApi.InsertControllerTest do
     assert message =~ "INT64"
   end
 
+  test "a row without a required column is refused and named, and the others land", %{
+    name: name,
+    buffer: buffer
+  } do
+    response = post_rows(name, [%{"id" => 1}, %{}, %{"id" => nil}, %{"id" => 4}])
+
+    assert response.status == 200
+
+    refused = [%{"message" => "column id must not be null"}]
+
+    assert JSON.decode!(response.resp_body) == %{
+             "insertedRows" => 2,
+             "insertErrors" => [
+               %{"index" => 1, "errors" => refused},
+               %{"index" => 2, "errors" => refused}
+             ]
+           }
+
+    {:ok, entries} = BufferService.Client.hot_manifest(buffer, {"analytics", "events"})
+    assert Enum.sum(Enum.map(entries, & &1.row_count)) == 2
+  end
+
   test "an unknown table is a 404", %{name: name} do
     response =
       post_ndjson(name, ndjson([%{"id" => 1}]), "/v1/datasets/analytics/tables/nope/insert")

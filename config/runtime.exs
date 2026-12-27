@@ -246,6 +246,44 @@ if victoriametrics_max_decoded =
       )
 end
 
+if victoriametrics_columnar = System.get_env("SMOLQUERY_VICTORIAMETRICS_COLUMNAR") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    columnar:
+      Smolquery.RuntimeConfig.boolean!(
+        "SMOLQUERY_VICTORIAMETRICS_COLUMNAR",
+        victoriametrics_columnar
+      )
+end
+
+if series_cache_bytes = System.get_env("SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    series_cache_bytes:
+      Smolquery.RuntimeConfig.positive_integer!(
+        "SMOLQUERY_VICTORIAMETRICS_SERIES_CACHE_BYTES",
+        series_cache_bytes
+      )
+end
+
+if described_series_entries =
+     System.get_env("SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    described_series_entries:
+      Smolquery.RuntimeConfig.positive_integer!(
+        "SMOLQUERY_VICTORIAMETRICS_DESCRIBED_SERIES_ENTRIES",
+        described_series_entries
+      )
+end
+
+if label_check_interval =
+     System.get_env("SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS") do
+  config :smolquery, SmolqueryVictoriaMetrics,
+    label_check_interval_ms:
+      Smolquery.RuntimeConfig.positive_integer!(
+        "SMOLQUERY_VICTORIAMETRICS_LABEL_CHECK_INTERVAL_MS",
+        label_check_interval
+      )
+end
+
 if metrics_port = System.get_env("SMOLQUERY_METRICS_PORT") do
   config :smolquery, Smolquery.MetricsServer,
     port: Smolquery.RuntimeConfig.port!("SMOLQUERY_METRICS_PORT", metrics_port)
@@ -441,6 +479,11 @@ end
 if ms = System.get_env("SMOLQUERY_SEAL_RETRY_MS") do
   config :smolquery, Smolquery.BufferService,
     seal_retry_ms: Smolquery.RuntimeConfig.positive_integer!("SMOLQUERY_SEAL_RETRY_MS", ms)
+end
+
+if ms = System.get_env("SMOLQUERY_BATCH_ID_KEEP_MS") do
+  config :smolquery, Smolquery.BufferService,
+    batch_id_keep_ms: Smolquery.RuntimeConfig.positive_integer!("SMOLQUERY_BATCH_ID_KEEP_MS", ms)
 end
 
 if factor = System.get_env("SMOLQUERY_CLAIM_VALVE_FACTOR") do

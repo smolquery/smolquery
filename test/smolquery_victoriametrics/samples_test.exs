@@ -15,6 +15,8 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
   @from_time ~N[2026-09-19 10:00:00.000000]
   @to_time ~N[2026-09-19 11:00:00.000000]
 
+  setup_all {Smolquery.Test.ExtensionsCheckedOnce, :start}
+
   defp selector(text) do
     {:ok, expr} = MetricsQL.parse(text)
     expr
@@ -215,9 +217,9 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
     end
 
     test "a query for one metric over one hour opens only that metric's hour", %{stack: stack} do
-      for build <- [&Samples.series_query/3, &Samples.select_query/3] do
+      for build <- [&Samples.series_query/4, &Samples.select_query/4] do
         {:ok, sql, params} =
-          build.(stack.runtime, selector(~s|up{job="a"}|), {@from, @from + @hour})
+          build.(stack.runtime, selector(~s|up{job="a"}|), {@from, @from + @hour}, [:samples])
 
         assert {:ok, %{state: :done} = job, frame} =
                  Client.query(stack.query, sql, params: params)
@@ -238,7 +240,8 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
           ])
       end
 
-      {:ok, sql, params} = Samples.select_query(stack.runtime, selector("up"), {@from, @to})
+      {:ok, sql, params} =
+        Samples.select_query(stack.runtime, selector("up"), {@from, @to}, [:samples])
 
       assert {:ok, %{state: :done} = job, _frame} =
                Client.query(stack.query, sql, params: params, distributed: true)
@@ -246,7 +249,8 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
       assert job.statistics.hot.files_scanned == 10
       assert job.scatter == nil
 
-      {:ok, sql, params} = Samples.series_query(stack.runtime, selector("up"), {@from, @to})
+      {:ok, sql, params} =
+        Samples.series_query(stack.runtime, selector("up"), {@from, @to}, [:samples])
 
       assert {:ok, %{state: :done, scatter: %{shards: shards}}, _frame} =
                Client.query(stack.query, sql, params: params, distributed: true)
@@ -308,7 +312,9 @@ defmodule SmolqueryVictoriaMetrics.SamplesTest do
       registry = QueryRuntime.registry(stack.query)
 
       :ok = VictoriaMetricsStack.write(stack, [{%{"__name__" => "up"}, [{@from, 1.0}]}])
-      {:ok, sql, params} = Samples.select_query(stack.runtime, selector("up"), {@from, @to})
+
+      {:ok, sql, params} =
+        Samples.select_query(stack.runtime, selector("up"), {@from, @to}, [:samples])
 
       assert {:ok, frame} = Samples.run(stack.runtime, sql, params, [])
       assert Explorer.DataFrame.n_rows(frame) == 1

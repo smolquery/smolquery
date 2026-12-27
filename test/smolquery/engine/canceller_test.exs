@@ -17,18 +17,20 @@ defmodule Smolquery.Engine.CancellerTest do
     %{connection: connection, canceller: canceller}
   end
 
-  defp cancelled_while_running(connection, canceller, run) do
-    adbc = Connection.adbc_connection(connection)
+  defp cancelled_while(canceller, executing?, run) do
     running = Task.async(run)
 
-    assert Eventually.until(fn -> in_driver?(connection) or in_driver?(adbc) end, 200, 10)
+    assert Eventually.until(executing?, 200, 10)
     assert Canceller.cancel(canceller) == :ok
 
     Task.await(running, 5_000)
   end
 
-  defp in_driver?(pid) do
-    match?({:current_function, {Adbc.Nif, _fun, _arity}}, Process.info(pid, :current_function))
+  defp reads_result?(connection) do
+    match?(
+      {:current_function, {Adbc.Nif, _fun, _arity}},
+      Process.info(connection, :current_function)
+    )
   end
 
   test "cancel/1 stops a running query, then the canceller is gone", %{
@@ -36,7 +38,7 @@ defmodule Smolquery.Engine.CancellerTest do
     canceller: canceller
   } do
     assert {:error, %Adbc.Error{message: "INTERRUPT" <> _}} =
-             cancelled_while_running(connection, canceller, fn ->
+             cancelled_while(canceller, fn -> reads_result?(connection) end, fn ->
                Connection.frame(connection, @slow, [], :infinity)
              end)
 
@@ -49,7 +51,7 @@ defmodule Smolquery.Engine.CancellerTest do
     canceller: canceller
   } do
     assert {:error, %Adbc.Error{message: "INTERRUPT" <> _}} =
-             cancelled_while_running(connection, canceller, fn ->
+             cancelled_while(canceller, fn -> reads_result?(connection) end, fn ->
                Connection.query(connection, @slow, [], :infinity)
              end)
   end
@@ -60,14 +62,14 @@ defmodule Smolquery.Engine.CancellerTest do
     canceller: canceller,
     tmp_dir: tmp_dir
   } do
-    target = Identifier.sql_string(Path.join(tmp_dir, "partial.parquet"))
+    partial = Path.join(tmp_dir, "partial.parquet")
 
     copy =
       "COPY (SELECT max(a.range * b.range) AS n FROM range($1) a, range($1) b) " <>
-        "TO #{target} (FORMAT parquet)"
+        "TO #{Identifier.sql_string(partial)} (FORMAT parquet)"
 
     assert {:error, %Adbc.Error{message: "INTERRUPT" <> _}} =
-             cancelled_while_running(connection, canceller, fn ->
+             cancelled_while(canceller, fn -> File.exists?(partial) end, fn ->
                Connection.query(connection, copy, [100_000], :infinity)
              end)
   end
@@ -79,12 +81,12 @@ defmodule Smolquery.Engine.CancellerTest do
     {:ok, other_canceller} = Canceller.start(other)
 
     assert {:error, %Adbc.Error{message: "INTERRUPT" <> _}} =
-             cancelled_while_running(other, other_canceller, fn ->
+             cancelled_while(other_canceller, fn -> reads_result?(other) end, fn ->
                Connection.frame(other, @slow, [], :infinity)
              end)
 
     assert {:error, %Adbc.Error{message: "INTERRUPT" <> _}} =
-             cancelled_while_running(connection, canceller, fn ->
+             cancelled_while(canceller, fn -> reads_result?(connection) end, fn ->
                Connection.query(connection, @slow, [], :infinity)
              end)
   end
@@ -121,7 +123,7 @@ defmodule Smolquery.Engine.CancellerTest do
         receive(do: (:never -> :ok))
       end)
 
-    assert Eventually.until(fn -> in_driver?(connection) end, 200, 10)
+    assert Eventually.until(fn -> reads_result?(connection) end, 200, 10)
     Process.exit(owner, :kill)
 
     assert {:error, %Adbc.Error{}} = Task.await(running, 5_000)

@@ -33,6 +33,7 @@ defmodule Smolquery.BufferService.Runtime do
         claim_valve_factor: 16,
         max_live_claims: 1,
         retire_grace_ms: 600_000,
+        batch_id_keep_ms: nil,
         maintenance_interval_ms: 5_000,
         manifest_compact_min_bytes: 1_048_576,
         manifest_compact_ratio: 4,
@@ -194,6 +195,14 @@ defmodule Smolquery.BufferService.Runtime do
   by more than the cluster's clock skew. It is how long a retired micro-segment
   stays readable after a sealer committed it, and deleting one out from under
   an in-flight scan or a pinned block is exactly what it prevents.
+
+  `batch_id_keep_ms` is how long a batch id is remembered, counted from the
+  moment its micro-segment is added. `nil`, the default, remembers it as long as
+  the micro-segment is held, which is until the seal plus `retire_grace_ms`. An id
+  takes about 150 bytes, so a node that takes many small requests can need more
+  memory for ids than for everything else. A shorter time costs exactly-once: a
+  batch that is repeated after it is stored a second time. So it must exceed the
+  longest time over which a client repeats a request.
 
   `manifest_compact_min_bytes` and `manifest_compact_ratio` decide when a
   table's manifest log is rewritten to hold only what it still describes
@@ -410,6 +419,8 @@ defmodule Smolquery.BufferService.Runtime do
   commit's serial cost lives in its other legs, not the codec — and cheaper
   encode was the only reason to prefer lz4 for segments the sealer re-encodes
   within seconds anyway.
+  A commit of packed columns is always written with zstd at level 1, whatever
+  this says: `Smolquery.Segments.ColumnarWriter` has no other codec.
 
   Raises for the same reason on a `write_pool_size` that is not a usable pool
   size. `struct!/2` raises only on an *unknown* key, so a known key holding
@@ -457,8 +468,11 @@ defmodule Smolquery.BufferService.Runtime do
     validate_fullsweep_after!(Keyword.get(config, :fullsweep_after, 0))
     validate_claim_valve_factor!(Keyword.get(config, :claim_valve_factor, 16))
     validate_max_live_claims!(Keyword.get(config, :max_live_claims, 1))
-    validate_backlog_ceiling!(:backlog_max_entries, Keyword.get(config, :backlog_max_entries))
-    validate_backlog_ceiling!(:backlog_max_bytes, Keyword.get(config, :backlog_max_bytes))
+
+    Enum.each([:backlog_max_entries, :backlog_max_bytes, :batch_id_keep_ms], fn key ->
+      validate_optional_positive!(key, Keyword.get(config, key))
+    end)
+
     name = Keyword.get(config, :name, Smolquery.BufferService)
     dir = Keyword.get(config, :dir, @default_dir)
     store = build_store(config, dir)
@@ -478,7 +492,8 @@ defmodule Smolquery.BufferService.Runtime do
             HotManifest.new(
               name: manifest(name),
               log_dir: Keyword.get(config, :log_dir, Path.join(dir, "manifests")),
-              store: store
+              store: store,
+              batch_id_keep_ms: Keyword.get(config, :batch_id_keep_ms)
             ),
           ring: Ring.new!(Keyword.get(config, :ring, [node()])),
           replicator:
@@ -510,10 +525,10 @@ defmodule Smolquery.BufferService.Runtime do
     end
   end
 
-  defp validate_backlog_ceiling!(_key, nil), do: :ok
-  defp validate_backlog_ceiling!(_key, count) when is_integer(count) and count > 0, do: :ok
+  defp validate_optional_positive!(_key, nil), do: :ok
+  defp validate_optional_positive!(_key, count) when is_integer(count) and count > 0, do: :ok
 
-  defp validate_backlog_ceiling!(key, other) do
+  defp validate_optional_positive!(key, other) do
     raise ArgumentError,
           "config :smolquery, Smolquery.BufferService, #{key}: must be a positive integer " <>
             "or nil, got: #{inspect(other)}"

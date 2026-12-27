@@ -259,6 +259,16 @@ defmodule Smolquery.TelemetryTest do
     )
 
     assert value("smolquery_s3_requests_total", failed_delete) == before_failed + 1
+
+    before_copied = value("smolquery_s3_request_bytes_total", ~s({op="get"}))
+
+    :telemetry.execute(
+      [:smolquery, :s3, :request],
+      %{duration_us: 1_000, bytes: 512},
+      %{op: :get, status: 200, result: :ok}
+    )
+
+    assert value("smolquery_s3_request_bytes_total", ~s({op="get"})) == before_copied + 512
   end
 
   describe "timed/1" do
@@ -510,6 +520,12 @@ defmodule Smolquery.TelemetryTest do
     rendered = Telemetry.render()
     refute rendered =~ ~s(result="surprise")
     assert rendered =~ "# HELP smolquery_victoriametrics_samples_total Remote-write samples"
+  end
+
+  test "counts the rows written to the label table" do
+    before = value("smolquery_victoriametrics_label_rows_total", "")
+    :telemetry.execute([:smolquery, :victoriametrics, :label_rows], %{count: 3}, %{})
+    assert value("smolquery_victoriametrics_label_rows_total", "") == before + 3
   end
 
   test "counts the series and samples the VictoriaMetrics edge's queries read (T-564)" do

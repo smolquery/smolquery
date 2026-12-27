@@ -947,6 +947,99 @@ defmodule Smolquery.StorageService.SchedulerTest do
     assert Enum.sort(current) == Enum.sort([good.path, bad.path])
   end
 
+  describe "a table of packed columns" do
+    @points {"analytics", "points"}
+
+    setup context do
+      fields = [Field.new!("id", :int64, nullable: false)]
+      :ok = Catalog.create_table(context.catalog, @points, Schema.new!(fields))
+      :ok = Catalog.put_clustering(context.catalog, @points, ["id"])
+      runtime = start_scheduler(context, [])
+
+      paths =
+        for {ids, index} <- [{[3, 1], 1}, {[4, 2], 2}],
+            do: write_points(context, runtime, index, ids)
+
+      %{runtime: runtime, paths: paths}
+    end
+
+    test "is compacted without DuckDB and swapped", context do
+      assert {:ok, %{compacted: [%{table: @points, replaced: 2, key: key}], failed: []}} =
+               Scheduler.sweep(context.storage)
+
+      merged = Store.location(context.runtime.store, key)
+      assert Catalog.segments(context.catalog, @points, :current) == {:ok, [merged]}
+
+      engine = Runtime.engine(context.storage)
+      written_by = "SELECT created_by FROM parquet_file_metadata($1)"
+      assert Engine.query!(engine, written_by, [merged]).rows == [["smolquery packed seal"]]
+
+      lake = Runtime.catalog_engine(context.storage)
+      rows = Engine.query!(lake, ~s|SELECT id FROM lake."analytics"."points"|).rows
+      assert Enum.sort(rows) == [[1], [2], [3], [4]]
+    end
+
+    test "with a damaged page is quarantined, and does not back off before", context do
+      [_good, bad] = paths = context.paths
+      <<"PAR1", _page_header::binary-size(16), rest::binary>> = File.read!(bad)
+      File.write!(bad, ["PAR1", :binary.copy(<<255>>, 16), rest])
+
+      for _sweep <- 1..5 do
+        assert {:ok, %{compacted: [], failed: [failure], cooling: []}} =
+                 Scheduler.sweep(context.storage)
+
+        assert %{reason: {:put_failed, _key, {:packed_input_damaged, ^bad, _message}}} = failure
+      end
+
+      assert {:ok, %{failed: [], quarantined: [quarantined]}} = Scheduler.sweep(context.storage)
+      assert Enum.sort(quarantined) == Enum.sort(paths)
+    end
+
+    test "backs off when a merge is out of time, with its engine and its files left alone",
+         context do
+      stop_supervised!({:scheduler, context.storage})
+      settings = [merge_copy_timeout_ms: 300, seal_row_group_size: 1]
+      runtime = start_scheduler(context, [compact_backoff_base_ms: 60_000] ++ settings)
+      paths = [write_points(context, runtime, 3, 1..30_000) | context.paths]
+      engine = Process.whereis(Engine.database_name(Runtime.compact_engine(context.storage)))
+
+      log =
+        capture_log(fn ->
+          assert {:ok, %{compacted: [], failed: [failure], quarantined: []}} =
+                   Scheduler.sweep(context.storage)
+
+          assert %{reason: {:put_failed, _key, {:merge_timed_out, :write_output, 300}}} = failure
+        end)
+
+      assert log =~ "merge_timed_out"
+      assert {:ok, %{failed: [], cooling: [@points]}} = Scheduler.sweep(context.storage)
+
+      assert Process.whereis(Engine.database_name(Runtime.compact_engine(context.storage))) ==
+               engine
+
+      assert {:ok, listed} = Catalog.segments(context.catalog, @points, :current)
+      assert Enum.sort(listed) == Enum.sort(paths)
+    end
+
+    defp write_points(context, runtime, index, ids) do
+      {:ok, schema} = Catalog.table_schema(context.catalog, @points)
+      {:ok, prefix} = Store.prefix(@points)
+      spool = Path.join(context.tmp_dir, "points-#{index}.ndjson")
+      File.write!(spool, Enum.map_join(ids, "\n", &JSON.encode!(%{"id" => &1})))
+
+      {:ok, segment} =
+        Writer.write({:ndjson, [spool]}, schema,
+          store: runtime.store,
+          engine: Runtime.engine(runtime.name),
+          prefix: prefix,
+          id: Id.generate(index * 1_000)
+        )
+
+      {:ok, _snapshot} = Catalog.register_segments(context.catalog, @points, [segment])
+      segment.path
+    end
+  end
+
   test "rows cap a group the byte ceiling would admit (T-260)", context do
     runtime = start_scheduler(context, compact_max_rows: 20)
     a = seal(runtime, context.catalog, 1, 1..10)
@@ -1119,6 +1212,9 @@ defmodule Smolquery.StorageService.SchedulerTest do
 
       @impl Store
       def location({inner, _counter}, key), do: Store.location(inner, key)
+
+      @impl Store
+      def fetch({inner, _counter}, location, into), do: Store.fetch(inner, location, into)
 
       @impl Store
       def list({inner, _counter}, prefix), do: Store.list(inner, prefix)

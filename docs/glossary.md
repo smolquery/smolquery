@@ -68,7 +68,9 @@ parts work together.
 - **schema cache** — a per-node ETS cache of table schemas, bounded by
   `schema_cache_ttl_ms`. CRUD invalidates it on the acting node, a column
   change broadcasts cluster-wide and invalidates it everywhere it lands, and
-  the TTL bounds staleness for a node the broadcast does not reach.
+  the TTL bounds staleness for a node the broadcast does not reach. An entry
+  is read again in the background at half of the TTL, so its end never sends
+  every request in flight to the catalog.
 - **stale schema** — a batch whose schema names a column under an id the
   catalog no longer gives that name (a name dropped and added again). The
   owning buffer refuses it (`{:stale_schema, ref, names}`, T-439); the ingest

@@ -50,6 +50,7 @@ defmodule Smolquery.MixProject do
       {:adbc,
        github: "smolquery/adbc", ref: "9d015bc22046b3fad21250678b6fcdd17e37bbdd", override: true},
       {:explorer, "~> 0.12"},
+      {:rustler, "~> 0.38", runtime: false},
       {:bandit, "~> 1.12"},
       {:plug, "~> 1.20"},
       {:req, "~> 0.7"},

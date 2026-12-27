@@ -103,10 +103,10 @@ re-extracting, re-running and reviewing every line whose answer changed.
 | `name` | the `t.Run` name (names repeat in the Go file; order does not) |
 | `query` | the query, the `q := ...` raw string |
 | `result` | VictoriaMetrics' expected series, in order: `labels` (`__name__` from `MetricGroup`, then `Tags`/`testAddLabels`) and `values` at the six points 1000s..2000s by 200s, `null` for NaN and `"+Inf"`/`"-Inf"` for the infinities; `null` for the two `timezone_offset` cases whose expectation Go computes at run time |
-| `skip` | present on the 75 cases not evaluated here: the `{:unsupported, what}` the evaluator answers, which the test asserts |
+| `skip` | present on the 72 cases not evaluated here: the `{:unsupported, what}` the evaluator answers, which the test asserts |
 
-The skipped cases, by reason: 52 use a rollup function the rollup engine of
-T-564 does not compute (`median_over_time`, `rollup_*`, `histogram_over_time`,
+The skipped cases, by reason: 49 use a rollup function the rollup engine of
+T-564 does not compute (`mad_over_time`, `rollup_*`, `histogram_over_time`,
 `aggr_over_time`, ...); 17 use `rand`, `rand_normal` or `rand_exponential`,
 whose values are Go's `math/rand` sequence; 3 use `timezone_offset`, which
 needs a time zone database; 2 use the `histogram` aggregate; 1 uses `WITH`.

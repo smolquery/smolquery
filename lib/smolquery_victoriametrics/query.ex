@@ -419,6 +419,16 @@ defmodule SmolqueryVictoriaMetrics.Query do
   def failure(:query_service_unavailable),
     do: {503, "unavailable", "the query service is not available here", 5}
 
+  def failure({:catalog_unavailable, _reason}),
+    do:
+      {503, "unavailable", "the catalog could not say which sample tables exist; retry later", 5}
+
+  def failure({:labels_missing, series, points}),
+    do:
+      {503, "unavailable",
+       "the table #{series} is missing, and without it no sample of #{points} has a name or " <>
+         "labels; a node that writes creates it again within a minute", 5}
+
   def failure({:job, {:hot_tier_unavailable, _reason}}), do: hot_tier_unavailable()
   def failure({:job, {:hot_tier_unavailable, _ref, _reason}}), do: hot_tier_unavailable()
 

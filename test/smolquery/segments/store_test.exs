@@ -137,6 +137,20 @@ defmodule Smolquery.Segments.StoreTest do
     end
   end
 
+  describe "fetch/3" do
+    test "gives a file to read where a location is not one", %{tmp_dir: dir} do
+      store = MemoryStore.new()
+      {:ok, put} = Store.put(store, "a/b/one.parquet", &File.write(&1, FakeParquet.bytes("x")))
+      into = Path.join(dir, "copy.parquet")
+
+      assert Store.fetch(store, put.location, into) == {:ok, into}
+      assert File.read!(into) == FakeParquet.bytes("x")
+
+      assert Store.fetch(store, "memory://gone.parquet", into) ==
+               {:error, {:fetch_failed, "memory://gone.parquet", :enoent}}
+    end
+  end
+
   describe "put/3 validation" do
     test "every implementation refuses a truncated encode through the dispatcher" do
       store = MemoryStore.new()
