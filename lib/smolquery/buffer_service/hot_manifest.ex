@@ -1185,7 +1185,9 @@ defmodule Smolquery.BufferService.HotManifest do
 
   The records are read, encoded and written 500 at a time. A table under a steady
   load keeps thousands of entries for `retire_grace_ms`, and all of them at once
-  took more than ten times the bytes of the log.
+  took more than ten times the bytes of the log. Nothing may change the entries of
+  the table between two parts: `Committer.compact/2` holds back every append, and
+  the `TableBuffer` that calls it waits for the answer.
 
   On success the table's tracked size becomes the size of what was written, and
   that size is also the new baseline `compaction_due?/4` measures growth from.
