@@ -46,6 +46,9 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   The table can hold any number of rows for those days, from other nodes or from an
   import that has moved on to other series. The limit bounds what is read. A row
   that it leaves out is forgotten, and the next body that needs it writes it again.
+  When this second read fails, that happens to all of them, and it is logged. The
+  check goes on: a sender with a wrong clock must not stop the repair of the labels
+  that the present needs.
 
   ## Rows that arrive meanwhile
 
@@ -55,6 +58,8 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
   not, they are written once more. Rows of bodies decoded later may be missing in
   the read, and stay.
   """
+
+  require Logger
 
   alias Explorer.DataFrame
   alias Explorer.Series, as: ExplorerSeries
@@ -103,8 +108,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
     case Catalog.table_schema(runtime.catalog, Runtime.series_table(runtime)) do
       {:ok, _schema} ->
         with {:ok, present} <- present(runtime, bounds),
-             {:ok, others} <- others(runtime, RemoteWriteColumns.spans_in_use(memory, bounds)),
-             do: {:ok, present, others}
+             do: {:ok, present, others(runtime, RemoteWriteColumns.spans_in_use(memory, bounds))}
 
       {:error, {:unknown_table, _table}} ->
         :missing
@@ -124,9 +128,8 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
     read(runtime, sql, [after_ms, up_to_ms])
   end
 
-  @spec others(Runtime.t(), [{integer(), integer()}]) ::
-          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
-  defp others(_runtime, []), do: {:ok, {"", ""}}
+  @spec others(Runtime.t(), [{integer(), integer()}]) :: RemoteWriteColumns.table_rows()
+  defp others(_runtime, []), do: {"", ""}
 
   defp others(runtime, spans) do
     within =
@@ -139,7 +142,18 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
         "(SELECT series, until FROM #{Tables.series(runtime)} WHERE #{within} " <>
         "LIMIT #{most_rows(runtime)})"
 
-    read(runtime, sql, Enum.flat_map(spans, &Tuple.to_list/1))
+    case read(runtime, sql, Enum.flat_map(spans, &Tuple.to_list/1)) do
+      {:ok, rows} ->
+        rows
+
+      {:error, reason} ->
+        Logger.warning(
+          "the label rows of samples from other days were not read: #{inspect(reason)}. " <>
+            "Those that are needed again are written again"
+        )
+
+        {"", ""}
+    end
   end
 
   @spec read(Runtime.t(), String.t(), [integer()]) ::

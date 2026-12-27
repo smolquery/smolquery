@@ -266,6 +266,30 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     end
   end
 
+  test "a failed read of other days forgets their rows, and still finds what the present lost",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    write(stack, ["lost"], now_ms)
+    lost = hot_ids(stack)
+    write(stack, ["kept"], now_ms)
+    write(stack, ["old"], now_ms - 10 * @day)
+    lose(stack, lost)
+
+    past_the_calendar = %{
+      label_rows: %{count: 1, series: <<1::native-64>>, until_ms: <<4_000_000 * @day::native-64>>},
+      epoch: 0
+    }
+
+    :ok = RemoteWriteColumns.describe(memory, past_the_calendar)
+    assert described(memory) == 4
+
+    logged = capture_log(fn -> assert DescribedSeries.check(stack.columnar) == :ok end)
+
+    assert logged =~ "the label rows of samples from other days were not read"
+    assert described(memory) == 1
+    write(stack, ["lost", "kept", "old"], now_ms)
+    assert jobs_at(stack, now_ms) == ["kept", "lost", "old"]
+  end
+
   test "the owner checks as long as the set holds a series, and publishes sizes and age",
        %{stack: stack, now_ms: now_ms} do
     owner = owner(stack)
