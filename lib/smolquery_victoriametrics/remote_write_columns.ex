@@ -143,8 +143,8 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
 
     * `:max_run_bytes`: required; the most bytes of label runs and their index
       that the cache holds.
-    * `:max_described`: required; the most series the described set holds, about
-      40 bytes each. A full set takes no more. It is also the most past rows, of
+    * `:max_described`: required; the most series the described set holds, up to
+      60 bytes each. A full set takes no more. It is also the most past rows, of
       about the same size. When there are more, all of them are dropped.
 
   Half of the limit of the cache starts a new generation and frees the one before
