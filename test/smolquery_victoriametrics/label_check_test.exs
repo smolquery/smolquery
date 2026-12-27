@@ -253,6 +253,40 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
     assert label_rows(stack) == %{"here" => 1, "new" => 1, "shared" => 2}
   end
 
+  test "a sender of history writes its rows once, however many other rows the table has for its days",
+       %{stack: stack, now_ms: now_ms} do
+    small = %{stack.writer | name: :"#{stack.columnar}_small", described_series_entries: 2}
+    Runtime.put(small)
+    on_exit(fn -> Runtime.delete(small.name) end)
+    start_supervised!({DescribedSeries, small}, id: :small)
+    here = %{stack | columnar: small.name}
+    old = now_ms - 40 * @day
+
+    write(stack, for(index <- 1..1_000, do: "there-#{index}"), old)
+    write(here, ["here", "also-here"], old)
+
+    for index <- 1..3 do
+      assert DescribedSeries.check(small.name) == :ok
+      write(here, ["here", "also-here"], old + index)
+    end
+
+    assert label_rows(stack) == %{"here" => 1, "also-here" => 1}
+  end
+
+  test "an import with more rows than one query asks for: the check finds all of them",
+       %{stack: stack, now_ms: now_ms, memory: memory} do
+    days = for ago <- 0..258//2, do: {now_ms - (300 + ago) * @day, 1.0}
+    import = for index <- 1..1_000, do: {%{"__name__" => "up", "job" => "#{index}"}, days}
+    :ok = VictoriaMetricsStack.write(stack, import)
+    written = hot_ids(stack)
+    assert %{described: 1_000, described_past: 129_000} = RemoteWriteColumns.memory_stats(memory)
+
+    assert DescribedSeries.check(stack.columnar) == :ok
+    assert %{described: 1_000, described_past: 129_000} = RemoteWriteColumns.memory_stats(memory)
+    :ok = VictoriaMetricsStack.write(stack, import)
+    assert hot_ids(stack) == written
+  end
+
   test "a check that fails keeps the set", %{stack: stack, now_ms: now_ms, memory: memory} do
     write(stack, ["a", "b"], now_ms)
 
@@ -284,7 +318,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheckTest do
 
     logged = capture_log(fn -> assert DescribedSeries.check(stack.columnar) == :ok end)
 
-    assert logged =~ "the label rows of samples from other days were not read"
+    assert logged =~ "not all label rows for samples of other days were checked"
     assert described(memory) == 1
     write(stack, ["lost", "kept", "old"], now_ms)
     assert jobs_at(stack, now_ms) == ["kept", "lost", "old"]

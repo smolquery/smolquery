@@ -31,24 +31,24 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
 
   ## History
 
-  Rows for other times are read only when samples needed some since the last
-  check, and only those between the first and the last `until` of them:
+  A sample of another day needs another row. The set lists those that samples
+  needed since the last check (`RemoteWriteColumns.rows_in_use/2`), and the check
+  asks the table for exactly these, 100,000 a query:
 
-      SELECT DISTINCT series, epoch_ms(until) AS until FROM (
-        SELECT series, until FROM metrics.samples_series
-        WHERE until BETWEEN first AND last LIMIT ten times described_series_entries)
+      SELECT DISTINCT series, epoch_ms(until) AS until FROM metrics.samples_series
+      WHERE until BETWEEN first AND last AND (series, until) IN (the rows)
 
-  The set keeps the ones that are there and were needed. So a sender of history
-  writes a row once, and a lost one again within the same time as a sender of the
-  present. The set forgets a row that nothing needed between two checks, or it
-  would fill with every day that was ever sent.
+  The set keeps the ones that are there. So a sender of history writes a row once,
+  and a lost one again within the same time as a sender of the present. The set
+  forgets a row that nothing needed between two checks, or it would fill with every
+  day that was ever sent. It never asks for the days as a whole: the table can hold
+  any number of rows for them, from other nodes or from an import that has moved on
+  to other series.
 
-  The table can hold any number of rows for those days, from other nodes or from an
-  import that has moved on to other series. The limit bounds what is read. A row
-  that it leaves out is forgotten, and the next body that needs it writes it again.
-  When this second read fails, that happens to all of them, and it is logged. The
-  check goes on: a sender with a wrong clock must not stop the repair of the labels
-  that the present needs.
+  These queries have a minute together. When one fails, that is logged, and the rows
+  not found by then are forgotten: the next body that needs one writes it again. The
+  check goes on, because a large import must not stop the repair of the labels that
+  the present needs.
 
   ## Rows that arrive meanwhile
 
@@ -72,6 +72,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
 
   @timeout_ms 60_000
   @most_rows_an_entry 10
+  @rows_a_query 100_000
 
   @typedoc """
   `:missing` when there is no such table, and `:superseded` when the set was
@@ -108,7 +109,7 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
     case Catalog.table_schema(runtime.catalog, Runtime.series_table(runtime)) do
       {:ok, _schema} ->
         with {:ok, present} <- present(runtime, bounds),
-             do: {:ok, present, others(runtime, RemoteWriteColumns.spans_in_use(memory, bounds))}
+             do: {:ok, present, others(runtime, RemoteWriteColumns.rows_in_use(memory, bounds))}
 
       {:error, {:unknown_table, _table}} ->
         :missing
@@ -125,46 +126,78 @@ defmodule SmolqueryVictoriaMetrics.LabelCheck do
       "SELECT series, epoch_ms(max(until)) AS until FROM #{Tables.series(runtime)} " <>
         "WHERE until > $1 AND until <= $2 GROUP BY series"
 
-    read(runtime, sql, [after_ms, up_to_ms])
+    with {:ok, bounds} <- times([after_ms, up_to_ms]),
+         do: read(runtime, sql, bounds, @timeout_ms, most_rows(runtime))
   end
 
-  @spec others(Runtime.t(), [{integer(), integer()}]) :: RemoteWriteColumns.table_rows()
-  defp others(_runtime, []), do: {"", ""}
+  @spec others(Runtime.t(), RemoteWriteColumns.table_rows()) :: RemoteWriteColumns.table_rows()
+  defp others(runtime, rows) do
+    ends_at = System.monotonic_time(:millisecond) + @timeout_ms
 
-  defp others(runtime, spans) do
-    within =
-      Enum.map_join(0..(length(spans) - 1), " OR ", fn index ->
-        "until BETWEEN $#{2 * index + 1} AND $#{2 * index + 2}"
+    found =
+      rows
+      |> parts()
+      |> Enum.reduce_while([], fn part, found ->
+        case held(runtime, part, ends_at - System.monotonic_time(:millisecond)) do
+          {:ok, held} -> {:cont, [held | found]}
+          {:error, reason} -> {:halt, unread(reason, found)}
+        end
       end)
 
-    sql =
-      "SELECT DISTINCT series, epoch_ms(until) AS until FROM " <>
-        "(SELECT series, until FROM #{Tables.series(runtime)} WHERE #{within} " <>
-        "LIMIT #{most_rows(runtime)})"
+    {series, until_ms} = Enum.unzip(found)
+    {IO.iodata_to_binary(series), IO.iodata_to_binary(until_ms)}
+  end
 
-    case read(runtime, sql, Enum.flat_map(spans, &Tuple.to_list/1)) do
-      {:ok, rows} ->
-        rows
+  @spec parts(RemoteWriteColumns.table_rows()) :: [RemoteWriteColumns.table_rows()]
+  defp parts({series, until_ms}) do
+    bytes = 8 * @rows_a_query
 
-      {:error, reason} ->
-        Logger.warning(
-          "the label rows of samples from other days were not read: #{inspect(reason)}. " <>
-            "Those that are needed again are written again"
-        )
-
-        {"", ""}
+    for from <- 0..(byte_size(series) - 1)//bytes do
+      length = min(bytes, byte_size(series) - from)
+      {binary_part(series, from, length), binary_part(until_ms, from, length)}
     end
   end
 
-  @spec read(Runtime.t(), String.t(), [integer()]) ::
-          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
-  defp read(runtime, sql, times_ms) do
-    opts = [timeout_ms: @timeout_ms, result_max_rows: most_rows(runtime)]
+  @spec unread(term(), found) :: found when found: [RemoteWriteColumns.table_rows()]
+  defp unread(reason, found) do
+    Logger.warning(
+      "not all label rows for samples of other days were checked: #{inspect(reason)}. " <>
+        "The rest are written again when a sample needs them"
+    )
 
-    with {:ok, times} <- times(times_ms),
-         {:ok, frame} <- Samples.run(runtime, sql, times, opts) do
-      {:ok, {packed(frame, "series"), packed(frame, "until")}}
-    end
+    found
+  end
+
+  @spec held(Runtime.t(), RemoteWriteColumns.table_rows(), integer()) ::
+          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
+  defp held(_runtime, _rows, left_ms) when left_ms <= 0, do: {:error, :timeout}
+
+  defp held(runtime, {series, until_ms}, left_ms) do
+    <<first_ms::native-signed-64, _::binary>> = until_ms
+    <<last_ms::native-signed-64>> = binary_part(until_ms, byte_size(until_ms), -8)
+
+    sql =
+      "SELECT DISTINCT series, epoch_ms(until) AS until FROM #{Tables.series(runtime)} " <>
+        "WHERE until BETWEEN $1 AND $2 AND (series, until) IN " <>
+        "(SELECT (unnest($3::BIGINT[]), make_timestamp_ms(unnest($4::BIGINT[]))))"
+
+    with {:ok, bounds} <- times([first_ms, last_ms]),
+         do: read(runtime, sql, bounds ++ [list(series), list(until_ms)], left_ms, @rows_a_query)
+  end
+
+  @spec list(binary()) :: String.t()
+  defp list(column) do
+    numbers = for <<number::native-signed-64 <- column>>, do: Integer.to_string(number)
+    IO.iodata_to_binary(["[", Enum.intersperse(numbers, ","), "]"])
+  end
+
+  @spec read(Runtime.t(), String.t(), [term()], pos_integer(), pos_integer()) ::
+          {:ok, RemoteWriteColumns.table_rows()} | {:error, term()}
+  defp read(runtime, sql, params, timeout_ms, most_rows) do
+    opts = [timeout_ms: timeout_ms, result_max_rows: most_rows]
+
+    with {:ok, frame} <- Samples.run(runtime, sql, params, opts),
+         do: {:ok, {packed(frame, "series"), packed(frame, "until")}}
   end
 
   @spec times([integer()]) :: {:ok, [NaiveDateTime.t()]} | {:error, term()}

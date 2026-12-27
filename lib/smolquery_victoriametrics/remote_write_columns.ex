@@ -131,7 +131,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   @type memory :: reference()
 
   @typedoc """
-  Rows of the label table for `finish_check/4`: their series and their `until` in
+  Rows of the label table for a check: their series and their `until` in
   milliseconds, one native 64-bit integer a row in each.
   """
   @type table_rows :: {series :: binary(), until_ms :: binary()}
@@ -252,22 +252,21 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns do
   def abandon_check(memory, epoch), do: Native.abandon_check(memory, epoch)
 
   @doc """
-  Where in the label table the rows are that samples needed since the last check
-  and that do not describe the present. The bounds on `until` of the present are
-  those of `SmolqueryVictoriaMetrics.SeriesId.described/2`.
-
-  Answers the first and the last `until` of each span, a hundred spans at most. A
-  sender of history needs one, however many series it sends.
+  The rows that samples needed since the last check and that a read of the present
+  does not tell about, by `until`. It tells about the latest row of each series
+  within the bounds, which are those of
+  `SmolqueryVictoriaMetrics.SeriesId.described/2`.
   """
-  @spec spans_in_use(memory(), {integer(), integer()}) :: [{integer(), integer()}]
-  def spans_in_use(memory, {after_ms, up_to_ms}),
-    do: Native.spans_in_use(memory, after_ms, up_to_ms)
+  @spec rows_in_use(memory(), {integer(), integer()}) :: table_rows()
+  def rows_in_use(memory, {after_ms, up_to_ms}),
+    do: Native.rows_in_use(memory, after_ms, up_to_ms)
 
   @doc """
   Ends the check of `epoch`: the described set becomes what the table held and what
   `describe/2` added since `begin_check/1`. Of `present`, the rows that describe the
   present, it takes those of the series it knew, and of `others`, which are the rows
-  in `spans_in_use/2`, those that a sample needed since the last check.
+  of `rows_in_use/2` that the table holds, those that a sample needed since the last
+  check.
 
   Answers false, and leaves the set alone, when it was emptied in between.
   Writers are held up for the exchange only, not while the new set is built.

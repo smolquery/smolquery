@@ -757,14 +757,16 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       {packed(series), packed(untils)}
     end
 
-    defp spans(memory, now_ms \\ @now_ms),
-      do: RemoteWriteColumns.spans_in_use(memory, SeriesId.described(now_ms, now_ms))
+    defp in_use(memory, now_ms \\ @now_ms) do
+      {series, until_ms} =
+        RemoteWriteColumns.rows_in_use(memory, SeriesId.described(now_ms, now_ms))
 
-    defp within(rows, spans) do
-      for {_series, until_ms} = row <- rows,
-          Enum.any?(spans, fn {first, last} -> until_ms in first..last end),
-          do: row
+      Enum.zip(unpacked(series), unpacked(until_ms))
     end
+
+    defp unpacked(column), do: for(<<value::native-signed-64 <- column>>, do: value)
+
+    defp by_until(rows), do: Enum.sort_by(rows, fn {series, until_ms} -> {until_ms, series} end)
 
     defp rows(%{rows: rows}),
       do: for({until_ms, series, _name, _labels} <- rows, do: {series, until_ms})
@@ -850,7 +852,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       {:ok, slow} = decode(memory, history([6]))
 
       epoch = RemoteWriteColumns.begin_check(memory)
-      assert within(old, spans(memory)) == old
+      assert in_use(memory) == by_until(old)
       assert untils(decode(memory, history(3..5))) == []
       :ok = RemoteWriteColumns.describe(memory, slow)
       describe!(memory, history([7]))
@@ -869,7 +871,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
         for _check <- 1..3 do
           assert untils(decode(memory, history(3..5))) == []
           epoch = RemoteWriteColumns.begin_check(memory)
-          assert within(old, spans(memory)) == old
+          assert in_use(memory) == by_until(old)
           assert finish(memory, epoch, present, old)
         end
 
@@ -883,7 +885,7 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
           assert finish(memory, epoch, present, old)
         end
 
-        assert spans(memory) == []
+        assert in_use(memory) == []
         assert %{described_past: 0} = stats = RemoteWriteColumns.memory_stats(memory)
         assert stats.described == length(present)
       end
@@ -908,26 +910,44 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
       for _check <- 1..3 do
         assert untils(decode(memory, history(3..5))) == []
         epoch = RemoteWriteColumns.begin_check(memory)
-        assert within(old, spans(memory)) == old
+        assert in_use(memory) == by_until(old)
         assert finish(memory, epoch, [], old)
       end
     end
 
-    test "asks for the days in use as one span, for a wrong clock as another, and for a hundred at most" do
+    test "asks for the rows in use that a read of the present does not tell about" do
       memory = memory()
-      describe!(memory, up([@now_ms]))
-      assert spans(memory) == []
+      {after_ms, up_to_ms} = SeriesId.described(@now_ms, @now_ms)
 
-      days = for ago <- 10..40, do: @now_ms - ago * @day
-      old = Enum.map(rows(describe!(memory, up(days))), &elem(&1, 1))
-      assert spans(memory) == [{Enum.min(old), Enum.max(old)}]
+      for {series, until_ms, asked?} <- [
+            {1, after_ms, true},
+            {2, after_ms + 1, false},
+            {3, up_to_ms, false},
+            {4, up_to_ms + 1, true},
+            {5, 1, true}
+          ] do
+        :ok = add(memory, [{series, until_ms}])
+        assert {series, until_ms} in in_use(memory) == asked?
+      end
 
-      [{_series, clock}] = rows(describe!(memory, up([1])))
-      [{_series, ahead}] = rows(describe!(memory, up([@now_ms + 90 * @day])))
-      assert spans(memory) == [{clock, clock}, {Enum.min(old), Enum.max(old)}, {ahead, ahead}]
+      :ok = add(memory, [{3, after_ms + 1}, {3, 7}])
+      asked = [{5, 1}, {3, 7}, {1, after_ms}, {3, after_ms + 1}, {4, up_to_ms + 1}]
+      assert in_use(memory) == asked
 
-      describe!(memory, up(for(index <- 1..200, do: 5 * index * @day)))
-      assert spans(memory) |> Enum.uniq() |> Enum.count() == 100
+      epoch = RemoteWriteColumns.begin_check(memory)
+      assert in_use(memory) == asked
+      assert finish(memory, epoch, [{2, after_ms + 1}, {3, up_to_ms}], tl(asked))
+      assert in_use(memory) == []
+      assert %{described: 4, described_past: 2} = RemoteWriteColumns.memory_stats(memory)
+    end
+
+    defp add(memory, rows) do
+      {series, until_ms} = table_rows(rows)
+
+      RemoteWriteColumns.describe(memory, %{
+        label_rows: %{count: length(rows), series: series, until_ms: until_ms},
+        epoch: 0
+      })
     end
 
     test "keeps many rows that arrive while it runs" do
@@ -968,10 +988,15 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
             end)
     end
 
-    defp read(table, now_ms, spans) do
+    defp read(table, now_ms, asked) do
       {after_ms, up_to_ms} = SeriesId.described(now_ms, now_ms)
       present = Enum.filter(table, fn {_, until} -> until > after_ms and until <= up_to_ms end)
-      {present |> Enum.reduce(%{}, &latest/2) |> Map.to_list(), within(table, spans)}
+      {present |> Enum.reduce(%{}, &latest/2) |> Map.to_list(), answered(table, asked)}
+    end
+
+    defp answered(table, asked) do
+      held = Enum.filter(asked, &(&1 in table))
+      if :rand.uniform(4) == 1, do: Enum.take_random(held, div(length(held), 2)), else: held
     end
 
     defp event(model, :decode, now_ms) do
@@ -1013,14 +1038,14 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumnsTest do
 
     defp event(%{check: nil} = model, :check, now_ms) do
       epoch = RemoteWriteColumns.begin_check(model.memory)
-      spans = spans(model.memory, now_ms)
-      at_the_start = read(model.table, now_ms, spans)
-      %{model | check: {epoch, now_ms, spans, at_the_start}, lost_since_begin?: false}
+      asked = in_use(model.memory, now_ms)
+      at_the_start = read(model.table, now_ms, asked)
+      %{model | check: {epoch, now_ms, asked, at_the_start}, lost_since_begin?: false}
     end
 
-    defp event(%{check: {epoch, began_ms, spans, at_the_start}} = model, :check, _now_ms) do
+    defp event(%{check: {epoch, began_ms, asked, at_the_start}} = model, :check, _now_ms) do
       {present, others} =
-        if :rand.uniform(2) == 1, do: at_the_start, else: read(model.table, began_ms, spans)
+        if :rand.uniform(2) == 1, do: at_the_start, else: read(model.table, began_ms, asked)
 
       assert finish(model.memory, epoch, present, others)
       %{model | check: nil, lost?: model.lost_since_begin?}

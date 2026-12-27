@@ -102,7 +102,7 @@ defmodule SmolqueryVictoriaMetrics.DescribedSeries do
   whether or not anything was written, and answers when it is done.
   """
   @spec check(atom()) :: LabelCheck.outcome()
-  def check(name), do: GenServer.call(Runtime.described_series(name), :check, 2 * @timeout_ms)
+  def check(name), do: GenServer.call(Runtime.described_series(name), :check, 3 * @timeout_ms)
 
   @impl GenServer
   def init(runtime) do

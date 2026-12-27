@@ -26,16 +26,16 @@
 //! business until it writes them itself.
 //!
 //! A check reads the rows that describe the present, and of the others those that
-//! a sample needed since the last check: the *rows in use*. `spans_in_use` says
-//! where in the table they are. A row that is neither leaves the set, and so does
-//! one that the table no longer has. The next body that needs it writes it again.
+//! a sample needed since the last check: the *rows in use*, which `rows_in_use`
+//! lists. A row that is neither leaves the set, and so does one that the table no
+//! longer has. The next body that needs it writes it again.
 //! When the set of past rows is full it is emptied, which only repeats rows.
 //!
 //! A full set takes no more series. Each body then lists the label rows of the
 //! ones it has no room for again, which costs time and loses nothing.
 
 use foldhash::fast::RandomState;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -48,10 +48,6 @@ const FEW_ROWS: usize = 1_024;
 
 /// Rows of the table whose series are looked up under one read lock.
 const ROWS_A_LOCK: usize = 4_096;
-
-/// The most spans of rows in use that a check reads. A sender of history has one.
-/// Each clock that is wrong by another number of days adds one.
-const MOST_SPANS: usize = 100;
 
 /// The last millisecond of year 9999, which is the last a query asks for.
 const LAST_MS: i64 = 253_402_300_799_999;
@@ -179,34 +175,21 @@ impl Rows {
         }
     }
 
-    /// The `until` of every row in use.
-    fn untils_in_use(&self) -> impl Iterator<Item = i64> {
+    /// The rows in use, but the latest of a series whose `until` is in `present_ms`.
+    fn in_use_but(&self, present_ms: Range<i64>) -> impl Iterator<Item = Row> {
         let latest = self
             .latest
-            .values()
-            .filter(|latest| latest.in_use.is_marked())
-            .map(|latest| latest.until_ms);
+            .iter()
+            .filter(move |(_, latest)| !present_ms.contains(&latest.until_ms))
+            .filter(|(_, latest)| latest.in_use.is_marked())
+            .map(|(series, latest)| (*series, latest.until_ms));
         let past = self
             .past
             .iter()
             .filter(|(_, in_use)| in_use.is_marked())
-            .map(|((_, until_ms), _)| *until_ms);
+            .map(|(row, _)| *row);
         latest.chain(past)
     }
-}
-
-/// `untils_ms` as spans, the first and the last `until` of each. A gap of two days
-/// does not end a span: a row speaks for 48 hours, so a series can need one every
-/// other day.
-fn spans(untils_ms: BTreeSet<i64>) -> Vec<(i64, i64)> {
-    let mut spans: Vec<(i64, i64)> = Vec::new();
-    for until_ms in untils_ms {
-        match spans.last_mut() {
-            Some((_, last_ms)) if until_ms - *last_ms <= 2 * DAY_MS => *last_ms = until_ms,
-            _ => spans.push((until_ms, until_ms)),
-        }
-    }
-    spans
 }
 
 #[derive(Default)]
@@ -326,19 +309,13 @@ impl DescribedSeries {
         described.epoch
     }
 
-    /// Where the rows in use are that do not describe the present, whose `until`
-    /// is in `present_ms`: the first and the last `until` of each span, in order.
-    pub fn spans_in_use(&self, present_ms: Range<i64>) -> Vec<(i64, i64)> {
-        let described = self.read();
-        let untils_ms = described
-            .rows
-            .untils_in_use()
-            .filter(|until_ms| !present_ms.contains(until_ms))
-            .collect();
-        drop(described);
-        let mut spans = spans(untils_ms);
-        spans.truncate(MOST_SPANS);
-        spans
+    /// The rows in use that a read of the present does not tell about, by `until`.
+    /// It tells about the latest row of each series with an `until` in
+    /// `present_ms`.
+    pub fn rows_in_use(&self, present_ms: Range<i64>) -> Vec<Row> {
+        let mut rows: Vec<Row> = self.read().rows.in_use_but(present_ms).collect();
+        rows.sort_unstable_by_key(|(series, until_ms)| (*until_ms, *series));
+        rows
     }
 
     /// Ends the check of `epoch` without an answer of the table. The set stays.

@@ -171,14 +171,20 @@ fn abandon_check(memory: ResourceArc<SeriesMemory>, epoch: u64) -> Atom {
     atoms::ok()
 }
 
-/// The rows of the present have an `until` after `after_ms`, up to `up_to_ms`.
+/// `series` and `until_ms` as `describe` takes them. The rows of the present have
+/// an `until` after `after_ms`, up to `up_to_ms`.
 #[rustler::nif(schedule = "DirtyCpu")]
-fn spans_in_use(
+fn rows_in_use<'a>(
+    env: Env<'a>,
     memory: ResourceArc<SeriesMemory>,
     after_ms: i64,
     up_to_ms: i64,
-) -> Vec<(i64, i64)> {
-    memory.described.spans_in_use(after_ms + 1..up_to_ms + 1)
+) -> (Binary<'a>, Binary<'a>) {
+    let rows = memory.described.rows_in_use(after_ms + 1..up_to_ms + 1);
+    (
+        integers(env, &rows, |(series, _)| *series),
+        integers(env, &rows, |(_, until_ms)| *until_ms),
+    )
 }
 
 /// Each of `present` and `others` is `series` and `until_ms` as `describe` takes
@@ -272,7 +278,7 @@ fn label_rows_term<'a>(
 }
 
 /// A column of native 64-bit integers, one for each row.
-fn integers<'a>(env: Env<'a>, rows: &[LabelRow], of: impl Fn(&LabelRow) -> i64) -> Binary<'a> {
+fn integers<'a, T>(env: Env<'a>, rows: &[T], of: impl Fn(&T) -> i64) -> Binary<'a> {
     let mut column = NewBinary::new(env, 8 * rows.len());
     let (numbers, _) = column.as_mut_slice().as_chunks_mut::<8>();
     for (number, row) in numbers.iter_mut().zip(rows) {

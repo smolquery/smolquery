@@ -66,11 +66,11 @@ defmodule SmolqueryVictoriaMetrics.RemoteWriteColumns.Native do
   def abandon_check(_memory, _epoch), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  Where the rows are that samples needed since the last check, but those with an
-  `until` after the second argument and up to the third.
+  The rows that samples needed since the last check, by `until`, but the latest of
+  each series with an `until` after the second argument and up to the third.
   """
-  @spec spans_in_use(reference(), integer(), integer()) :: [{integer(), integer()}]
-  def spans_in_use(_memory, _after_ms, _up_to_ms), do: :erlang.nif_error(:nif_not_loaded)
+  @spec rows_in_use(reference(), integer(), integer()) :: {binary(), binary()}
+  def rows_in_use(_memory, _after_ms, _up_to_ms), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Ends the check of `epoch` with the rows of the table, those of the present and
