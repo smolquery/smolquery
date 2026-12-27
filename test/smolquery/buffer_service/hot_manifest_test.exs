@@ -1033,6 +1033,28 @@ defmodule Smolquery.BufferService.HotManifestTest do
       assert recovered.sealed_at == 3
     end
 
+    test "takes no more memory for more entries, and writes each of them once", context do
+      manifest = context.manifest
+      entry = add(manifest, @table, rows(1))
+      ids = for index <- 1..10_000, do: "#{entry.id}-#{String.pad_leading("#{index}", 5, "0")}"
+      copies = for id <- ids, do: {{@table, id}, %{entry | id: id}}
+      :ets.insert(manifest.table, copies)
+      limit = %{size: div(20_000_000, :erlang.system_info(:wordsize)), kill: true}
+
+      {_pid, monitor} =
+        :erlang.spawn_opt(
+          fn -> exit({:shutdown, HotManifest.compact(manifest, @table)}) end,
+          [:monitor, max_heap_size: limit]
+        )
+
+      assert_receive {:DOWN, ^monitor, :process, _pid, {:shutdown, :ok}}, 10_000
+
+      {:ok, path} = HotManifest.log_path(manifest, @table)
+      written = for line <- File.stream!(path), do: JSON.decode!(line)["id"]
+      assert written == Enum.sort([entry.id | ids])
+      assert HotManifest.log_size(manifest, @table).bytes == File.stat!(path).size
+    end
+
     test "leaves no staged file behind", %{manifest: manifest} do
       add(manifest, @table, rows(1))
 

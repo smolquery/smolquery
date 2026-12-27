@@ -307,6 +307,7 @@ defmodule Smolquery.BufferService.HotManifest do
 
   @log "manifest.log"
   @staged "manifest.log.staged"
+  @records_a_write 500
 
   # `write_concurrency` is not optional here, it is the difference between a
   # node that keeps up and one that does not: every commit inserts, and a node
@@ -1182,6 +1183,10 @@ defmodule Smolquery.BufferService.HotManifest do
   moduledoc — and must close and reopen any held descriptor around the call,
   because the rename leaves the old handle pointing at an unlinked inode.
 
+  The records are read, encoded and written 500 at a time. A table under a steady
+  load keeps thousands of entries for `retire_grace_ms`, and all of them at once
+  took more than ten times the bytes of the log.
+
   On success the table's tracked size becomes the size of what was written, and
   that size is also the new baseline `compaction_due?/4` measures growth from.
   Both are re-derived here rather than adjusted, so a compaction cannot leave
@@ -1192,28 +1197,28 @@ defmodule Smolquery.BufferService.HotManifest do
     with {:ok, path} <- log_path(manifest, table_ref) do
       staged = Path.join(Path.dirname(path), @staged)
 
-      records =
-        (manifest |> entries(table_ref) |> Enum.map(&Entry.to_record/1)) ++
-          (manifest |> tombstones(table_ref) |> Enum.map(&tombstone_record/1)) ++
-          owed_records(manifest, table_ref)
-
       %{bytes: before} = log_size(manifest, table_ref)
 
-      Telemetry.span(
-        [:smolquery, :hot_manifest, :compaction],
-        &compaction_measurements(&1, manifest, table_ref, before, length(records)),
-        fn -> rewrite_log(manifest, table_ref, path, staged, records) end
-      )
+      rewritten =
+        Telemetry.span(
+          [:smolquery, :hot_manifest, :compaction],
+          &compaction_measurements(&1, manifest, table_ref, before),
+          fn -> rewrite_log(manifest, table_ref, path, staged) end
+        )
+
+      with {:ok, _records} <- rewritten, do: :ok
     end
   end
 
-  defp rewrite_log(manifest, table_ref, path, staged, records) do
+  @spec rewrite_log(t(), Store.table_ref(), String.t(), String.t()) ::
+          {:ok, non_neg_integer()} | {:error, {:compaction_failed, term()}}
+  defp rewrite_log(manifest, table_ref, path, staged) do
     with :ok <- File.mkdir_p(Path.dirname(path)),
-         {:ok, bytes} <- write_records(staged, records),
+         {:ok, bytes, records} <- write_records(staged, live_records(manifest, table_ref)),
          :ok <- File.rename(staged, path) do
       set_size(manifest, table_ref, bytes)
 
-      :ok
+      {:ok, records}
     else
       {:error, reason} ->
         File.rm(staged)
@@ -1221,14 +1226,29 @@ defmodule Smolquery.BufferService.HotManifest do
     end
   end
 
-  defp compaction_measurements(:ok, manifest, table_ref, before, records) do
+  @spec live_records(t(), Store.table_ref()) :: Enumerable.t([map()])
+  defp live_records(%__MODULE__{table: table} = manifest, table_ref) do
+    entries =
+      Stream.unfold(:ets.select(table, entry_spec(table_ref, true), @records_a_write), fn
+        :"$end_of_table" -> nil
+        {entries, rest} -> {Enum.map(entries, &Entry.to_record/1), :ets.select(rest)}
+      end)
+
+    others =
+      (manifest |> tombstones(table_ref) |> Enum.map(&tombstone_record/1)) ++
+        owed_records(manifest, table_ref)
+
+    Stream.concat(entries, [others])
+  end
+
+  defp compaction_measurements({:ok, records}, manifest, table_ref, before) do
     %{bytes: written} = log_size(manifest, table_ref)
 
     {%{bytes_before: before, bytes_after: written, records: records}, %{table_ref: table_ref}}
   end
 
-  defp compaction_measurements(_failed, _manifest, table_ref, before, records) do
-    {%{bytes_before: before, bytes_after: before, records: records}, %{table_ref: table_ref}}
+  defp compaction_measurements(_failed, _manifest, table_ref, before) do
+    {%{bytes_before: before, bytes_after: before, records: 0}, %{table_ref: table_ref}}
   end
 
   @doc """
@@ -1809,19 +1829,28 @@ defmodule Smolquery.BufferService.HotManifest do
     end
   end
 
-  defp write_records(path, records) do
+  @spec write_records(String.t(), Enumerable.t([map()])) ::
+          {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
+  defp write_records(path, parts) do
     with {:ok, fd} <- :file.open(path, [:write, :raw, :binary]) do
-      lines = Enum.map(records, &[JSON.encode!(&1), "\n"])
-
       result =
-        with :ok <- :file.write(fd, lines),
-             :ok <- :file.sync(fd) do
-          {:ok, IO.iodata_length(lines)}
-        end
+        with {:ok, _bytes, _records} = written <-
+               Enum.reduce_while(parts, {:ok, 0, 0}, &write_part(fd, &1, &2)),
+             :ok <- :file.sync(fd),
+             do: written
 
       :file.close(fd)
 
       result
+    end
+  end
+
+  defp write_part(fd, records, {:ok, bytes, written}) do
+    lines = Enum.map(records, &[JSON.encode!(&1), "\n"])
+
+    case :file.write(fd, lines) do
+      :ok -> {:cont, {:ok, bytes + IO.iodata_length(lines), written + length(records)}}
+      {:error, reason} -> {:halt, {:error, reason}}
     end
   end
 
